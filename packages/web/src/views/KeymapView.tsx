@@ -135,7 +135,7 @@ export function KeymapView({ device }: KeymapViewProps) {
 
   // Read both layers. This only sends read commands (0x10 / 0x26); it never
   // writes the keymap or flashes anything.
-  const readFromDevice = async () => {
+  const readFromDevice = async (): Promise<boolean> => {
     setRead({ status: 'reading' });
     try {
       const rawBase = await device.readKeymapRaw(LAYER.BASE);
@@ -148,11 +148,13 @@ export function KeymapView({ device }: KeymapViewProps) {
         rawFn,
         at: new Date(),
       });
+      return true;
     } catch (err) {
       setRead({
         status: 'error',
         message: err instanceof Error ? err.message : 'Unknown read error',
       });
+      return false;
     }
   };
 
@@ -241,7 +243,7 @@ export function KeymapView({ device }: KeymapViewProps) {
         label="KEYMAP"
         subtitle={
           readOnly
-            ? 'ISO layout. Read the keymap from your keyboard, then click a key to see what it does or change it. Every change is shown byte by byte before anything is written.'
+            ? 'ISO layout. Click a key to change it. The keymap is read from your keyboard first, and every change is shown byte by byte before anything is written.'
             : "Click any key to remap it. Switch between the base layer and the FN layer with the toggle. Push the whole map to your keyboard when you're ready."
         }
         action={
@@ -307,10 +309,16 @@ export function KeymapView({ device }: KeymapViewProps) {
           selectedSlot={selected?.slot ?? null}
           labelOverrides={labelOverrides}
           fnLayerActive={layer === LAYER.FN}
-          onKeySelect={(k) => {
+          onKeySelect={async (k) => {
+            if (write.status === 'busy' || read.status === 'reading') return;
             setSelected(k);
             setPending(null);
-            if (write.status !== 'busy') setWrite({ status: 'idle' });
+            setWrite({ status: 'idle' });
+            if (!readOnly || k.slot === FN_SLOT) return;
+            // Like the ANSI view: a click opens the key menu. The ISO view needs
+            // the keyboard's current bytes first, so read if that hasn't happened.
+            if (read.status !== 'ok' && !(await readFromDevice())) return;
+            setPicking(true);
           }}
         />
         {read.status === 'error' && (
@@ -352,6 +360,8 @@ export function KeymapView({ device }: KeymapViewProps) {
 
       {/* Confirm the exact bytes before writing */}
       {readOnly && pending && (
+        <div className="fixed inset-0 z-40 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl">
         <ConfirmChange
           title={pending.kind === 'change' ? 'CONFIRM CHANGE' : 'CONFIRM UNDO'}
           layerName={layerName(pending.layer)}
@@ -367,10 +377,12 @@ export function KeymapView({ device }: KeymapViewProps) {
           }}
           onBackup={backup}
         />
+          </div>
+        </div>
       )}
 
       {/* Key details (ISO view) */}
-      {readOnly && selected && !pending && (
+      {readOnly && selected && !pending && !picking && (
         <KeyDetails
           k={selected}
           legends={legends}
@@ -395,9 +407,13 @@ export function KeymapView({ device }: KeymapViewProps) {
           layerName={layerName(layer)}
           current={deviceMap?.[selected.slot]}
           legends={legends}
-          onClose={() => setPicking(false)}
+          onClose={() => {
+            setPicking(false);
+            setSelected(null);
+          }}
           onPick={(to) => {
             setPicking(false);
+            setSelected(null);
             setWrite({ status: 'idle' });
             setPending({ kind: 'change', layer, k: selected, to });
           }}

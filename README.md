@@ -43,7 +43,7 @@ disabled, because they push a full ANSI base map.
 
 ### Changing a key (ISO view)
 
-Read from device, click a key, then **Change on base/FN layer** and pick what it should do. Before
+Click a key and pick what it should do (the keymap is read from the keyboard first if needed). Before
 anything is written, the app shows the slot's 4 bytes before and after. On **Write to keyboard** it:
 
 1. reads the layer again and stops if it changed since your last read,

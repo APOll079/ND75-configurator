@@ -137,8 +137,9 @@ export const ROW_0 = layoutRow(0, [
   { page: 0, pageNumber: 12, label: 'F11', binding: key(KEY.F11) },
   { page: 0, pageNumber: 13, label: 'F12', binding: key(KEY.F12) },
   // Printed order on the board is Ins, then Del (the configurator lists Del first).
-  { page: 7, pageNumber: 4, label: 'INS', gapBefore: 1, binding: key(KEY.Insert) },
-  { page: 7, pageNumber: 7, label: 'DEL', binding: key(KEY.Delete) },
+  // Official data: Delete (7.7) is index 13, Insert (7.4) index 14.
+  { page: 7, pageNumber: 7, label: 'DEL', gapBefore: 1, binding: key(KEY.Delete) },
+  { page: 7, pageNumber: 4, label: 'INS', binding: key(KEY.Insert) },
 ]);
 
 // Row 1: ` 1-0 - = Backspace(2u) PgUp
