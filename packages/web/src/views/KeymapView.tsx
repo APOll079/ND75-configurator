@@ -24,6 +24,7 @@ import { useLayoutVariant } from '../lib/layout-variant';
 import { bindingLabel, bindingRaw, isUnbound } from '../lib/binding-label';
 import { printedLegend, useLegendSet, type LegendSet } from '../lib/legends';
 import { cn } from '../lib/utils';
+import { FN_DEFAULTS, FN_LOCKED } from '../lib/fn-defaults';
 
 interface KeymapViewProps {
   device: ND75Device;
@@ -171,6 +172,16 @@ export function KeymapView({ device }: KeymapViewProps) {
     return out;
   }, [deviceMap, layout, layer, legends]);
 
+  // Built-in Fn functions, shown where the Fn layer slot is empty (default).
+  const fnDefaultLabels = useMemo(() => {
+    const out: Record<number, string> = {};
+    for (const [slot, fn] of Object.entries(FN_DEFAULTS)) {
+      const b = read.status === 'ok' ? read.fn[Number(slot)] : undefined;
+      if (!b || isUnbound(b)) out[Number(slot)] = fn.cap;
+    }
+    return out;
+  }, [read]);
+
   const backup = () => read.status === 'ok' && downloadBackup(read.rawBase, read.rawFn);
 
   const openKey = async (k: PhysicalKey) => {
@@ -178,7 +189,7 @@ export function KeymapView({ device }: KeymapViewProps) {
     setSelected(k);
     setPending(null);
     setWrite({ status: 'idle' });
-    if (k.slot === FN_SLOT) return;
+    if (k.slot === FN_SLOT || (layer === LAYER.FN && FN_LOCKED.has(k.slot))) return;
     // A click opens the key menu; the current bytes are needed first.
     if (read.status !== 'ok' && !(await readFromDevice())) return;
     setPicking(true);
@@ -234,6 +245,7 @@ export function KeymapView({ device }: KeymapViewProps) {
         legends={legends}
         selectedSlot={selected?.slot ?? null}
         labelOverrides={deviceLabels}
+        defaultLabels={layer === LAYER.FN ? fnDefaultLabels : undefined}
         fnLayerActive={layer === LAYER.FN}
         onKeySelect={openKey}
       />
@@ -277,14 +289,20 @@ export function KeymapView({ device }: KeymapViewProps) {
                     disabled:
                       'The Fn key can\u2019t be changed here, so you can\u2019t lose the Fn layer.',
                   }
-                : rawProblems.length > 0
+                : layer === LAYER.FN && FN_LOCKED.has(selected.slot)
                   ? {
-                      disabled: `Changes are off: the layer read looks wrong (${rawProblems.join('; ')}).`,
+                      disabled: FN_DEFAULTS[selected.slot]
+                        ? `Fn + this key is ${FN_DEFAULTS[selected.slot]!.name}, built into the keyboard. It\u2019s locked on the Fn layer, as in the official configurator, because the app can\u2019t put it back once overwritten. The base layer can still be changed.`
+                        : 'Locked on the Fn layer, as in the official configurator. The base layer can still be changed.',
                     }
-                  : {
-                      layerName: layerName(layer),
-                      onClick: () => setPicking(true),
-                    }
+                  : rawProblems.length > 0
+                    ? {
+                        disabled: `Changes are off: the layer read looks wrong (${rawProblems.join('; ')}).`,
+                      }
+                    : {
+                        layerName: layerName(layer),
+                        onClick: () => setPicking(true),
+                      }
           }
         />
       )}
@@ -364,7 +382,7 @@ function KeyDetails({
   change: { disabled: string } | { layerName: string; onClick: () => void };
 }) {
   const printed = printedLegend(k, legends);
-  const row = (name: string, b: KeyBinding | undefined) => (
+  const row = (name: string, b: KeyBinding | undefined, builtIn?: string) => (
     <>
       <dt className="text-text-muted">{name}</dt>
       <dd>
@@ -372,7 +390,8 @@ function KeyDetails({
           <span className="text-text-faint">not read</span>
         ) : isUnbound(b) ? (
           <span className="text-text-secondary">
-            default <span className="font-mono text-text-faint">00 00 00 00</span>
+            {builtIn ? `${builtIn} (built in)` : 'default'}{' '}
+            <span className="font-mono text-text-faint">00 00 00 00</span>
           </span>
         ) : (
           <>
@@ -399,7 +418,7 @@ function KeyDetails({
       </div>
       <dl className="mt-3 grid grid-cols-[6rem,1fr] gap-y-1 text-sm">
         {row('Base layer', base)}
-        {row('Fn layer', fn)}
+        {row('Fn layer', fn, FN_DEFAULTS[k.slot]?.name)}
       </dl>
       <div className="mt-4">
         {'onClick' in change ? (

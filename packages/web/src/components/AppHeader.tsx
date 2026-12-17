@@ -31,7 +31,7 @@ export function AppHeader({ status, activeTab, onTabChange, onDisconnect }: AppH
           {firmware && <span className="text-sm text-text-muted">firmware {firmware.replace(/^v/i, '')}</span>}
         </div>
 
-        <nav className="flex items-stretch gap-6 overflow-x-auto">
+        <nav className="flex items-stretch gap-6">
           {TABS.map((tab) => {
             const active = tab.id === activeTab;
             return (

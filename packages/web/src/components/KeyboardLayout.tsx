@@ -19,6 +19,8 @@ interface KeyboardLayoutProps {
   keyColors?: Record<number, string>;
   /** Per-slot label overrides (used when keymap is remapped). */
   labelOverrides?: Record<number, string>;
+  /** Per-slot built-in functions (e.g. BT1 on the Fn layer), drawn as normal legends. */
+  defaultLabels?: Record<number, string> | undefined;
   /** Whether to highlight the FN layer styling. */
   fnLayerActive?: boolean;
   /** Click handler when a key is selected. */
@@ -58,6 +60,7 @@ export function KeyboardLayout({
   selectedSlot,
   keyColors,
   labelOverrides,
+  defaultLabels,
   fnLayerActive = false,
   onKeySelect,
   className,
@@ -124,6 +127,7 @@ export function KeyboardLayout({
             const legend = legendFor(legends, k);
             const override = labelOverrides?.[k.slot];
             const remapped = override !== undefined;
+            const builtIn = remapped ? undefined : defaultLabels?.[k.slot];
             const kind = capKind(k);
             const color = keyColors?.[k.slot];
             return (
@@ -134,7 +138,13 @@ export function KeyboardLayout({
                 onClick={() => onKeySelect?.(k)}
                 className="group"
               >
-                <title>{remapped ? `${k.label} → ${override}` : legend?.label ?? k.label}</title>
+                <title>
+                  {remapped
+                    ? `${k.label} → ${override}`
+                    : builtIn
+                      ? `${builtIn} (${legend?.label ?? k.label})`
+                      : (legend?.label ?? k.label)}
+                </title>
                 <Cap
                   widthU={k.width}
                   isoEnter={k.shape === 'iso-enter'}
@@ -144,10 +154,11 @@ export function KeyboardLayout({
                   selected={isSelected}
                   hoverable={!!onKeySelect && !color}
                   legend={{
-                    label: override ?? legend?.label ?? k.label,
+                    label: override ?? builtIn ?? legend?.label ?? k.label,
                     // A key relabeled from the device drops the printed extras.
-                    sublabel: remapped ? undefined : legend ? legend.sublabel : k.sublabel,
-                    altgr: remapped ? undefined : legend?.altgr,
+                    sublabel:
+                      remapped || builtIn ? undefined : legend ? legend.sublabel : k.sublabel,
+                    altgr: remapped || builtIn ? undefined : legend?.altgr,
                   }}
                   remapped={remapped}
                 />
@@ -198,8 +209,7 @@ function legendFor(legends: LegendSet, k: PhysicalKey): Legend | undefined {
 function capKind(k: PhysicalKey): CapKind {
   const u = k.defaultBase.page === 0 ? k.defaultBase.usageLow : 0;
   if (u === 0x29 || u === 0x28) return 'accent';
-  const alpha =
-    (u >= 0x04 && u <= 0x27) || (u >= 0x2d && u <= 0x38) || u === 0x2c || u === 0x64;
+  const alpha = (u >= 0x04 && u <= 0x27) || (u >= 0x2d && u <= 0x38) || u === 0x2c || u === 0x64;
   return alpha ? 'alpha' : 'mod';
 }
 
@@ -214,20 +224,34 @@ function capPath(
 ): string {
   if (!step) {
     return [
-      `M ${l + rad} ${t}`, `H ${r - rad}`, `Q ${r} ${t} ${r} ${t + rad}`,
-      `V ${b - rad}`, `Q ${r} ${b} ${r - rad} ${b}`,
-      `H ${l + rad}`, `Q ${l} ${b} ${l} ${b - rad}`,
-      `V ${t + rad}`, `Q ${l} ${t} ${l + rad} ${t}`, 'Z',
+      `M ${l + rad} ${t}`,
+      `H ${r - rad}`,
+      `Q ${r} ${t} ${r} ${t + rad}`,
+      `V ${b - rad}`,
+      `Q ${r} ${b} ${r - rad} ${b}`,
+      `H ${l + rad}`,
+      `Q ${l} ${b} ${l} ${b - rad}`,
+      `V ${t + rad}`,
+      `Q ${l} ${t} ${l + rad} ${t}`,
+      'Z',
     ].join(' ');
   }
   // Top part spans l..r down to step.y; the lower part spans step.x..r to b.
   return [
-    `M ${l + rad} ${t}`, `H ${r - rad}`, `Q ${r} ${t} ${r} ${t + rad}`,
-    `V ${b - rad}`, `Q ${r} ${b} ${r - rad} ${b}`,
-    `H ${step.x + rad}`, `Q ${step.x} ${b} ${step.x} ${b - rad}`,
-    `V ${step.y + rad}`, `Q ${step.x} ${step.y} ${step.x - rad} ${step.y}`,
-    `H ${l + rad}`, `Q ${l} ${step.y} ${l} ${step.y - rad}`,
-    `V ${t + rad}`, `Q ${l} ${t} ${l + rad} ${t}`, 'Z',
+    `M ${l + rad} ${t}`,
+    `H ${r - rad}`,
+    `Q ${r} ${t} ${r} ${t + rad}`,
+    `V ${b - rad}`,
+    `Q ${r} ${b} ${r - rad} ${b}`,
+    `H ${step.x + rad}`,
+    `Q ${step.x} ${b} ${step.x} ${b - rad}`,
+    `V ${step.y + rad}`,
+    `Q ${step.x} ${step.y} ${step.x - rad} ${step.y}`,
+    `H ${l + rad}`,
+    `Q ${l} ${step.y} ${l} ${step.y - rad}`,
+    `V ${t + rad}`,
+    `Q ${l} ${t} ${l + rad} ${t}`,
+    'Z',
   ].join(' ');
 }
 
@@ -267,14 +291,24 @@ function Cap({
   const w = widthU * SCALE;
   const h = (isoEnter ? 2 : 1) * UNIT;
   // Outer skirt.
-  const l = g, t = g, r = w - g, b = h - g;
+  const l = g,
+    t = g,
+    r = w - g,
+    b = h - g;
   const stepX = isoEnter ? (widthU - ISO_ENTER_BOTTOM) * SCALE + g : 0;
   const stepY = UNIT - g;
   const skirt = capPath(l, t, r, b, R_SKIRT, isoEnter ? { x: stepX, y: stepY } : undefined);
   // Top surface (the part you touch), inset more at the bottom for depth.
-  const tl = l + INSET.x, tt = t + INSET.top, tr = r - INSET.x, tb = b - INSET.bottom;
+  const tl = l + INSET.x,
+    tt = t + INSET.top,
+    tr = r - INSET.x,
+    tb = b - INSET.bottom;
   const top = capPath(
-    tl, tt, tr, tb, R_TOP,
+    tl,
+    tt,
+    tr,
+    tb,
+    R_TOP,
     isoEnter ? { x: stepX + INSET.x, y: stepY - INSET.bottom } : undefined
   );
 
@@ -300,7 +334,9 @@ function Cap({
       <path
         d={top}
         fill={topFill}
-        className={cn(hoverable && 'transition-[filter] duration-150 group-hover:brightness-[0.96]')}
+        className={cn(
+          hoverable && 'transition-[filter] duration-150 group-hover:brightness-[0.96]'
+        )}
       />
       <path d={top} fill="url(#kbTopSheen)" style={{ pointerEvents: 'none' }} />
       {dashed && (
@@ -308,8 +344,14 @@ function Cap({
       )}
       {selected && (
         <path
-          d={capPath(l - 1.5, t - 1.5, r + 1.5, b + 1.5, R_SKIRT + 1.5,
-            isoEnter ? { x: stepX - 1.5, y: stepY + 1.5 } : undefined)}
+          d={capPath(
+            l - 1.5,
+            t - 1.5,
+            r + 1.5,
+            b + 1.5,
+            R_SKIRT + 1.5,
+            isoEnter ? { x: stepX - 1.5, y: stepY + 1.5 } : undefined
+          )}
           fill="none"
           stroke="#ea580c"
           strokeWidth={2.5}
@@ -365,11 +407,38 @@ function Lcd({ col, y, width, height }: { col: number; y: number; width: number;
     <g style={{ pointerEvents: 'none' }}>
       <title>LCD screen (not part of the keymap)</title>
       <rect x={x - 2} y={top - 2} width={w + 4} height={h + 4} rx={4} fill="#0b0c0e" />
-      <rect x={x} y={top} width={w} height={h} rx={2.5} fill="#11151c" stroke="#2c323b" strokeWidth={0.8} />
-      <text x={x + w / 2} y={top + h / 2 - 2} textAnchor="middle" fontSize={11} fontWeight={600}
-        fill="#e7e5df" fontFamily={FONT}>{hh}</text>
-      <text x={x + w / 2} y={top + h / 2 + 11} textAnchor="middle" fontSize={11} fontWeight={600}
-        fill="#e7e5df" fontFamily={FONT}>{mm}</text>
+      <rect
+        x={x}
+        y={top}
+        width={w}
+        height={h}
+        rx={2.5}
+        fill="#11151c"
+        stroke="#2c323b"
+        strokeWidth={0.8}
+      />
+      <text
+        x={x + w / 2}
+        y={top + h / 2 - 2}
+        textAnchor="middle"
+        fontSize={11}
+        fontWeight={600}
+        fill="#e7e5df"
+        fontFamily={FONT}
+      >
+        {hh}
+      </text>
+      <text
+        x={x + w / 2}
+        y={top + h / 2 + 11}
+        textAnchor="middle"
+        fontSize={11}
+        fontWeight={600}
+        fill="#e7e5df"
+        fontFamily={FONT}
+      >
+        {mm}
+      </text>
     </g>
   );
 }

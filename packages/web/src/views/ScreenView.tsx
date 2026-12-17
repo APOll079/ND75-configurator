@@ -91,15 +91,30 @@ async function decodeAnimatedFrames(
   return { pixels, delaysMs };
 }
 
-export function ScreenView({ device }: ScreenViewProps) {
-  const [preview, setPreview] = useState<string | null>(null);
-  const [upload, setUpload] = useState<UploadState>({ status: 'idle' });
-  const fileInput = useRef<HTMLInputElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+type Mode = 'clock' | 'text' | 'weather' | 'picture';
 
-  const [widgetId, setWidgetId] = useState<string | null>('clock');
+const MODES: { id: Mode; name: string; hint: string }[] = [
+  { id: 'clock', name: 'Clock', hint: 'Time and date' },
+  { id: 'text', name: 'Text', hint: 'A short message' },
+  { id: 'weather', name: 'Weather', hint: 'Where you are' },
+  { id: 'picture', name: 'Picture', hint: 'Image or GIF' },
+];
+
+interface Picture {
+  name: string;
+  pixels: Uint8Array;
+  delaysMs: number[];
+}
+
+export function ScreenView({ device }: ScreenViewProps) {
+  const [mode, setMode] = useState<Mode>('clock');
   const [widgetActive, setWidgetActive] = useState(false);
   const [customText, setCustomText] = useState('HELLO');
+  const [picture, setPicture] = useState<Picture | null>(null);
+  const [upload, setUpload] = useState<UploadState>({ status: 'idle' });
+  const [sentAt, setSentAt] = useState<Date | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const [themeId, setThemeId] = useState<string>(
     () => loadConfig<Appearance>(APPEARANCE_ID)?.themeId ?? DEFAULT_THEME_ID
@@ -121,7 +136,8 @@ export function ScreenView({ device }: ScreenViewProps) {
     });
   };
 
-  const widget: Widget | null = widgetId ? (WIDGETS.find((w) => w.id === widgetId) ?? null) : null;
+  const widget: Widget | null =
+    mode === 'picture' ? null : (WIDGETS.find((w) => w.id === mode) ?? null);
 
   if (typeof window !== 'undefined') {
     (window as Window & { __crCustomText?: string }).__crCustomText = customText;
@@ -131,25 +147,26 @@ export function ScreenView({ device }: ScreenViewProps) {
     canvasRef: widgetPreviewRef,
     state: widgetState,
     renderAndPush,
-  } = useLcdWidget({
-    device,
-    widget,
-    active: widgetActive,
-    theme,
-    inverted,
-  });
+  } = useLcdWidget({ device, widget, active: widgetActive, theme, inverted });
 
-  const handleFile = async (file: File) => {
-    setUpload({ status: 'processing' });
+  const chooseMode = (m: Mode) => {
+    setMode(m);
+    setWidgetActive(false);
+    setSentAt(null);
+    setUpload({ status: 'idle' });
+  };
+
+  // Decode the chosen file into frames and show it in the preview. Nothing is
+  // sent until "Show on keyboard".
+  const prepareFile = async (file: File) => {
+    setUpload({ status: 'processing', message: 'Reading the picture…' });
+    setPicture(null);
+    setSentAt(null);
     try {
-      const url = URL.createObjectURL(file);
-      setPreview(url);
-
       const canvas = canvasRef.current!;
       canvas.width = SCREEN.width;
       canvas.height = SCREEN.height;
       const ctx = canvas.getContext('2d')!;
-
       const animated =
         file.type === 'image/gif' &&
         typeof ImageDecoder !== 'undefined' &&
@@ -157,239 +174,250 @@ export function ScreenView({ device }: ScreenViewProps) {
 
       let pixels: Uint8Array;
       let delaysMs: number[];
-
       if (animated) {
         const decoded = await decodeAnimatedFrames(file, ctx, (i, total) =>
-          setUpload({ status: 'processing', message: `Decoding frame ${i}/${total}` })
+          setUpload({ status: 'processing', message: `Reading frame ${i} of ${total}…` })
         );
         pixels = decoded.pixels;
         delaysMs = decoded.delaysMs;
       } else {
+        const url = URL.createObjectURL(file);
         const img = new Image();
         await new Promise<void>((resolve, reject) => {
           img.onload = () => resolve();
-          img.onerror = () => reject(new Error('Failed to load image'));
+          img.onerror = () => reject(new Error('That file couldn\u2019t be opened as a picture.'));
           img.src = url;
         });
         coverFit(ctx, img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+        URL.revokeObjectURL(url);
         pixels = frameToRgb565(ctx);
         delaysMs = [0];
       }
-
-      setUpload({ status: 'uploading' });
-      const start = performance.now();
-      await device.uploadImage(pixels, delaysMs);
-      const elapsed = Math.round(performance.now() - start);
-
-      const frameNote = delaysMs.length > 1 ? `${delaysMs.length} frames · ` : '';
-      setUpload({
-        status: 'ok',
-        message: `Uploaded ${frameNote}${formatBytes(pixels.length)} in ${elapsed}ms`,
-      });
+      setPicture({ name: file.name, pixels, delaysMs });
+      setUpload({ status: 'idle' });
     } catch (err) {
-      setUpload({
-        status: 'error',
-        message: err instanceof Error ? err.message : 'Unknown error',
-      });
+      setUpload({ status: 'error', message: err instanceof Error ? err.message : 'Unknown error' });
     }
   };
 
-  const busy = widgetState.status === 'uploading' || widgetState.status === 'rendering';
-  const widgetStatus =
-    widgetState.status === 'rendering'
-      ? 'Drawing…'
-      : widgetState.status === 'uploading'
-        ? 'Sending…'
-        : widgetState.status === 'live'
-          ? widgetActive
-            ? widgetState.nextPushAt
-              ? `Updating; next in ${Math.max(0, Math.round((widgetState.nextPushAt - Date.now()) / 1000))} s`
-              : 'Updating'
-            : 'Sent'
-          : '';
+  const sendPicture = async () => {
+    if (!picture) return;
+    setUpload({ status: 'uploading', message: 'Sending…' });
+    try {
+      await device.uploadImage(picture.pixels, picture.delaysMs);
+      setUpload({ status: 'ok' });
+      setSentAt(new Date());
+    } catch (err) {
+      setUpload({ status: 'error', message: err instanceof Error ? err.message : 'Unknown error' });
+    }
+  };
+
+  const sendWidget = async () => {
+    await renderAndPush();
+  };
+
+  const time = (d: Date | number) =>
+    new Date(d).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const every = widget
+    ? widget.intervalSec === 60
+      ? 'minute'
+      : widget.intervalSec > 60
+        ? `${widget.intervalSec / 60} minutes`
+        : `${widget.intervalSec} seconds`
+    : '';
+
+  let status: { text: string; error?: boolean } | null = null;
+  if (mode === 'picture') {
+    if (upload.status === 'processing' || upload.status === 'uploading')
+      status = { text: upload.message ?? 'Working…' };
+    else if (upload.status === 'error') status = { text: upload.message ?? 'Failed', error: true };
+    else if (sentAt) status = { text: `On the keyboard since ${time(sentAt)}.` };
+  } else if (widgetState.status === 'rendering' || widgetState.status === 'uploading') {
+    status = { text: 'Sending…' };
+  } else if (widgetState.status === 'error') {
+    status = { text: widgetState.message, error: true };
+  } else if (widgetState.status === 'live') {
+    status = {
+      text: widgetActive
+        ? `On the keyboard, updated every ${every} while this tab is open.`
+        : `On the keyboard since ${time(widgetState.lastPushedAt)}.`,
+    };
+  }
+
+  const busy =
+    widgetState.status === 'uploading' ||
+    upload.status === 'uploading' ||
+    upload.status === 'processing';
 
   return (
     <div className="mx-auto max-w-6xl px-6 py-8 space-y-6">
       <SectionHeader
         label="Screen"
-        subtitle={`The ${SCREEN.width}×${SCREEN.height} screen above the arrow keys. Show a clock, text or the weather, or a picture.`}
+        subtitle="Choose what the small screen on the keyboard shows."
       />
 
-      <Panel>
-        <div className="grid gap-8 md:grid-cols-[1fr,auto]">
-          <div className="space-y-5 min-w-0">
-            <fieldset>
-              <legend className="font-medium mb-2">Show</legend>
-              <div className="space-y-1.5">
-                {WIDGETS.map((w) => (
-                  <WidgetRow
-                    key={w.id}
-                    widget={w}
-                    active={w.id === widgetId}
-                    onSelect={() => setWidgetId(w.id)}
-                  />
-                ))}
-              </div>
-            </fieldset>
+      <div className="grid gap-10 md:grid-cols-[auto,1fr] border-t border-ink-600 pt-6">
+        {/* The keyboard's screen */}
+        <figure className="md:sticky md:top-6 self-start">
+          <div className="rounded-lg bg-[#1c1b19] p-3 inline-block">
+            <div
+              className="bg-black overflow-hidden relative"
+              style={{ width: SCREEN.width * 1.6, height: SCREEN.height * 1.6 }}
+            >
+              <canvas
+                ref={widgetPreviewRef}
+                width={SCREEN.width}
+                height={SCREEN.height}
+                className={cn('w-full h-full', mode === 'picture' && 'hidden')}
+                style={{ imageRendering: 'pixelated' }}
+              />
+              <canvas
+                ref={canvasRef}
+                width={SCREEN.width}
+                height={SCREEN.height}
+                className={cn('w-full h-full', (mode !== 'picture' || !picture) && 'hidden')}
+                style={{ imageRendering: 'pixelated' }}
+              />
+              {mode === 'picture' && !picture && (
+                <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm text-white/50">
+                  {upload.status === 'processing'
+                    ? upload.message
+                    : 'Choose a picture to see it here'}
+                </div>
+              )}
+            </div>
+          </div>
+          <figcaption className="mt-2 text-sm text-text-muted max-w-[16rem]">
+            Preview. Nothing changes on the keyboard until you press Show on keyboard.
+          </figcaption>
+        </figure>
 
-            {widgetId === 'text' && (
-              <label className="block text-sm max-w-xs">
-                <span className="font-medium">Text</span>{' '}
-                <span className="text-text-muted">up to 12 characters</span>
+        <div className="space-y-8 min-w-0">
+          <section>
+            <h2 className="font-medium">What to show</h2>
+            <div
+              className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2"
+              role="radiogroup"
+              aria-label="What to show"
+            >
+              {MODES.map((m) => (
+                <button
+                  key={m.id}
+                  role="radio"
+                  aria-checked={mode === m.id}
+                  onClick={() => chooseMode(m.id)}
+                  className={cn(
+                    'rounded border-2 px-3 py-2.5 text-left',
+                    mode === m.id
+                      ? 'border-text-primary bg-ink-950'
+                      : 'border-ink-600 hover:border-ink-300'
+                  )}
+                >
+                  <div className="font-medium">{m.name}</div>
+                  <div className="text-sm text-text-muted">{m.hint}</div>
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {mode === 'text' && (
+            <section>
+              <label className="block max-w-sm">
+                <span className="font-medium">Message</span>{' '}
+                <span className="text-sm text-text-muted">up to 12 characters</span>
                 <input
                   type="text"
                   value={customText}
                   onChange={(e) => setCustomText(e.target.value.slice(0, 12))}
-                  className="mt-1 w-full h-9 rounded border border-ink-500 bg-ink-950 px-2 text-sm outline-none focus:border-text-primary"
+                  className="mt-1 w-full h-10 rounded border border-ink-500 bg-white/60 px-3 outline-none focus:border-text-primary"
                   maxLength={12}
                 />
               </label>
-            )}
+            </section>
+          )}
 
-            {widget && (
-              <ThemePicker
-                value={themeId}
-                inverted={inverted}
-                onSelect={selectTheme}
-                onToggleInvert={toggleInvert}
+          {mode === 'weather' && <WidgetSettings />}
+
+          {mode === 'picture' ? (
+            <section>
+              <h2 className="font-medium">Picture</h2>
+              <p className="text-sm text-text-secondary mt-1 max-w-lg">
+                Any image is cropped to fill the screen. Animated GIFs play on the keyboard (the
+                first {MAX_GIF_FRAMES} frames).
+              </p>
+              <input
+                type="file"
+                ref={fileInput}
+                accept="image/*"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) prepareFile(file);
+                  e.target.value = '';
+                }}
+                className="hidden"
               />
-            )}
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <Button
+                  variant="secondary"
+                  onClick={() => fileInput.current?.click()}
+                  disabled={busy}
+                >
+                  {picture ? 'Choose another…' : 'Choose a picture…'}
+                </Button>
+                {picture && (
+                  <span className="text-sm text-text-secondary">
+                    {picture.name}
+                    {picture.delaysMs.length > 1 ? `, ${picture.delaysMs.length} frames` : ''} (
+                    {formatBytes(picture.pixels.length)})
+                  </span>
+                )}
+              </div>
+            </section>
+          ) : (
+            <ThemePicker
+              value={themeId}
+              inverted={inverted}
+              onSelect={selectTheme}
+              onToggleInvert={toggleInvert}
+            />
+          )}
 
-            <div className="flex flex-wrap items-center gap-4">
+          <section className="border-t border-ink-600 pt-5">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
               <Button
-                onClick={renderAndPush}
-                disabled={!widget || widgetState.status === 'uploading'}
+                size="lg"
+                onClick={mode === 'picture' ? sendPicture : sendWidget}
+                loading={busy}
+                disabled={mode === 'picture' ? !picture : !widget}
               >
-                Send to screen
+                Show on keyboard
               </Button>
               {widget && widget.intervalSec > 0 && (
-                <label className="flex items-center gap-2 text-sm cursor-pointer">
+                <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
                     className="accent-text-primary"
                     checked={widgetActive}
                     onChange={() => setWidgetActive((a) => !a)}
                   />
-                  Keep it updated (every{' '}
-                  {widget.intervalSec >= 60
-                    ? `${widget.intervalSec / 60} min`
-                    : `${widget.intervalSec} s`}
-                  )
+                  Keep it up to date
                 </label>
               )}
-              {widgetStatus && (
-                <span className={cn('text-sm', busy ? 'text-text-muted' : 'text-text-secondary')}>
-                  {widgetStatus}
-                </span>
-              )}
             </div>
-            {widgetState.status === 'error' && (
-              <p className="text-sm text-danger">{widgetState.message}</p>
+            {widget && widget.intervalSec > 0 && (
+              <p className="mt-2 text-sm text-text-muted max-w-lg">
+                The keyboard can&rsquo;t update the {mode} by itself. With this ticked, this tab
+                sends a new one every {every}, as long as it stays open.
+              </p>
             )}
-          </div>
-
-          <figure className="text-center">
-            <div
-              className="mx-auto bg-black rounded overflow-hidden"
-              style={{ width: 135 * 1.4, height: 240 * 1.4 }}
-            >
-              <canvas
-                ref={widgetPreviewRef}
-                width={SCREEN.width}
-                height={SCREEN.height}
-                className="w-full h-full"
-                style={{ imageRendering: 'pixelated' }}
-              />
-            </div>
-            <figcaption className="mt-2 text-sm text-text-muted">Preview</figcaption>
-          </figure>
+            {status && (
+              <p className={cn('mt-3 text-sm', status.error ? 'text-danger' : 'text-text-primary')}>
+                {status.text}
+              </p>
+            )}
+          </section>
         </div>
-      </Panel>
-
-      <Panel>
-        <div className="grid gap-8 md:grid-cols-[1fr,auto]">
-          <div>
-            <h2 className="font-medium">Picture</h2>
-            <p className="text-sm text-text-secondary mt-1 max-w-xl">
-              Cropped to fill {SCREEN.width}×{SCREEN.height}. GIFs play as animations, up to{' '}
-              {MAX_GIF_FRAMES} frames. Each frame is {FRAME_BYTES.toLocaleString()} bytes.
-            </p>
-            <input
-              type="file"
-              ref={fileInput}
-              accept="image/*"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) handleFile(file);
-              }}
-              className="hidden"
-            />
-            <div className="mt-3 flex flex-wrap items-center gap-4">
-              <Button variant="secondary" onClick={() => fileInput.current?.click()}>
-                Choose a picture…
-              </Button>
-              {(upload.status === 'processing' || upload.status === 'uploading') && (
-                <span className="text-sm text-text-muted">{upload.message ?? 'Sending…'}</span>
-              )}
-              {upload.message && (upload.status === 'ok' || upload.status === 'error') && (
-                <span
-                  className={cn(
-                    'text-sm',
-                    upload.status === 'ok' ? 'text-text-secondary' : 'text-danger'
-                  )}
-                >
-                  {upload.message}
-                </span>
-              )}
-            </div>
-          </div>
-          <figure className="text-center">
-            <div
-              className="mx-auto bg-black rounded overflow-hidden relative"
-              style={{ width: 135 * 1.4, height: 240 * 1.4 }}
-            >
-              <canvas
-                ref={canvasRef}
-                width={SCREEN.width}
-                height={SCREEN.height}
-                className="w-full h-full"
-                style={{ imageRendering: 'pixelated' }}
-              />
-              {!preview && (
-                <div className="absolute inset-0 flex items-center justify-center text-sm text-white/40">
-                  No picture
-                </div>
-              )}
-            </div>
-            <figcaption className="mt-2 text-sm text-text-muted">Preview</figcaption>
-          </figure>
-        </div>
-      </Panel>
-
-      <WidgetSettings />
+      </div>
     </div>
-  );
-}
-
-interface WidgetRowProps {
-  widget: Widget;
-  active: boolean;
-  onSelect: () => void;
-}
-
-function WidgetRow({ widget, active, onSelect }: WidgetRowProps) {
-  return (
-    <label className="flex items-start gap-2 text-sm cursor-pointer">
-      <input
-        type="radio"
-        name="widget"
-        className="mt-1 accent-text-primary"
-        checked={active}
-        onChange={onSelect}
-      />
-      <span>
-        {widget.name} <span className="text-text-muted">{widget.description}</span>
-      </span>
-    </label>
   );
 }
