@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   type ND75Device,
   LAYER,
@@ -7,12 +7,15 @@ import {
   key,
   consumer,
   type KeyBinding,
+  type Keymap,
 } from '@control-room/protocol';
 import { Panel } from '../components/Panel';
 import { Button } from '../components/Button';
 import { SectionHeader } from '../components/SectionHeader';
 import { KeyboardLayout } from '../components/KeyboardLayout';
-import { ND75_LAYOUT, type PhysicalKey } from '../lib/nd75-layout';
+import { type PhysicalKey } from '../lib/nd75-layout';
+import { useLayoutVariant, type LayoutVariant } from '../lib/layout-variant';
+import { bindingLabel, bindingRaw, isUnbound } from '../lib/binding-label';
 import { cn } from '../lib/utils';
 
 interface KeymapViewProps {
@@ -80,11 +83,60 @@ const KEY_OPTIONS: KeyOption[] = [
   { label: 'FAV', group: 'BROWSER', build: () => consumer(CONSUMER.Favorites) },
 ];
 
-export function KeymapView({ device: _device }: KeymapViewProps) {
+type ReadState =
+  | { status: 'idle' }
+  | { status: 'reading' }
+  | { status: 'ok'; base: Keymap; fn: Keymap; at: Date }
+  | { status: 'error'; message: string };
+
+const sameBinding = (a: KeyBinding, b: KeyBinding) =>
+  a.page === b.page &&
+  a.usageLow === b.usageLow &&
+  a.usageHigh === b.usageHigh &&
+  (a.modifiers ?? 0) === (b.modifiers ?? 0);
+
+export function KeymapView({ device }: KeymapViewProps) {
   const [layer, setLayer] = useState<0 | 1>(LAYER.BASE);
   const [selected, setSelected] = useState<PhysicalKey | null>(null);
   // Local labeled-overrides for visual feedback. Real read/write to come.
   const [overrides, setOverrides] = useState<Record<number, string>>({});
+  const { variant, layout, setVariant } = useLayoutVariant();
+  const readOnly = variant === 'iso';
+  const [read, setRead] = useState<ReadState>({ status: 'idle' });
+
+  // Read both layers. This only sends read commands (0x10 / 0x26); it never
+  // writes the keymap or flashes anything.
+  const readFromDevice = async () => {
+    setRead({ status: 'reading' });
+    try {
+      const base = await device.readKeymap(LAYER.BASE);
+      const fn = await device.readKeymap(LAYER.FN);
+      setRead({ status: 'ok', base, fn, at: new Date() });
+    } catch (err) {
+      setRead({
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Unknown read error',
+      });
+    }
+  };
+
+  const deviceMap = read.status === 'ok' ? (layer === LAYER.BASE ? read.base : read.fn) : null;
+
+  // Labels from the keyboard: an empty slot keeps its printed legend (the
+  // firmware's default); on the base layer, only differences are relabeled.
+  const deviceLabels = useMemo(() => {
+    if (!deviceMap) return {};
+    const out: Record<number, string> = {};
+    for (const k of layout.keys) {
+      const b = deviceMap[k.slot];
+      if (!b || isUnbound(b)) continue;
+      if (layer === LAYER.BASE && sameBinding(b, k.defaultBase)) continue;
+      out[k.slot] = bindingLabel(b);
+    }
+    return out;
+  }, [deviceMap, layout, layer]);
+
+  const labelOverrides = readOnly ? deviceLabels : { ...deviceLabels, ...overrides };
 
   const handleKeyPick = (option: KeyOption) => {
     if (!selected) return;
@@ -97,16 +149,34 @@ export function KeymapView({ device: _device }: KeymapViewProps) {
       <SectionHeader
         index="01"
         label="KEYMAP"
-        subtitle="Click any key to remap it. Switch between the base layer and the FN layer with the toggle. Push the whole map to your keyboard when you're ready."
+        subtitle={
+          readOnly
+            ? 'ISO layout, read-only. Read the keymap from your keyboard, then click a key to see what it does on the base and FN layers. Nothing is written to the keyboard.'
+            : "Click any key to remap it. Switch between the base layer and the FN layer with the toggle. Push the whole map to your keyboard when you're ready."
+        }
         action={
           <div className="flex items-center gap-2">
+            <VariantToggle
+              variant={variant}
+              onChange={(v) => {
+                setVariant(v);
+                setSelected(null);
+              }}
+            />
             <LayerToggle layer={layer} onChange={setLayer} />
-            <Button variant="secondary" size="md">
+            <Button
+              variant="secondary"
+              size="md"
+              onClick={readFromDevice}
+              loading={read.status === 'reading'}
+            >
               READ FROM DEVICE
             </Button>
-            <Button size="md" disabled={Object.keys(overrides).length === 0}>
-              PUSH MAP
-            </Button>
+            {!readOnly && (
+              <Button size="md" disabled={Object.keys(overrides).length === 0}>
+                PUSH MAP
+              </Button>
+            )}
           </div>
         }
       />
@@ -116,20 +186,58 @@ export function KeymapView({ device: _device }: KeymapViewProps) {
           <span className="text-text-muted">
             LAYER <span className="text-phosphor">{layer === 0 ? 'BASE' : 'FN'}</span>
           </span>
-          <span className="text-text-muted">
-            REMAPPED <span className="text-phosphor">{Object.keys(overrides).length}</span> / {ND75_LAYOUT.length}
-          </span>
+          {readOnly ? (
+            <span className="text-text-muted">
+              {layout.name} · READ-ONLY ·{' '}
+              {read.status === 'ok' ? (
+                <>
+                  READ <span className="text-phosphor">{read.at.toLocaleTimeString()}</span>
+                </>
+              ) : read.status === 'error' ? (
+                <span className="text-danger">READ FAILED</span>
+              ) : (
+                'NOT READ YET'
+              )}
+            </span>
+          ) : (
+            <span className="text-text-muted">
+              REMAPPED <span className="text-phosphor">{Object.keys(overrides).length}</span> / {layout.keys.length}
+            </span>
+          )}
         </div>
         <KeyboardLayout
+          layout={layout}
           selectedSlot={selected?.slot ?? null}
-          labelOverrides={overrides}
+          labelOverrides={labelOverrides}
           fnLayerActive={layer === LAYER.FN}
           onKeySelect={setSelected}
         />
+        {read.status === 'error' && (
+          <p className="mt-4 text-xs text-danger">Couldn't read the keymap: {read.message}</p>
+        )}
+        {layout.fixedKeys.length > 0 && (
+          <ul className="mt-4 space-y-1 text-2xs text-text-faint">
+            {layout.fixedKeys.map((f) => (
+              <li key={`${f.row}-${f.col}`}>
+                <span className="text-text-muted">DASHED KEY {f.label}{f.sublabel}:</span> {f.note}
+              </li>
+            ))}
+          </ul>
+        )}
       </Panel>
 
+      {/* Read-only key details (ISO view) */}
+      {readOnly && selected && (
+        <KeyDetails
+          k={selected}
+          base={read.status === 'ok' ? read.base[selected.slot] : undefined}
+          fn={read.status === 'ok' ? read.fn[selected.slot] : undefined}
+          onClose={() => setSelected(null)}
+        />
+      )}
+
       {/* Key picker drawer */}
-      {selected && (
+      {!readOnly && selected && (
         <div
           className="fixed inset-0 z-40 bg-slate-900/40 backdrop-blur-sm flex items-end justify-center"
           onClick={() => setSelected(null)}
@@ -205,4 +313,83 @@ function groupBy<T, K extends string>(items: T[], keyFn: (item: T) => K): Record
     out[key].push(item);
   }
   return out;
+}
+
+function VariantToggle({
+  variant,
+  onChange,
+}: {
+  variant: LayoutVariant;
+  onChange: (v: LayoutVariant) => void;
+}) {
+  return (
+    <div className="inline-flex border border-ink-400" role="group" aria-label="Physical layout">
+      {(['ansi', 'iso'] as const).map((v) => (
+        <button
+          key={v}
+          onClick={() => onChange(v)}
+          aria-pressed={variant === v}
+          className={cn(
+            'h-10 px-4 text-2xs tracking-widest uppercase border-r border-ink-400 last:border-r-0',
+            variant === v ? 'text-phosphor bg-phosphor/10' : 'text-text-muted hover:text-text-primary'
+          )}
+        >
+          {v}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function KeyDetails({
+  k,
+  base,
+  fn,
+  onClose,
+}: {
+  k: PhysicalKey;
+  base: KeyBinding | undefined;
+  fn: KeyBinding | undefined;
+  onClose: () => void;
+}) {
+  const row = (name: string, b: KeyBinding | undefined) => (
+    <div className="flex items-baseline justify-between gap-4 py-2 border-b border-ink-600 last:border-b-0">
+      <span className="text-2xs tracking-widest uppercase text-text-muted">{name}</span>
+      {b === undefined ? (
+        <span className="text-xs text-text-faint">Not read yet</span>
+      ) : isUnbound(b) ? (
+        <span className="text-xs text-text-secondary">
+          Empty slot <span className="text-text-faint font-mono">(00 00 00 00)</span>
+        </span>
+      ) : (
+        <span className="text-xs text-text-primary">
+          <span className="text-phosphor">{bindingLabel(b)}</span>{' '}
+          <span className="text-text-faint font-mono">{bindingRaw(b)}</span>
+        </span>
+      )}
+    </div>
+  );
+  return (
+    <Panel padding="lg">
+      <div className="flex items-start justify-between mb-3">
+        <div>
+          <div className="text-2xs tracking-widest uppercase text-text-muted">
+            KEY // SLOT {k.slot.toString().padStart(3, '0')} · PAGE {k.page} · PAGENUMBER {k.pageNumber}
+          </div>
+          <div className="text-lg text-text-primary mt-1">
+            {k.label}
+            {k.sublabel ? ` ${k.sublabel}` : ''}
+          </div>
+        </div>
+        <Button variant="ghost" size="sm" onClick={onClose}>
+          CLOSE
+        </Button>
+      </div>
+      {row('BASE LAYER', base)}
+      {row('FN LAYER', fn)}
+      <p className="mt-3 text-2xs text-text-faint">
+        Read-only view. Remapping from the ISO layout is not enabled yet.
+      </p>
+    </Panel>
+  );
 }

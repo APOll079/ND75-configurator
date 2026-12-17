@@ -10,7 +10,7 @@ import { Panel } from '../components/Panel';
 import { Button } from '../components/Button';
 import { SectionHeader } from '../components/SectionHeader';
 import { KeyboardLayout } from '../components/KeyboardLayout';
-import { ND75_LAYOUT } from '../lib/nd75-layout';
+import { useLayoutVariant } from '../lib/layout-variant';
 import { cn, rgbToHex, hexToRgb } from '../lib/utils';
 
 interface LightingViewProps {
@@ -19,6 +19,7 @@ interface LightingViewProps {
 
 export function LightingView({ device }: LightingViewProps) {
   const [state, setState] = useState<RGBState>(DEFAULT_RGB_STATE);
+  const { layout } = useLayoutVariant();
   const [pushing, setPushing] = useState(false);
   const [lastPush, setLastPush] = useState<{ ok: boolean; message: string } | null>(null);
 
@@ -78,11 +79,12 @@ export function LightingView({ device }: LightingViewProps) {
             PREVIEW
           </div>
           <KeyboardLayout
+            layout={layout}
             keyColors={
               state.mode === LightingMode.Off
                 ? {}
                 : Object.fromEntries(
-                    ND75_LAYOUT.map((k) => [k.slot, hex])
+                    layout.keys.map((k) => [k.slot, hex])
                   )
             }
           />

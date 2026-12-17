@@ -13,6 +13,11 @@ import { StatusPill } from '../components/StatusPill';
 import { ND75_LAYOUT } from '../lib/nd75-layout';
 import { defaultBaseKeymap, keymapWithOverrides } from '../lib/preset-keymap';
 import { cn } from '../lib/utils';
+import { useLayoutVariant } from '../lib/layout-variant';
+
+const ISO_WRITE_BLOCKED =
+  'Writes are off while the ISO layout is selected: Quick Actions builds a full ANSI base map, ' +
+  'which would clear the ISO key next to Enter (slot 6.11) and any other remaps on the board.';
 
 interface QuickActionsViewProps {
   device: ND75Device;
@@ -49,6 +54,8 @@ interface PushState {
 export function QuickActionsView({ device }: QuickActionsViewProps) {
   const [assignments, setAssignments] = useState<Record<string, string>>({});
   const [push, setPush] = useState<PushState>({ status: 'idle' });
+  const { variant } = useLayoutVariant();
+  const writesBlocked = variant === 'iso';
 
   const targets = useMemo(
     () => ND75_LAYOUT.filter((k) => TARGET_KEYS.includes(k.label)),
@@ -83,6 +90,7 @@ export function QuickActionsView({ device }: QuickActionsViewProps) {
   };
 
   const apply = async () => {
+    if (writesBlocked) return;
     const overrides = new Map<number, KeyBinding>();
     for (const [actionId, slotStr] of Object.entries(assignments)) {
       if (!slotStr) continue;
@@ -110,6 +118,7 @@ export function QuickActionsView({ device }: QuickActionsViewProps) {
   };
 
   const restore = async () => {
+    if (writesBlocked) return;
     setPush({ status: 'pushing' });
     try {
       await device.writeKeymap(LAYER.BASE, defaultBaseKeymap());
@@ -162,12 +171,23 @@ export function QuickActionsView({ device }: QuickActionsViewProps) {
               }
               blink={push.status === 'pushing'}
             />
-            <Button onClick={apply} loading={push.status === 'pushing'}>
+            <Button
+              onClick={apply}
+              loading={push.status === 'pushing'}
+              disabled={writesBlocked}
+              title={writesBlocked ? ISO_WRITE_BLOCKED : undefined}
+            >
               APPLY
             </Button>
           </div>
         }
       />
+
+      {writesBlocked && (
+        <Panel padding="md">
+          <p className="text-sm text-text-secondary">{ISO_WRITE_BLOCKED}</p>
+        </Panel>
+      )}
 
       <Panel padding="lg">
         <div className="text-2xs tracking-widest uppercase text-text-muted mb-4">
@@ -233,7 +253,12 @@ export function QuickActionsView({ device }: QuickActionsViewProps) {
               bindings are not touched.
             </p>
           </div>
-          <Button variant="danger" onClick={restore}>
+          <Button
+            variant="danger"
+            onClick={restore}
+            disabled={writesBlocked}
+            title={writesBlocked ? ISO_WRITE_BLOCKED : undefined}
+          >
             RESTORE DEFAULTS
           </Button>
         </div>

@@ -37,21 +37,58 @@ export interface PhysicalKey {
   width: number;
   /** Default binding on the base layer. */
   defaultBase: KeyBinding;
+  /**
+   * Non-rectangular cap. `iso-enter` spans this row and the next: the top
+   * part is `width` wide at `col`, the bottom part is `ISO_ENTER_BOTTOM`
+   * wide and right-aligned with the top.
+   */
+  shape?: 'iso-enter';
 }
 
-const U = 4;
+/**
+ * A physical key the app can draw but cannot address: it has no slot in the
+ * keymap the official configurator exposes, so it can't be read or remapped.
+ */
+export interface FixedKey {
+  label: string;
+  sublabel?: string;
+  row: number;
+  col: number;
+  width: number;
+  /** Tooltip / detail text explaining why the key is fixed. */
+  note: string;
+}
 
-interface KeyDef {
+/** A complete drawable layout variant. */
+export interface KeyboardLayoutDef {
+  id: 'ansi' | 'iso';
+  name: string;
+  keys: PhysicalKey[];
+  fixedKeys: FixedKey[];
+  knob: { row: number; col: number; diameter: number };
+  /** Width in 0.25u units. */
+  width: number;
+  /** Height in 0.25u units. */
+  height: number;
+}
+
+/** Width of the lower part of an ISO Enter, in 0.25u units (1.25u). */
+export const ISO_ENTER_BOTTOM = 5;
+
+export const U = 4;
+
+export interface KeyDef {
   page: number;
   pageNumber: number;
   label: string;
   sublabel?: string;
   fnLabel?: string;
   width?: number;
+  shape?: 'iso-enter';
   binding: KeyBinding;
 }
 
-function layoutRow(rowIndex: number, defs: KeyDef[]): PhysicalKey[] {
+export function layoutRow(rowIndex: number, defs: KeyDef[]): PhysicalKey[] {
   let col = 0;
   return defs.map((d) => {
     const width = d.width ?? U;
@@ -67,13 +104,14 @@ function layoutRow(rowIndex: number, defs: KeyDef[]): PhysicalKey[] {
     };
     if (d.sublabel !== undefined) k.sublabel = d.sublabel;
     if (d.fnLabel !== undefined) k.fnLabel = d.fnLabel;
+    if (d.shape !== undefined) k.shape = d.shape;
     col += width;
     return k;
   });
 }
 
 // Row 0: Esc, F1-F12, Delete, Insert (15 keys, all 1u)
-const ROW_0 = layoutRow(0, [
+export const ROW_0 = layoutRow(0, [
   { page: 0, pageNumber: 1, label: 'ESC', fnLabel: 'Reset', binding: key(KEY.Escape) },
   { page: 0, pageNumber: 2, label: 'F1', binding: key(KEY.F1) },
   { page: 0, pageNumber: 3, label: 'F2', binding: key(KEY.F2) },
@@ -92,7 +130,7 @@ const ROW_0 = layoutRow(0, [
 ]);
 
 // Row 1: ` 1-0 - = Backspace(2u) PgUp
-const ROW_1 = layoutRow(1, [
+export const ROW_1 = layoutRow(1, [
   { page: 1, pageNumber: 3, label: '`', sublabel: '~', binding: key(KEY.Grave) },
   { page: 1, pageNumber: 4, label: '1', sublabel: '!', binding: key(KEY.Num1) },
   { page: 1, pageNumber: 5, label: '2', sublabel: '@', binding: key(KEY.Num2) },
@@ -111,7 +149,7 @@ const ROW_1 = layoutRow(1, [
 ]);
 
 // Row 2: Tab(1.5u) Q-P [ ] \(1.5u) PgDn
-const ROW_2 = layoutRow(2, [
+export const ROW_2 = layoutRow(2, [
   { page: 2, pageNumber: 5, label: 'TAB', width: U * 1.5, binding: key(KEY.Tab) },
   { page: 2, pageNumber: 6, label: 'Q', binding: key(KEY.Q) },
   { page: 2, pageNumber: 7, label: 'W', binding: key(KEY.W) },
@@ -130,7 +168,7 @@ const ROW_2 = layoutRow(2, [
 ]);
 
 // Row 3: Caps(1.75u) A-L ; ' Enter(2.25u)
-const ROW_3 = layoutRow(3, [
+export const ROW_3 = layoutRow(3, [
   { page: 3, pageNumber: 7, label: 'CAPS', width: U * 1.75, binding: key(KEY.CapsLock) },
   { page: 3, pageNumber: 8, label: 'A', binding: key(KEY.A) },
   { page: 3, pageNumber: 9, label: 'S', binding: key(KEY.S) },
@@ -147,7 +185,7 @@ const ROW_3 = layoutRow(3, [
 ]);
 
 // Row 4: LShift(2.25u) Z-/ RShift(1.75u) Up
-const ROW_4 = layoutRow(4, [
+export const ROW_4 = layoutRow(4, [
   { page: 4, pageNumber: 9, label: 'SHIFT', width: U * 2.25, binding: key(KEY.LeftShift) },
   { page: 4, pageNumber: 10, label: 'Z', binding: key(KEY.Z) },
   { page: 4, pageNumber: 11, label: 'X', binding: key(KEY.X) },
@@ -164,7 +202,7 @@ const ROW_4 = layoutRow(4, [
 ]);
 
 // Row 5: LCtrl(1.25u) Win(1.25u) Alt(1.25u) Space(6.25u) Fn(1u) RCtrl(1u) Left(1u) Down(1u) Right(1u)
-const ROW_5 = layoutRow(5, [
+export const ROW_5 = layoutRow(5, [
   { page: 5, pageNumber: 11, label: 'CTRL', width: U * 1.25, binding: key(KEY.LeftCtrl) },
   { page: 5, pageNumber: 12, label: 'WIN', width: U * 1.25, binding: key(KEY.LeftWin) },
   { page: 5, pageNumber: 13, label: 'ALT', width: U * 1.25, binding: key(KEY.LeftAlt) },
@@ -196,3 +234,14 @@ export const KNOB = {
 export const LAYOUT_WIDTH = 64; // 15u keys + 1u knob slot = 16u
 /** Total layout height in 0.25u units. */
 export const LAYOUT_HEIGHT = 24;
+
+/** The stock (ANSI) ND75 layout, as upstream Control Room draws it. */
+export const ND75_ANSI: KeyboardLayoutDef = {
+  id: 'ansi',
+  name: 'ANSI',
+  keys: ND75_LAYOUT,
+  fixedKeys: [],
+  knob: KNOB,
+  width: LAYOUT_WIDTH,
+  height: LAYOUT_HEIGHT,
+};

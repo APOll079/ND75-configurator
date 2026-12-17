@@ -32,6 +32,18 @@ pnpm -F @control-room/protocol test
 pnpm -F @control-room/protocol build
 ```
 
+## ISO layout (ND75 ISO)
+
+The Keymap tab has an **ANSI / ISO** switch (saved in the browser). ISO draws ISO Enter, the ISO key
+next to Enter (slot 6.11, as numbered by the official configurator) and a split left Shift. The key
+left of Z has no slot in the official configurator's data; the firmware sends KEY_102ND (`<` `>`) for
+it, so it is drawn dashed and can't be read or remapped. The ISO view is read-only: **Read from
+device** reads both layers, and clicking a key shows its base and FN bindings. While ISO is
+selected, Quick Actions writes are disabled, because they push a full ANSI base map.
+
+WebHID needs a Chromium-based browser. On Linux, Chromium also needs read/write access to the
+keyboard's `hidraw` nodes (usually a udev rule for vendor `36b5`, product `2ba7`).
+
 ## License
 
 MIT. See `LICENSE`.

@@ -1,7 +1,14 @@
 import { cn } from '../lib/utils';
-import { ND75_LAYOUT, LAYOUT_WIDTH, LAYOUT_HEIGHT, KNOB, type PhysicalKey } from '../lib/nd75-layout';
+import {
+  ND75_ANSI,
+  ISO_ENTER_BOTTOM,
+  type KeyboardLayoutDef,
+  type PhysicalKey,
+} from '../lib/nd75-layout';
 
 interface KeyboardLayoutProps {
+  /** Which physical layout to draw. Defaults to ANSI. */
+  layout?: KeyboardLayoutDef;
   /** Currently selected slot index. */
   selectedSlot?: number | null;
   /** Per-slot color overrides (e.g. for the lighting view to preview RGB). */
@@ -30,9 +37,11 @@ export function KeyboardLayout({
   fnLayerActive = false,
   onKeySelect,
   className,
+  layout = ND75_ANSI,
 }: KeyboardLayoutProps) {
-  const widthPx = LAYOUT_WIDTH * SCALE + 24;
-  const heightPx = LAYOUT_HEIGHT * SCALE + 24;
+  const widthPx = layout.width * SCALE + 24;
+  const heightPx = layout.height * SCALE + 24;
+  const KNOB = layout.knob;
 
   return (
     <div className={cn('relative w-full', className)}>
@@ -41,7 +50,7 @@ export function KeyboardLayout({
         className="w-full h-auto"
         xmlns="http://www.w3.org/2000/svg"
         role="img"
-        aria-label="ND75 keyboard layout"
+        aria-label={`ND75 ${layout.name} keyboard layout`}
       >
         <defs>
           <linearGradient id="keyFill" x1="0%" y1="0%" x2="0%" y2="100%">
@@ -70,11 +79,15 @@ export function KeyboardLayout({
         </defs>
 
         <g transform="translate(12, 12)">
-          {ND75_LAYOUT.map((k) => {
+          {layout.keys.map((k) => {
             const x = k.col * SCALE + GAP / 2;
             const y = k.row * (4 * SCALE) + GAP / 2;
             const w = k.width * SCALE - GAP;
-            const h = 4 * SCALE - GAP;
+            const isoEnter = k.shape === 'iso-enter';
+            // ISO Enter spans two rows; its lower part is right-aligned.
+            const h = (isoEnter ? 8 : 4) * SCALE - GAP;
+            const rowH = 4 * SCALE - GAP;
+            const bx = isoEnter ? (k.width - ISO_ENTER_BOTTOM) * SCALE : 0;
             const isSelected = selectedSlot === k.slot;
             const colorOverride = keyColors?.[k.slot];
             const label = labelOverrides?.[k.slot] ?? k.label;
@@ -88,11 +101,10 @@ export function KeyboardLayout({
                 className="group"
               >
                 {/* Key cap body */}
-                <rect
-                  width={w}
-                  height={h}
-                  rx={RADIUS}
-                  ry={RADIUS}
+                <KeyCap
+                  w={w}
+                  h={h}
+                  isoEnter={isoEnter ? { rowH, bx } : undefined}
                   fill={
                     colorOverride
                       ? colorOverride
@@ -114,7 +126,7 @@ export function KeyboardLayout({
                   <>
                     <SelectionBracket x={0} y={0} w={4} h={4} />
                     <SelectionBracket x={w} y={0} w={-4} h={4} />
-                    <SelectionBracket x={0} y={h} w={4} h={-4} />
+                    <SelectionBracket x={bx} y={h} w={4} h={-4} />
                     <SelectionBracket x={w} y={h} w={-4} h={-4} />
                   </>
                 )}
@@ -134,7 +146,7 @@ export function KeyboardLayout({
                 )}
                 {/* Main label */}
                 <text
-                  x={4}
+                  x={bx + 4}
                   y={h - 4}
                   fontSize={label.length > 3 ? 6 : 9}
                   textAnchor="start"
@@ -145,6 +157,40 @@ export function KeyboardLayout({
                   style={{ pointerEvents: 'none' }}
                 >
                   {label}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Keys the protocol can't address: drawn dashed, not clickable. */}
+          {layout.fixedKeys.map((f) => {
+            const x = f.col * SCALE + GAP / 2;
+            const y = f.row * (4 * SCALE) + GAP / 2;
+            const w = f.width * SCALE - GAP;
+            const h = 4 * SCALE - GAP;
+            return (
+              <g key={`fixed-${f.row}-${f.col}`} transform={`translate(${x}, ${y})`}>
+                <title>{f.note}</title>
+                <rect
+                  width={w}
+                  height={h}
+                  rx={RADIUS}
+                  ry={RADIUS}
+                  fill="#10141a"
+                  stroke="#4a515c"
+                  strokeWidth={1}
+                  strokeDasharray="3 2"
+                />
+                {f.sublabel && (
+                  <text x={w - 4} y={9} fontSize={6} textAnchor="end" fill="#4a515c"
+                    fontFamily="JetBrains Mono, monospace">
+                    {f.sublabel}
+                  </text>
+                )}
+                <text x={4} y={h - 4} fontSize={9} fill="#5b626d"
+                  fontFamily="JetBrains Mono, monospace" fontWeight={500}
+                  className="select-none" style={{ pointerEvents: 'none' }}>
+                  {f.label}
                 </text>
               </g>
             );
@@ -195,4 +241,35 @@ function SelectionBracket({ x, y, w, h }: { x: number; y: number; w: number; h: 
       <line x1={0} y1={0} x2={0} y2={h} stroke="#5dd674" strokeWidth="1.5" />
     </g>
   );
+}
+
+/** Key cap outline: a rounded rect, or the ISO Enter "inverted L". */
+function KeyCap({
+  w,
+  h,
+  isoEnter,
+  ...rest
+}: {
+  w: number;
+  h: number;
+  isoEnter?: { rowH: number; bx: number } | undefined;
+} & React.SVGProps<SVGRectElement> & React.SVGProps<SVGPathElement>) {
+  if (!isoEnter) {
+    return <rect width={w} height={h} rx={RADIUS} ry={RADIUS} {...(rest as React.SVGProps<SVGRectElement>)} />;
+  }
+  const { rowH, bx } = isoEnter;
+  const r = RADIUS;
+  // Clockwise from the top-left corner, rounding the six outer corners and
+  // the inner corner where the top part meets the lower part.
+  const d = [
+    `M ${r} 0`,
+    `H ${w - r}`, `Q ${w} 0 ${w} ${r}`,
+    `V ${h - r}`, `Q ${w} ${h} ${w - r} ${h}`,
+    `H ${bx + r}`, `Q ${bx} ${h} ${bx} ${h - r}`,
+    `V ${rowH + r}`, `Q ${bx} ${rowH} ${bx - r} ${rowH}`,
+    `H ${r}`, `Q 0 ${rowH} 0 ${rowH - r}`,
+    `V ${r}`, `Q 0 0 ${r} 0`,
+    'Z',
+  ].join(' ');
+  return <path d={d} {...(rest as React.SVGProps<SVGPathElement>)} />;
 }
