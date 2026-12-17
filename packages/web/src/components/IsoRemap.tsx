@@ -1,17 +1,21 @@
 import { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { encodeBinding, type KeyBinding } from '@control-room/protocol';
 import { Button } from './Button';
-import { Panel } from './Panel';
-import { cn } from '../lib/utils';
 import { bindingLabel, isUnbound } from '../lib/binding-label';
-import { buildCatalog, COMBO_MODIFIERS, withModifiers, type CatalogEntry } from '../lib/key-catalog';
+import {
+  buildCatalog,
+  COMBO_MODIFIERS,
+  withModifiers,
+  type CatalogEntry,
+} from '../lib/key-catalog';
 import { printedLegend, type LegendSet } from '../lib/legends';
 import type { PhysicalKey } from '../lib/nd75-layout';
 
 const hex = (bytes: readonly number[]) =>
   bytes.map((b) => b.toString(16).padStart(2, '0')).join(' ');
 
-/** Bottom drawer listing everything the key can be changed to. */
+/** Side panel listing everything the key can be changed to. */
 export function KeyPicker({
   k,
   layerName,
@@ -30,83 +34,74 @@ export function KeyPicker({
   const groups = useMemo(() => buildCatalog(legends), [legends]);
   const [mods, setMods] = useState(0);
   const pick = (e: CatalogEntry) => onPick(withModifiers(e, mods));
+  const modNames = COMBO_MODIFIERS.filter(([, bit]) => (mods & bit) !== 0).map(([n]) => n);
+  const name = printedLegend(k, legends).label;
 
-  return (
-    <div
-      className="fixed inset-0 z-40 bg-slate-900/40 backdrop-blur-sm flex items-end justify-center"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-5xl bg-white rounded-t-xl border-t border-ink-500 max-h-[85vh] overflow-auto shadow-elevated"
+  return createPortal(
+    <div className="fixed inset-0 z-40 bg-text-primary/20" onClick={onClose}>
+      <aside
+        className="absolute right-0 top-0 h-full w-full max-w-xl bg-ink-950 border-l border-ink-500 overflow-y-auto shadow-elevated"
         onClick={(e) => e.stopPropagation()}
+        aria-label={`Change ${name}`}
       >
-        <div className="sticky top-0 z-10 bg-white/95 backdrop-blur-md border-b border-ink-600 px-6 py-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <div className="text-2xs tracking-widest uppercase text-text-muted">
-                CHANGE // {layerName} LAYER // SLOT {k.slot.toString().padStart(3, '0')}
-              </div>
-              <div className="text-lg text-text-primary mt-1">
-                {printedLegend(k, legends).label} now does:{' '}
-                <span className="text-phosphor">
-                  {current === undefined
-                    ? 'not read'
-                    : isUnbound(current)
-                      ? 'its default (slot empty)'
-                      : bindingLabel(current, legends)}
-                </span>
-              </div>
-            </div>
+        <div className="sticky top-0 z-10 bg-ink-950 border-b border-ink-600 px-6 pt-5 pb-4">
+          <div className="flex items-baseline justify-between gap-4">
+            <h2 className="text-lg font-semibold">Change {name}</h2>
             <Button variant="ghost" size="sm" onClick={onClose}>
-              CLOSE
+              Close
             </Button>
           </div>
-          <div className="mt-3 flex flex-wrap items-center gap-2 text-2xs tracking-widest uppercase">
-            <span className="text-text-muted">HOLD WITH (FOR COMBOS):</span>
+          <p className="mt-1 text-sm text-text-secondary">
+            {layerName} layer, slot {k.slot}. Right now it{' '}
+            {current === undefined
+              ? 'hasn\u2019t been read'
+              : isUnbound(current)
+                ? 'does its default'
+                : `sends ${bindingLabel(current, legends)}`}
+            .
+          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+            <span className="text-text-muted">Hold with</span>
             {COMBO_MODIFIERS.map(([label, bit]) => (
-              <button
-                key={bit}
-                onClick={() => setMods((m) => m ^ bit)}
-                aria-pressed={(mods & bit) !== 0}
-                className={cn(
-                  'h-8 px-3 border',
-                  (mods & bit) !== 0
-                    ? 'border-phosphor text-phosphor bg-phosphor/10'
-                    : 'border-ink-400 text-text-muted hover:text-text-primary'
-                )}
-              >
+              <label key={bit} className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="accent-text-primary"
+                  checked={(mods & bit) !== 0}
+                  onChange={() => setMods((m) => m ^ bit)}
+                />
                 {label}
-              </button>
+              </label>
             ))}
-            {mods !== 0 && (
-              <span className="text-text-faint normal-case tracking-normal">
-                Applies to letters, numbers, symbols and other keyboard keys.
-              </span>
-            )}
           </div>
         </div>
-        <div className="p-6">
-          {groups.map((g) => (
-            <div key={g.name} className="mb-6 last:mb-0">
-              <div className="text-2xs tracking-widest uppercase text-text-muted mb-1">{g.name}</div>
-              {g.note && <div className="text-2xs text-text-faint mb-2">{g.note}</div>}
-              <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-10 gap-1.5">
-                {g.entries.map((e) => (
-                  <button
-                    key={e.id}
-                    onClick={() => pick(e)}
-                    title={e.note}
-                    className="h-10 px-1 border border-ink-400 text-xs text-text-secondary hover:border-phosphor hover:text-phosphor hover:bg-phosphor/5 transition-colors"
-                  >
-                    {mods !== 0 && e.combinable ? bindingLabel(withModifiers(e, mods), legends) : e.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ))}
+        <div className="px-6 py-5 space-y-6">
+          {groups.map((g) => {
+            const usable = mods === 0 ? g.entries : g.entries.filter((e) => e.combinable);
+            if (usable.length === 0) return null;
+            return (
+              <section key={g.name}>
+                <h3 className="text-sm font-medium">{g.name}</h3>
+                {g.note && <p className="text-sm text-text-muted">{g.note}</p>}
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {usable.map((e) => (
+                    <button
+                      key={e.id}
+                      onClick={() => pick(e)}
+                      title={e.note}
+                      className="min-w-[2.5rem] h-9 px-2.5 rounded border border-ink-500 bg-ink-950 text-sm hover:border-text-primary hover:bg-ink-800"
+                    >
+                      {mods !== 0 ? [...modNames, e.label].join('+') : e.label}
+                    </button>
+                  ))}
+                </div>
+              </section>
+            );
+          })}
         </div>
-      </div>
-    </div>
+      </aside>
+    </div>,
+    document.body
   );
 }
 
@@ -143,44 +138,49 @@ export function ConfirmChange({
   const toBytes = to ? encodeBinding(to) : null;
   const busy = write.status === 'busy';
   return (
-    <Panel padding="lg">
-      <div className="text-2xs tracking-widest uppercase text-text-muted mb-2">{title}</div>
-      <div className="text-sm text-text-primary">
-        {layerName} layer · key <strong>{printedLegend(k, legends).label}</strong> · slot {k.slot} (page {k.page}, position {k.pageNumber})
-      </div>
-      <div className="mt-3 grid grid-cols-[auto,1fr] gap-x-4 gap-y-1 text-sm">
-        <span className="text-text-muted">From</span>
-        <span className="font-mono">{hex(fromBytes)}</span>
-        <span className="text-text-muted">To</span>
-        <span className="font-mono">
+    <div
+      className="bg-ink-950 border border-ink-500 rounded-lg shadow-elevated p-6"
+      role="dialog"
+      aria-label={title}
+    >
+      <h2 className="text-lg font-semibold">{title}</h2>
+      <p className="mt-1 text-sm text-text-secondary">
+        {printedLegend(k, legends).label} on the {layerName.toLowerCase()} layer (slot {k.slot},
+        page {k.page}, position {k.pageNumber})
+      </p>
+      <dl className="mt-4 grid grid-cols-[4rem,1fr] gap-y-1 text-sm">
+        <dt className="text-text-muted">Now</dt>
+        <dd className="font-mono">{hex(fromBytes)}</dd>
+        <dt className="text-text-muted">New</dt>
+        <dd>
           {toBytes ? (
             <>
-              {hex(toBytes)} <span className="font-sans text-phosphor">({bindingLabel(to!, legends)})</span>
+              <span className="font-mono">{hex(toBytes)}</span>{' '}
+              <span className="ml-3 font-medium">{bindingLabel(to!, legends)}</span>
             </>
           ) : (
             'the whole layer as it was before your last change'
           )}
-        </span>
-      </div>
-      <p className="mt-3 text-xs text-text-secondary leading-relaxed">
-        The app reads this layer again, checks it hasn't changed since your last read, changes only these 4
-        bytes, writes the layer, then reads it back to check. Nothing else on the keyboard is touched, and no
-        firmware is flashed.
+        </dd>
+      </dl>
+      <p className="mt-4 text-sm text-text-muted leading-relaxed">
+        The layer is read again first; if it changed since your last read, nothing is written. Only
+        these 4 bytes change, and the result is read back to check. No firmware is flashed.
       </p>
-      {write.status === 'busy' && <p className="mt-3 text-xs text-text-muted">{write.step}…</p>}
-      {write.status === 'error' && <p className="mt-3 text-xs text-danger">{write.message}</p>}
-      <div className="mt-4 flex flex-wrap gap-2">
+      {write.status === 'busy' && <p className="mt-3 text-sm text-text-muted">{write.step}…</p>}
+      {write.status === 'error' && <p className="mt-3 text-sm text-danger">{write.message}</p>}
+      <div className="mt-5 flex flex-wrap items-center gap-2">
         <Button onClick={onConfirm} loading={busy}>
-          WRITE TO KEYBOARD
+          Write to keyboard
         </Button>
         <Button variant="secondary" onClick={onBackup} disabled={busy}>
-          DOWNLOAD BACKUP FIRST
+          Save backup first
         </Button>
         <Button variant="ghost" onClick={onCancel} disabled={busy}>
-          CANCEL
+          Cancel
         </Button>
       </div>
-    </Panel>
+    </div>
   );
 }
 
@@ -198,7 +198,9 @@ export function downloadBackup(base: readonly Uint8Array[], fn: readonly Uint8Ar
     keyboardJson1: asOfficial(fn),
   };
   const stamp = now.toISOString().slice(0, 16).replace(/[-:T]/g, '');
-  const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(data, null, 1)], {
+    type: 'application/json',
+  });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

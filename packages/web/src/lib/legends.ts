@@ -66,9 +66,9 @@ const EVENT = 'control-room:legends';
 
 function readLegends(): LegendSetId {
   try {
-    return localStorage.getItem(STORAGE_KEY) === 'sv' ? 'sv' : 'us';
+    return localStorage.getItem(STORAGE_KEY) === 'us' ? 'us' : 'sv';
   } catch {
-    return 'us';
+    return 'sv';
   }
 }
 

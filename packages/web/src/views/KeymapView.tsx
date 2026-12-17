@@ -1,11 +1,8 @@
 import { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   type ND75Device,
   LAYER,
-  KEY,
-  CONSUMER,
-  key,
-  consumer,
   type KeyBinding,
   type Keymap,
   type Layer,
@@ -19,78 +16,18 @@ import {
 import { Panel } from '../components/Panel';
 import { Button } from '../components/Button';
 import { SectionHeader } from '../components/SectionHeader';
+import { Segmented } from '../components/Segmented';
 import { KeyboardLayout } from '../components/KeyboardLayout';
 import { ConfirmChange, KeyPicker, downloadBackup, type WriteStatus } from '../components/IsoRemap';
 import { type PhysicalKey } from '../lib/nd75-layout';
-import { useLayoutVariant, type LayoutVariant } from '../lib/layout-variant';
+import { useLayoutVariant } from '../lib/layout-variant';
 import { bindingLabel, bindingRaw, isUnbound } from '../lib/binding-label';
-import { printedLegend, useLegendSet, type LegendSet, type LegendSetId } from '../lib/legends';
+import { printedLegend, useLegendSet, type LegendSet } from '../lib/legends';
 import { cn } from '../lib/utils';
 
 interface KeymapViewProps {
   device: ND75Device;
 }
-
-interface KeyOption {
-  label: string;
-  group: string;
-  build: () => KeyBinding;
-}
-
-const KEY_OPTIONS: KeyOption[] = [
-  // Letters
-  ...Object.entries(KEY)
-    .filter(([k]) => /^[A-Z]$/.test(k))
-    .map(([k, v]) => ({
-      label: k,
-      group: 'LETTERS',
-      build: () => key(v),
-    })),
-  // Numbers
-  ...['Num1', 'Num2', 'Num3', 'Num4', 'Num5', 'Num6', 'Num7', 'Num8', 'Num9', 'Num0'].map((n, i) => ({
-    label: (i + 1) % 10 === 0 ? '0' : `${(i + 1) % 10}`,
-    group: 'NUMBERS',
-    build: () => key((KEY as never)[n]),
-  })),
-  // F keys
-  ...['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12'].map((f) => ({
-    label: f,
-    group: 'FUNCTION',
-    build: () => key((KEY as never)[f]),
-  })),
-  // Modifiers
-  { label: 'CTRL', group: 'MODIFIERS', build: () => key(KEY.LeftCtrl) },
-  { label: 'SHIFT', group: 'MODIFIERS', build: () => key(KEY.LeftShift) },
-  { label: 'ALT', group: 'MODIFIERS', build: () => key(KEY.LeftAlt) },
-  { label: 'CMD/WIN', group: 'MODIFIERS', build: () => key(KEY.LeftWin) },
-  // Navigation
-  { label: 'ESC', group: 'NAV', build: () => key(KEY.Escape) },
-  { label: 'TAB', group: 'NAV', build: () => key(KEY.Tab) },
-  { label: 'ENTER', group: 'NAV', build: () => key(KEY.Enter) },
-  { label: 'SPACE', group: 'NAV', build: () => key(KEY.Space) },
-  { label: 'BKSP', group: 'NAV', build: () => key(KEY.Backspace) },
-  { label: 'DEL', group: 'NAV', build: () => key(KEY.Delete) },
-  { label: 'HOME', group: 'NAV', build: () => key(KEY.Home) },
-  { label: 'END', group: 'NAV', build: () => key(KEY.End) },
-  { label: 'PGUP', group: 'NAV', build: () => key(KEY.PageUp) },
-  { label: 'PGDN', group: 'NAV', build: () => key(KEY.PageDown) },
-  { label: '↑', group: 'NAV', build: () => key(KEY.Up) },
-  { label: '↓', group: 'NAV', build: () => key(KEY.Down) },
-  { label: '←', group: 'NAV', build: () => key(KEY.Left) },
-  { label: '→', group: 'NAV', build: () => key(KEY.Right) },
-  // Media (this is the gold — Fn+F10/F11/F12 mapped to single keys)
-  { label: 'VOL +', group: 'MEDIA', build: () => consumer(CONSUMER.VolumeUp) },
-  { label: 'VOL -', group: 'MEDIA', build: () => consumer(CONSUMER.VolumeDown) },
-  { label: 'MUTE', group: 'MEDIA', build: () => consumer(CONSUMER.Mute) },
-  { label: 'PREV', group: 'MEDIA', build: () => consumer(CONSUMER.PreviousTrack) },
-  { label: 'NEXT', group: 'MEDIA', build: () => consumer(CONSUMER.NextTrack) },
-  { label: 'STOP', group: 'MEDIA', build: () => consumer(CONSUMER.Stop) },
-  // Browser
-  { label: 'BACK', group: 'BROWSER', build: () => consumer(CONSUMER.Back) },
-  { label: 'FWD', group: 'BROWSER', build: () => consumer(CONSUMER.Forward) },
-  { label: 'REFRESH', group: 'BROWSER', build: () => consumer(CONSUMER.Refresh) },
-  { label: 'FAV', group: 'BROWSER', build: () => consumer(CONSUMER.Favorites) },
-];
 
 type ReadState =
   | { status: 'idle' }
@@ -122,16 +59,17 @@ const sameBinding = (a: KeyBinding, b: KeyBinding) =>
 export function KeymapView({ device }: KeymapViewProps) {
   const [layer, setLayer] = useState<0 | 1>(LAYER.BASE);
   const [selected, setSelected] = useState<PhysicalKey | null>(null);
-  // Local labeled-overrides for visual feedback. Real read/write to come.
-  const [overrides, setOverrides] = useState<Record<number, string>>({});
-  const { variant, layout, setVariant } = useLayoutVariant();
-  const { legends, setLegends } = useLegendSet();
-  const readOnly = variant === 'iso';
+  const { layout } = useLayoutVariant();
+  const { legends } = useLegendSet();
   const [read, setRead] = useState<ReadState>({ status: 'idle' });
   const [picking, setPicking] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const [write, setWrite] = useState<WriteStatus>({ status: 'idle' });
-  const [undo, setUndo] = useState<{ layer: Layer; k: PhysicalKey; before: Uint8Array[] } | null>(null);
+  const [undo, setUndo] = useState<{
+    layer: Layer;
+    k: PhysicalKey;
+    before: Uint8Array[];
+  } | null>(null);
 
   // Read both layers. This only sends read commands (0x10 / 0x26); it never
   // writes the keymap or flashes anything.
@@ -159,8 +97,9 @@ export function KeymapView({ device }: KeymapViewProps) {
   };
 
   const deviceMap = read.status === 'ok' ? (layer === LAYER.BASE ? read.base : read.fn) : null;
-  const rawOf = (l: Layer) => (read.status === 'ok' ? (l === LAYER.BASE ? read.rawBase : read.rawFn) : null);
-  const layerName = (l: Layer) => (l === LAYER.BASE ? 'BASE' : 'FN');
+  const rawOf = (l: Layer) =>
+    read.status === 'ok' ? (l === LAYER.BASE ? read.rawBase : read.rawFn) : null;
+  const layerName = (l: Layer) => (l === LAYER.BASE ? 'Base' : 'Fn');
   const rawProblems = read.status === 'ok' ? rawLayerProblems(rawOf(layer)!) : [];
 
   // Write one change (or an undo) byte-exactly: re-read, check nothing changed
@@ -172,7 +111,9 @@ export function KeymapView({ device }: KeymapViewProps) {
       setWrite({ status: 'busy', step: 'Reading the layer again' });
       const fresh = await device.readKeymapRaw(p.layer);
       if (changedSlots(stored, fresh).length > 0) {
-        throw new Error('The keyboard changed since your last read. Click READ FROM DEVICE, then try again.');
+        throw new Error(
+          'The keyboard changed since your last read. Click READ FROM DEVICE, then try again.'
+        );
       }
       const problems = rawLayerProblems(fresh);
       if (problems.length > 0) {
@@ -209,7 +150,10 @@ export function KeymapView({ device }: KeymapViewProps) {
       }
       setPending(null);
     } catch (err) {
-      setWrite({ status: 'error', message: err instanceof Error ? err.message : 'Unknown write error' });
+      setWrite({
+        status: 'error',
+        message: err instanceof Error ? err.message : 'Unknown write error',
+      });
     }
   };
 
@@ -227,162 +171,98 @@ export function KeymapView({ device }: KeymapViewProps) {
     return out;
   }, [deviceMap, layout, layer, legends]);
 
-  const labelOverrides = readOnly ? deviceLabels : { ...deviceLabels, ...overrides };
   const backup = () => read.status === 'ok' && downloadBackup(read.rawBase, read.rawFn);
 
-  const handleKeyPick = (option: KeyOption) => {
-    if (!selected) return;
-    setOverrides((prev) => ({ ...prev, [selected.slot]: option.label }));
-    setSelected(null);
+  const openKey = async (k: PhysicalKey) => {
+    if (write.status === 'busy' || read.status === 'reading') return;
+    setSelected(k);
+    setPending(null);
+    setWrite({ status: 'idle' });
+    if (k.slot === FN_SLOT) return;
+    // A click opens the key menu; the current bytes are needed first.
+    if (read.status !== 'ok' && !(await readFromDevice())) return;
+    setPicking(true);
   };
 
   return (
-    <div className="p-6 lg:p-8 space-y-8">
+    <div className="mx-auto max-w-6xl px-6 py-8 space-y-6">
       <SectionHeader
-        index="01"
-        label="KEYMAP"
-        subtitle={
-          readOnly
-            ? 'ISO layout. Click a key to change it. The keymap is read from your keyboard first, and every change is shown byte by byte before anything is written.'
-            : "Click any key to remap it. Switch between the base layer and the FN layer with the toggle. Push the whole map to your keyboard when you're ready."
-        }
+        label="Keymap"
+        subtitle="Click a key to change what it does. Each change is shown byte by byte before it's written."
         action={
-          <div className="flex items-center gap-2">
-            <VariantToggle
-              variant={variant}
-              onChange={(v) => {
-                setVariant(v);
-                setSelected(null);
-              }}
-            />
-            <LegendToggle value={legends.id} onChange={setLegends} />
-            <LayerToggle layer={layer} onChange={setLayer} />
+          <>
             <Button
-              variant="secondary"
-              size="md"
+              variant="ghost"
+              size="sm"
               onClick={readFromDevice}
               loading={read.status === 'reading'}
             >
-              READ FROM DEVICE
+              {read.status === 'ok' ? 'Read again' : 'Read from keyboard'}
             </Button>
-            {readOnly && read.status === 'ok' && (
-              <Button variant="secondary" size="md" onClick={backup}>
-                BACKUP
+            {read.status === 'ok' && (
+              <Button variant="secondary" size="sm" onClick={backup}>
+                Save backup
               </Button>
             )}
-            {!readOnly && (
-              <Button size="md" disabled={Object.keys(overrides).length === 0}>
-                PUSH MAP
-              </Button>
-            )}
-          </div>
+          </>
         }
       />
 
-      <Panel padding="lg">
-        <div className="mb-4 flex items-center justify-between text-2xs tracking-widest uppercase">
-          <span className="text-text-muted">
-            LAYER <span className="text-phosphor">{layer === 0 ? 'BASE' : 'FN'}</span>
-          </span>
-          {readOnly ? (
-            <span className="text-text-muted">
-              {layout.name} ·{' '}
-              {read.status === 'ok' ? (
-                <>
-                  READ <span className="text-phosphor">{read.at.toLocaleTimeString()}</span>
-                </>
-              ) : read.status === 'error' ? (
-                <span className="text-danger">READ FAILED</span>
-              ) : (
-                'NOT READ YET'
-              )}
-            </span>
-          ) : (
-            <span className="text-text-muted">
-              REMAPPED <span className="text-phosphor">{Object.keys(overrides).length}</span> / {layout.keys.length}
-            </span>
-          )}
-        </div>
-        <KeyboardLayout
-          layout={layout}
-          legends={legends}
-          selectedSlot={selected?.slot ?? null}
-          labelOverrides={labelOverrides}
-          fnLayerActive={layer === LAYER.FN}
-          onKeySelect={async (k) => {
-            if (write.status === 'busy' || read.status === 'reading') return;
-            setSelected(k);
-            setPending(null);
-            setWrite({ status: 'idle' });
-            if (!readOnly || k.slot === FN_SLOT) return;
-            // Like the ANSI view: a click opens the key menu. The ISO view needs
-            // the keyboard's current bytes first, so read if that hasn't happened.
-            if (read.status !== 'ok' && !(await readFromDevice())) return;
-            setPicking(true);
-          }}
+      <div className="flex flex-wrap items-baseline justify-between gap-4">
+        <Segmented
+          label="Layer"
+          value={layer}
+          options={[
+            { value: LAYER.BASE as 0 | 1, label: 'Base' },
+            { value: LAYER.FN as 0 | 1, label: 'Fn' },
+          ]}
+          onChange={setLayer}
         />
-        {read.status === 'error' && (
-          <p className="mt-4 text-xs text-danger">Couldn't read the keymap: {read.message}</p>
-        )}
-        {layout.fixedKeys.length > 0 && (
-          <ul className="mt-4 space-y-1 text-2xs text-text-faint">
-            {layout.fixedKeys.map((f) => (
-              <li key={`${f.row}-${f.col}`}>
-                <span className="text-text-muted">DASHED KEY {f.label}{f.sublabel}:</span> {f.note}
-              </li>
-            ))}
-          </ul>
-        )}
-      </Panel>
+        <span className="text-sm text-text-muted">
+          {read.status === 'ok'
+            ? `Read from the keyboard at ${read.at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+            : read.status === 'reading'
+              ? 'Reading…'
+              : read.status === 'error'
+                ? ''
+                : 'Not read from the keyboard yet'}
+        </span>
+      </div>
 
-      {/* Result of the last write, and undo */}
-      {readOnly && !pending && (write.status === 'ok' || write.status === 'error') && (
-        <Panel padding="md">
-          <p className={cn('text-sm', write.status === 'ok' ? 'text-phosphor-dim' : 'text-danger')}>
+      <KeyboardLayout
+        layout={layout}
+        legends={legends}
+        selectedSlot={selected?.slot ?? null}
+        labelOverrides={deviceLabels}
+        fnLayerActive={layer === LAYER.FN}
+        onKeySelect={openKey}
+      />
+
+      {read.status === 'error' && (
+        <p className="text-sm text-danger">Couldn't read the keymap: {read.message}</p>
+      )}
+
+      {!pending && (write.status === 'ok' || write.status === 'error') && (
+        <div className="flex flex-wrap items-baseline gap-4 text-sm">
+          <p className={write.status === 'ok' ? 'text-text-primary' : 'text-danger'}>
             {write.message}
           </p>
           {undo && (
-            <div className="mt-3">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  setWrite({ status: 'idle' });
-                  setPending({ kind: 'undo', ...undo });
-                }}
-              >
-                UNDO LAST CHANGE
-              </Button>
-            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setWrite({ status: 'idle' });
+                setPending({ kind: 'undo', ...undo });
+              }}
+            >
+              Undo
+            </Button>
           )}
-        </Panel>
-      )}
-
-      {/* Confirm the exact bytes before writing */}
-      {readOnly && pending && (
-        <div className="fixed inset-0 z-40 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl">
-        <ConfirmChange
-          title={pending.kind === 'change' ? 'CONFIRM CHANGE' : 'CONFIRM UNDO'}
-          layerName={layerName(pending.layer)}
-          k={pending.k}
-          fromBytes={readSlotBytes(rawOf(pending.layer)!, pending.k.slot)}
-          to={pending.kind === 'change' ? pending.to : null}
-          legends={legends}
-          write={write}
-          onConfirm={() => runWrite(pending)}
-          onCancel={() => {
-            setPending(null);
-            setWrite({ status: 'idle' });
-          }}
-          onBackup={backup}
-        />
-          </div>
         </div>
       )}
 
-      {/* Key details (ISO view) */}
-      {readOnly && selected && !pending && !picking && (
+      {selected && !pending && !picking && read.status !== 'reading' && (
         <KeyDetails
           k={selected}
           legends={legends}
@@ -391,17 +271,62 @@ export function KeymapView({ device }: KeymapViewProps) {
           onClose={() => setSelected(null)}
           change={
             read.status !== 'ok'
-              ? { disabled: 'Click READ FROM DEVICE first.' }
+              ? { disabled: 'Read from the keyboard first.' }
               : selected.slot === FN_SLOT
-                ? { disabled: 'The Fn key can\u2019t be changed here, so you can\u2019t lose the FN layer.' }
+                ? {
+                    disabled:
+                      'The Fn key can\u2019t be changed here, so you can\u2019t lose the Fn layer.',
+                  }
                 : rawProblems.length > 0
-                  ? { disabled: `Changes are off: the layer read looks wrong (${rawProblems.join('; ')}).` }
-                  : { layerName: layerName(layer), onClick: () => setPicking(true) }
+                  ? {
+                      disabled: `Changes are off: the layer read looks wrong (${rawProblems.join('; ')}).`,
+                    }
+                  : {
+                      layerName: layerName(layer),
+                      onClick: () => setPicking(true),
+                    }
           }
         />
       )}
 
-      {readOnly && picking && selected && (
+      {layout.fixedKeys.length > 0 && (
+        <ul className="space-y-1 text-sm text-text-muted max-w-3xl">
+          {layout.fixedKeys.map((f) => (
+            <li key={`${f.row}-${f.col}`}>
+              The dashed {f.label} {f.sublabel} key isn't in the official configurator's data (left
+              Shift is 4.9, Z is 4.10), so it can't be read or changed here. The keyboard sends the
+              standard ISO {f.label}
+              {f.sublabel} key for it.
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {pending &&
+        createPortal(
+          <div className="fixed inset-0 z-40 bg-text-primary/30 flex items-center justify-center p-4">
+            <div className="w-full max-w-xl">
+              <ConfirmChange
+                title={pending.kind === 'change' ? 'Change this key?' : 'Undo the last change?'}
+                layerName={layerName(pending.layer)}
+                k={pending.k}
+                fromBytes={readSlotBytes(rawOf(pending.layer)!, pending.k.slot)}
+                to={pending.kind === 'change' ? pending.to : null}
+                legends={legends}
+                write={write}
+                onConfirm={() => runWrite(pending)}
+                onCancel={() => {
+                  setPending(null);
+                  setWrite({ status: 'idle' });
+                }}
+                onBackup={backup}
+              />
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {picking && selected && (
         <KeyPicker
           k={selected}
           layerName={layerName(layer)}
@@ -419,108 +344,6 @@ export function KeymapView({ device }: KeymapViewProps) {
           }}
         />
       )}
-
-      {/* Key picker drawer */}
-      {!readOnly && selected && (
-        <div
-          className="fixed inset-0 z-40 bg-slate-900/40 backdrop-blur-sm flex items-end justify-center"
-          onClick={() => setSelected(null)}
-        >
-          <div
-            className="w-full max-w-5xl bg-white rounded-t-xl border-t border-ink-500 max-h-[80vh] overflow-auto shadow-elevated"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="sticky top-0 bg-white/95 backdrop-blur-md border-b border-ink-600 px-6 py-4 flex items-center justify-between">
-              <div>
-                <div className="text-2xs tracking-widest uppercase text-text-muted">
-                  REMAP // SLOT {selected.slot.toString().padStart(3, '0')}
-                </div>
-                <div className="text-lg text-text-primary mt-1">
-                  Currently: <span className="text-phosphor">{overrides[selected.slot] ?? selected.label}</span>
-                </div>
-              </div>
-              <Button variant="ghost" size="sm" onClick={() => setSelected(null)}>
-                CLOSE
-              </Button>
-            </div>
-            <div className="p-6">
-              {Object.entries(groupBy(KEY_OPTIONS, (o) => o.group)).map(([group, opts]) => (
-                <div key={group} className="mb-6 last:mb-0">
-                  <div className="text-2xs tracking-widest uppercase text-text-muted mb-3">
-                    {group}
-                  </div>
-                  <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-8 gap-1.5">
-                    {opts.map((opt) => (
-                      <button
-                        key={opt.label}
-                        onClick={() => handleKeyPick(opt)}
-                        className="h-10 px-2 border border-ink-400 text-2xs tracking-widest uppercase text-text-secondary hover:border-phosphor hover:text-phosphor hover:bg-phosphor/5 transition-colors"
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function LayerToggle({ layer, onChange }: { layer: 0 | 1; onChange: (l: 0 | 1) => void }) {
-  return (
-    <div className="inline-flex border border-ink-400">
-      {([0, 1] as const).map((l) => (
-        <button
-          key={l}
-          onClick={() => onChange(l)}
-          className={cn(
-            'h-10 px-4 text-2xs tracking-widest uppercase border-r border-ink-400 last:border-r-0',
-            layer === l ? 'text-phosphor bg-phosphor/10' : 'text-text-muted hover:text-text-primary'
-          )}
-        >
-          {l === 0 ? 'BASE' : 'FN'}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function groupBy<T, K extends string>(items: T[], keyFn: (item: T) => K): Record<K, T[]> {
-  const out = {} as Record<K, T[]>;
-  for (const item of items) {
-    const key = keyFn(item);
-    if (!out[key]) out[key] = [];
-    out[key].push(item);
-  }
-  return out;
-}
-
-function VariantToggle({
-  variant,
-  onChange,
-}: {
-  variant: LayoutVariant;
-  onChange: (v: LayoutVariant) => void;
-}) {
-  return (
-    <div className="inline-flex border border-ink-400" role="group" aria-label="Physical layout">
-      {(['ansi', 'iso'] as const).map((v) => (
-        <button
-          key={v}
-          onClick={() => onChange(v)}
-          aria-pressed={variant === v}
-          className={cn(
-            'h-10 px-4 text-2xs tracking-widest uppercase border-r border-ink-400 last:border-r-0',
-            variant === v ? 'text-phosphor bg-phosphor/10' : 'text-text-muted hover:text-text-primary'
-          )}
-        >
-          {v}
-        </button>
-      ))}
     </div>
   );
 }
@@ -542,80 +365,51 @@ function KeyDetails({
 }) {
   const printed = printedLegend(k, legends);
   const row = (name: string, b: KeyBinding | undefined) => (
-    <div className="flex items-baseline justify-between gap-4 py-2 border-b border-ink-600 last:border-b-0">
-      <span className="text-2xs tracking-widest uppercase text-text-muted">{name}</span>
-      {b === undefined ? (
-        <span className="text-xs text-text-faint">Not read yet</span>
-      ) : isUnbound(b) ? (
-        <span className="text-xs text-text-secondary">
-          Empty slot <span className="text-text-faint font-mono">(00 00 00 00)</span>
-        </span>
-      ) : (
-        <span className="text-xs text-text-primary">
-          <span className="text-phosphor">{bindingLabel(b, legends)}</span>{' '}
-          <span className="text-text-faint font-mono">{bindingRaw(b)}</span>
-        </span>
-      )}
-    </div>
+    <>
+      <dt className="text-text-muted">{name}</dt>
+      <dd>
+        {b === undefined ? (
+          <span className="text-text-faint">not read</span>
+        ) : isUnbound(b) ? (
+          <span className="text-text-secondary">
+            default <span className="font-mono text-text-faint">00 00 00 00</span>
+          </span>
+        ) : (
+          <>
+            {bindingLabel(b, legends)}{' '}
+            <span className="font-mono text-text-faint">{bindingRaw(b)}</span>
+          </>
+        )}
+      </dd>
+    </>
   );
   return (
-    <Panel padding="lg">
-      <div className="flex items-start justify-between mb-3">
-        <div>
-          <div className="text-2xs tracking-widest uppercase text-text-muted">
-            KEY // SLOT {k.slot.toString().padStart(3, '0')} · PAGE {k.page} · PAGENUMBER {k.pageNumber}
-          </div>
-          <div className="text-lg text-text-primary mt-1">
-            {printed.label}
-            {printed.sublabel ? ` ${printed.sublabel}` : ''}
-          </div>
-        </div>
+    <Panel padding="md">
+      <div className="flex items-baseline justify-between gap-4">
+        <h2 className="font-medium">
+          {printed.label}
+          {printed.sublabel ? ` ${printed.sublabel}` : ''}{' '}
+          <span className="text-sm font-normal text-text-muted">
+            slot {k.slot} (page {k.page}, position {k.pageNumber})
+          </span>
+        </h2>
         <Button variant="ghost" size="sm" onClick={onClose}>
-          CLOSE
+          Close
         </Button>
       </div>
-      {row('BASE LAYER', base)}
-      {row('FN LAYER', fn)}
-      <div className="mt-4 flex items-center gap-3">
+      <dl className="mt-3 grid grid-cols-[6rem,1fr] gap-y-1 text-sm">
+        {row('Base layer', base)}
+        {row('Fn layer', fn)}
+      </dl>
+      <div className="mt-4">
         {'onClick' in change ? (
           <Button size="sm" onClick={change.onClick}>
-            CHANGE ON {change.layerName} LAYER
+            Change on {change.layerName.toLowerCase()} layer
           </Button>
         ) : (
-          <p className="text-2xs text-text-faint">{change.disabled}</p>
+          <p className="text-sm text-text-muted">{change.disabled}</p>
         )}
       </div>
     </Panel>
-  );
-}
-
-function LegendToggle({
-  value,
-  onChange,
-}: {
-  value: LegendSetId;
-  onChange: (id: LegendSetId) => void;
-}) {
-  const options: { id: LegendSetId; label: string }[] = [
-    { id: 'us', label: 'US' },
-    { id: 'sv', label: 'SV/FI' },
-  ];
-  return (
-    <div className="inline-flex border border-ink-400" role="group" aria-label="Keycap legends">
-      {options.map((o) => (
-        <button
-          key={o.id}
-          onClick={() => onChange(o.id)}
-          aria-pressed={value === o.id}
-          title="Keycap legends for your OS keyboard language. Display only; nothing is written to the keyboard."
-          className={cn(
-            'h-10 px-4 text-2xs tracking-widest uppercase border-r border-ink-400 last:border-r-0',
-            value === o.id ? 'text-phosphor bg-phosphor/10' : 'text-text-muted hover:text-text-primary'
-          )}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
   );
 }

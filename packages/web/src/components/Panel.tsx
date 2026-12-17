@@ -4,43 +4,18 @@ interface PanelProps {
   children: React.ReactNode;
   className?: string;
   style?: React.CSSProperties;
-  /** Padding preset. */
+  /** Vertical space preset. */
   padding?: 'none' | 'sm' | 'md' | 'lg';
-  /** Drop shadow elevation. */
+  /** Kept for callers; panels are flat sections now. */
   elevation?: 'flat' | 'card' | 'elevated';
 }
 
-export function Panel({
-  children,
-  className,
-  style,
-  padding = 'md',
-  elevation = 'card',
-}: PanelProps) {
-  const paddingClass = {
-    none: '',
-    sm: 'p-4',
-    md: 'p-6',
-    lg: 'p-7',
-  }[padding];
-
-  const shadowClass = {
-    flat: '',
-    card: 'shadow-card',
-    elevated: 'shadow-elevated',
-  }[elevation];
-
+/** A section of a page: a rule on top, no box or shadow. */
+export function Panel({ children, className, style, padding = 'md' }: PanelProps) {
+  const paddingClass = { none: '', sm: 'pt-3 pb-1', md: 'pt-5 pb-2', lg: 'pt-6 pb-3' }[padding];
   return (
-    <div
-      className={cn(
-        'relative bg-white border border-ink-600 rounded-lg',
-        shadowClass,
-        paddingClass,
-        className
-      )}
-      style={style}
-    >
+    <section className={cn('relative border-t border-ink-600', paddingClass, className)} style={style}>
       {children}
-    </div>
+    </section>
   );
 }

@@ -9,15 +9,14 @@ import {
 import { Panel } from '../components/Panel';
 import { Button } from '../components/Button';
 import { SectionHeader } from '../components/SectionHeader';
-import { StatusPill } from '../components/StatusPill';
 import { ND75_LAYOUT } from '../lib/nd75-layout';
 import { defaultBaseKeymap, keymapWithOverrides } from '../lib/preset-keymap';
 import { cn } from '../lib/utils';
 import { useLayoutVariant } from '../lib/layout-variant';
 
 const ISO_WRITE_BLOCKED =
-  'Writes are off while the ISO layout is selected: Quick Actions builds a full ANSI base map, ' +
-  'which would clear the ISO key next to Enter (slot 6.11) and any other remaps on the board.';
+  'Off for the ISO layout: this writes a whole ANSI base layer, which would clear the ISO key ' +
+  'next to Enter (slot 6.11) and any other changes. Use the Keymap tab instead; it changes one key at a time.';
 
 interface QuickActionsViewProps {
   device: ND75Device;
@@ -31,16 +30,61 @@ interface Action {
 }
 
 const ACTIONS: Action[] = [
-  { id: 'vol_up', label: 'VOLUME UP', description: 'System volume +', binding: consumer(CONSUMER.VolumeUp) },
-  { id: 'vol_dn', label: 'VOLUME DOWN', description: 'System volume -', binding: consumer(CONSUMER.VolumeDown) },
-  { id: 'mute', label: 'MUTE', description: 'Toggle system mute', binding: consumer(CONSUMER.Mute) },
-  { id: 'play', label: 'PLAY / PAUSE', description: 'Media play/pause toggle', binding: consumer(CONSUMER.PlayPause) },
-  { id: 'next', label: 'NEXT TRACK', description: 'Skip forward', binding: consumer(CONSUMER.NextTrack) },
-  { id: 'prev', label: 'PREV TRACK', description: 'Skip back', binding: consumer(CONSUMER.PreviousTrack) },
-  { id: 'calc', label: 'CALCULATOR', description: 'Launch calculator', binding: consumer(CONSUMER.Calculator) },
-  { id: 'mail', label: 'MAIL', description: 'Launch default email client', binding: consumer(CONSUMER.Mail) },
-  { id: 'browser', label: 'BROWSER HOME', description: 'Open browser home page', binding: consumer(CONSUMER.BrowserHome) },
-  { id: 'search', label: 'SEARCH', description: 'Open system search', binding: consumer(CONSUMER.Search) },
+  {
+    id: 'vol_up',
+    label: 'Volume up',
+    description: 'Turn the volume up',
+    binding: consumer(CONSUMER.VolumeUp),
+  },
+  {
+    id: 'vol_dn',
+    label: 'Volume down',
+    description: 'Turn the volume down',
+    binding: consumer(CONSUMER.VolumeDown),
+  },
+  { id: 'mute', label: 'Mute', description: 'Mute or unmute', binding: consumer(CONSUMER.Mute) },
+  {
+    id: 'play',
+    label: 'Play/pause',
+    description: 'Play or pause media',
+    binding: consumer(CONSUMER.PlayPause),
+  },
+  {
+    id: 'next',
+    label: 'Next track',
+    description: 'Skip to the next track',
+    binding: consumer(CONSUMER.NextTrack),
+  },
+  {
+    id: 'prev',
+    label: 'Previous track',
+    description: 'Go to the previous track',
+    binding: consumer(CONSUMER.PreviousTrack),
+  },
+  {
+    id: 'calc',
+    label: 'Calculator',
+    description: 'Open the calculator',
+    binding: consumer(CONSUMER.Calculator),
+  },
+  {
+    id: 'mail',
+    label: 'Mail',
+    description: 'Open your email app',
+    binding: consumer(CONSUMER.Mail),
+  },
+  {
+    id: 'browser',
+    label: 'Browser home',
+    description: 'Open the browser home page',
+    binding: consumer(CONSUMER.BrowserHome),
+  },
+  {
+    id: 'search',
+    label: 'Search',
+    description: 'Open system search',
+    binding: consumer(CONSUMER.Search),
+  },
 ];
 
 // Keys that are reasonable rebind targets — not the ones the user types every minute.
@@ -57,10 +101,7 @@ export function QuickActionsView({ device }: QuickActionsViewProps) {
   const { variant } = useLayoutVariant();
   const writesBlocked = variant === 'iso';
 
-  const targets = useMemo(
-    () => ND75_LAYOUT.filter((k) => TARGET_KEYS.includes(k.label)),
-    []
-  );
+  const targets = useMemo(() => ND75_LAYOUT.filter((k) => TARGET_KEYS.includes(k.label)), []);
 
   // Inverse map: which action is bound to each target slot (for conflict detection).
   const slotInUse = useMemo(() => {
@@ -99,7 +140,7 @@ export function QuickActionsView({ device }: QuickActionsViewProps) {
       overrides.set(Number(slotStr), action.binding);
     }
     if (overrides.size === 0) {
-      setPush({ status: 'error', message: 'NOTHING TO APPLY' });
+      setPush({ status: 'error', message: 'Pick a key for at least one action first.' });
       return;
     }
     setPush({ status: 'pushing' });
@@ -107,12 +148,12 @@ export function QuickActionsView({ device }: QuickActionsViewProps) {
       await device.writeKeymap(LAYER.BASE, keymapWithOverrides(overrides));
       setPush({
         status: 'ok',
-        message: `APPLIED ${overrides.size} BINDING${overrides.size === 1 ? '' : 'S'}`,
+        message: `Applied ${overrides.size} shortcut${overrides.size === 1 ? '' : 's'}.`,
       });
     } catch (err) {
       setPush({
         status: 'error',
-        message: err instanceof Error ? err.message.toUpperCase() : 'UNKNOWN ERROR',
+        message: err instanceof Error ? err.message : 'Unknown error',
       });
     }
   };
@@ -123,134 +164,96 @@ export function QuickActionsView({ device }: QuickActionsViewProps) {
     try {
       await device.writeKeymap(LAYER.BASE, defaultBaseKeymap());
       setAssignments({});
-      setPush({ status: 'ok', message: 'RESTORED ND75 DEFAULTS' });
+      setPush({ status: 'ok', message: 'Base layer reset to the ND75 defaults.' });
     } catch (err) {
       setPush({
         status: 'error',
-        message: err instanceof Error ? err.message.toUpperCase() : 'UNKNOWN ERROR',
+        message: err instanceof Error ? err.message : 'Unknown error',
       });
     }
   };
 
   return (
-    <div className="p-6 lg:p-8 space-y-8 max-w-5xl">
+    <div className="mx-auto max-w-6xl px-6 py-8 space-y-6">
       <SectionHeader
-        index="03"
-        label="QUICK ACTIONS"
-        subtitle="Bind common system shortcuts to physical keys in one click. Pick the function, pick the key, hit APPLY. Changes are written to the base layer and persist on the keyboard."
+        label="Actions"
+        subtitle="Put media and app shortcuts on keys you rarely use. Applying writes a whole base layer."
         action={
-          <div className="flex items-center gap-3">
+          <>
+            {push.status === 'pushing' && <span className="text-sm text-text-muted">Writing…</span>}
             {push.message && (
               <span
-                className={cn(
-                  'text-2xs tracking-widest uppercase',
-                  push.status === 'ok' ? 'text-phosphor' : 'text-danger'
-                )}
+                className={cn('text-sm', push.status === 'ok' ? 'text-text-muted' : 'text-danger')}
               >
                 {push.message}
               </span>
             )}
-            <StatusPill
-              variant={
-                push.status === 'pushing'
-                  ? 'warn'
-                  : push.status === 'ok'
-                    ? 'live'
-                    : push.status === 'error'
-                      ? 'error'
-                      : 'idle'
-              }
-              label={
-                push.status === 'idle'
-                  ? 'READY'
-                  : push.status === 'pushing'
-                    ? 'WRITING'
-                    : push.status === 'ok'
-                      ? 'OK'
-                      : 'FAULT'
-              }
-              blink={push.status === 'pushing'}
-            />
             <Button
               onClick={apply}
               loading={push.status === 'pushing'}
               disabled={writesBlocked}
               title={writesBlocked ? ISO_WRITE_BLOCKED : undefined}
             >
-              APPLY
+              Apply
             </Button>
-          </div>
+          </>
         }
       />
 
       {writesBlocked && (
-        <Panel padding="md">
-          <p className="text-sm text-text-secondary">{ISO_WRITE_BLOCKED}</p>
-        </Panel>
+        <p className="text-sm text-text-secondary max-w-3xl border-l-2 border-ink-300 pl-3">
+          {ISO_WRITE_BLOCKED}
+        </p>
       )}
 
-      <Panel padding="lg">
-        <div className="text-2xs tracking-widest uppercase text-text-muted mb-4">
-          BINDINGS
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          {ACTIONS.map((action) => {
-            const value = assignments[action.id] ?? '';
-            return (
-              <div
-                key={action.id}
-                className="flex items-center gap-3 border border-ink-400 px-3 py-2.5"
-              >
-                <div className="flex-1 min-w-0">
-                  <div className="text-2xs tracking-widest uppercase text-text-primary">
+      <Panel>
+        <h2 className="font-medium mb-3">Shortcuts</h2>
+        <table className="w-full max-w-3xl text-sm">
+          <tbody>
+            {ACTIONS.map((action) => {
+              const value = assignments[action.id] ?? '';
+              return (
+                <tr key={action.id} className="border-b border-ink-600 last:border-b-0">
+                  <td className="py-2 pr-4">
                     {action.label}
-                  </div>
-                  <div className="text-2xs text-text-faint mt-0.5 truncate">
-                    {action.description}
-                  </div>
-                </div>
-                <select
-                  value={value}
-                  onChange={(e) => setAction(action.id, e.target.value)}
-                  className={cn(
-                    'h-9 bg-white border rounded-md text-xs px-2.5 font-mono outline-none cursor-pointer',
-                    value
-                      ? 'border-phosphor text-phosphor-dim font-medium'
-                      : 'border-ink-500 text-text-muted hover:border-ink-300'
-                  )}
-                >
-                  <option value="">— UNBOUND —</option>
-                  {targets.map((t) => {
-                    const otherActionId = slotInUse.get(t.slot);
-                    const otherAction =
-                      otherActionId && otherActionId !== action.id
-                        ? ACTIONS.find((a) => a.id === otherActionId)
-                        : null;
-                    return (
-                      <option key={t.slot} value={String(t.slot)}>
-                        {t.label}
-                        {otherAction ? ` (used by ${otherAction.label})` : ''}
-                      </option>
-                    );
-                  })}
-                </select>
-              </div>
-            );
-          })}
-        </div>
+                  </td>
+                  <td className="py-2 text-right">
+                    <select
+                      value={value}
+                      onChange={(e) => setAction(action.id, e.target.value)}
+                      disabled={writesBlocked}
+                      className="h-8 rounded border border-ink-500 bg-ink-950 px-2 text-sm disabled:opacity-50"
+                      aria-label={`Key for ${action.label}`}
+                    >
+                      <option value="">No key</option>
+                      {targets.map((t) => {
+                        const otherActionId = slotInUse.get(t.slot);
+                        const otherAction =
+                          otherActionId && otherActionId !== action.id
+                            ? ACTIONS.find((a) => a.id === otherActionId)
+                            : null;
+                        return (
+                          <option key={t.slot} value={String(t.slot)}>
+                            {t.label}
+                            {otherAction ? ` (used by ${otherAction.label})` : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       </Panel>
 
-      <Panel padding="lg">
-        <div className="flex items-start justify-between gap-4">
-          <div className="max-w-xl">
-            <div className="text-2xs tracking-widest uppercase text-text-muted mb-2">
-              RESTORE
-            </div>
-            <h3 className="text-lg text-text-primary">Reset to ND75 factory bindings</h3>
-            <p className="text-sm text-text-secondary mt-2 leading-relaxed">
-              Writes the stock base-layer keymap back to the keyboard. Use this
-              if a remap broke something or you want to start over. FN-layer
-              bindings are not touched.
+      <Panel>
+        <div className="flex flex-wrap items-start justify-between gap-4 max-w-3xl">
+          <div>
+            <h2 className="font-medium">Reset the base layer</h2>
+            <p className="text-sm text-text-secondary mt-1 max-w-xl">
+              Writes the stock ND75 base layer back to the keyboard. The Fn layer isn't touched.
             </p>
           </div>
           <Button
@@ -259,36 +262,23 @@ export function QuickActionsView({ device }: QuickActionsViewProps) {
             disabled={writesBlocked}
             title={writesBlocked ? ISO_WRITE_BLOCKED : undefined}
           >
-            RESTORE DEFAULTS
+            Reset to defaults
           </Button>
         </div>
       </Panel>
 
-      <Panel padding="lg">
-        <div className="text-2xs tracking-widest uppercase text-text-muted mb-2">
-          CONNECTION MODE
-        </div>
-        <h3 className="text-lg text-text-primary">Keyboard remembers your last mode</h3>
-        <p className="text-sm text-text-secondary mt-2 max-w-2xl leading-relaxed">
-          Set the connection mode once on the keyboard and it stays there. Across
-          reboots, across moving to another machine. There's no "ON ONCE" vs
-          "ON ALWAYS" toggle to set: the firmware always persists whatever mode
-          was last active. If you want your ND75 to always wake into Bluetooth,
-          switch to BT once and that becomes the default.
+      <Panel>
+        <h2 className="font-medium">Connection mode</h2>
+        <p className="text-sm text-text-secondary mt-1 max-w-2xl">
+          This is set on the keyboard, not here. The keyboard starts in whatever mode it was last
+          in.
         </p>
-        <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <ModeRef label="USB WIRED" combo="Fn + T" note="Required to use this app" />
-          <ModeRef label="BLUETOOTH" combo="Fn + Q / W / E" note="Slots 1/2/3, hold 3s to pair" />
-          <ModeRef label="2.4G DONGLE" combo="Fn + R" note="Hold 3s to pair" />
-        </div>
-        <p className="text-2xs tracking-widest uppercase text-text-faint mt-4">
-          NOTE: COMBOS FROM THE ND75 MANUAL. VERIFY ON YOUR DEVICE.
-        </p>
-        <p className="text-2xs tracking-widest uppercase text-text-faint mt-2">
-          WHY NOT IN SOFTWARE: THE OFFICIAL DRIVER USES 14 HID OPCODES.
-          NONE ARE FOR CONNECTION-MODE PERSISTENCE. ALL ND75 RADIO
-          SWITCHING IS DONE BY THE FIRMWARE FROM THE ON-DEVICE Fn KEYS.
-        </p>
+        <dl className="mt-3 grid grid-cols-[8rem,9rem,1fr] gap-y-1 text-sm max-w-2xl">
+          <ModeRef label="USB cable" combo="Fn + T" note="Needed for this app" />
+          <ModeRef label="Bluetooth" combo="Fn + Q / W / E" note="Devices 1–3; hold 3 s to pair" />
+          <ModeRef label="2.4 GHz dongle" combo="Fn + R" note="Hold 3 s to pair" />
+        </dl>
+        <p className="text-sm text-text-muted mt-3">From the ND75 manual.</p>
       </Panel>
     </div>
   );
@@ -296,12 +286,10 @@ export function QuickActionsView({ device }: QuickActionsViewProps) {
 
 function ModeRef({ label, combo, note }: { label: string; combo: string; note: string }) {
   return (
-    <div className="border border-ink-400 p-3">
-      <div className="text-2xs tracking-widest uppercase text-text-muted mb-1">
-        {label}
-      </div>
-      <div className="text-sm text-phosphor font-mono">{combo}</div>
-      <div className="text-2xs text-text-faint mt-1">{note}</div>
-    </div>
+    <>
+      <dt>{label}</dt>
+      <dd className="font-mono">{combo}</dd>
+      <dd className="text-text-muted">{note}</dd>
+    </>
   );
 }

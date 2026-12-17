@@ -30,23 +30,23 @@ describe('key catalog', () => {
   });
 
   it('modifiers use the modifier-byte form, like AltGr in the official export', () => {
-    const altgr = all().find((e) => e.label === 'ALTGR')!;
+    const altgr = all().find((e) => e.label === 'AltGr')!;
     expect(encodeBinding(altgr.binding)).toEqual([2, 0x40, 0, 0]);
   });
 
   it('leaves out Fn and power keys', () => {
     const labels = all().map((e) => e.label);
-    for (const l of ['FN', 'POWER', 'SLEEP', 'WAKE']) expect(labels).not.toContain(l);
+    for (const l of ['FN', 'Fn', 'Power', 'Sleep', 'Wake']) expect(labels).not.toContain(l);
   });
 
   it('builds combos', () => {
     const c = all().find((e) => e.label === 'C')!;
-    const ctrl = COMBO_MODIFIERS.find(([n]) => n === 'CTRL')![1];
+    const ctrl = COMBO_MODIFIERS.find(([n]) => n === 'Ctrl')![1];
     const b = withModifiers(c, ctrl);
     expect(encodeBinding(b)).toEqual([2, 1, 6, 0]);
     expect(bindingLabel(b)).toBe('CTRL+C');
     // Media keys don't take modifiers.
-    const play = all().find((e) => e.label === 'PLAY')!;
+    const play = all().find((e) => e.label === 'Play/pause')!;
     expect(withModifiers(play, ctrl)).toBe(play.binding);
   });
 

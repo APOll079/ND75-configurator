@@ -5,7 +5,7 @@ import { getActiveColors } from '../active-theme';
 export const CLOCK_WIDGET: Widget<void> = {
   id: 'clock',
   name: 'Clock',
-  description: 'Big phosphor time. Refreshes every minute.',
+  description: 'the time, updated every minute.',
   intervalSec: 60,
   render(ctx, w, h) {
     clearFrame(ctx, w, h);
@@ -40,8 +40,8 @@ export const CLOCK_WIDGET: Widget<void> = {
 
 export const TEXT_WIDGET: Widget<void> = {
   id: 'text',
-  name: 'Static Text',
-  description: 'A custom message in big phosphor type. Edit and push once.',
+  name: 'Text',
+  description: 'your own short message.',
   intervalSec: 0,
   render(ctx, w, h) {
     clearFrame(ctx, w, h);

@@ -4,72 +4,63 @@ export default {
   theme: {
     extend: {
       colors: {
-        // Light-first product palette. `ink` is the neutral scale used for
-        // page bg, surfaces, borders. `text-*` is for foreground.
-        // `phosphor` is the green accent kept for live/online states.
+        // Plain, warm-paper palette. Token names are kept from upstream
+        // (`ink`, `phosphor`) so views didn't all need rewriting; `phosphor`
+        // is now the one accent, used only for selected / changed things.
         ink: {
-          950: '#f7f8fa', // page bg (off-white, leaning grey)
-          900: '#ffffff', // card surface
-          800: '#f3f4f6', // subtle hover / inset bg
-          700: '#eceef1', // subtle bg 2
-          600: '#e5e7eb',
-          500: '#d1d5db',
-          400: '#e5e7eb', // dominant border in code, kept subtle
-          300: '#cbd5e1',
+          950: '#f3f2ee', // page
+          900: '#f3f2ee', // surfaces sit on the page, no cards
+          800: '#e9e7e1', // hover / inset
+          700: '#e2dfd8',
+          600: '#d8d4cb', // rules
+          500: '#c4bfb4', // control borders
+          400: '#d8d4cb',
+          300: '#a9a398',
         },
         phosphor: {
-          DEFAULT: '#16a34a',
-          dim: '#15803d',
-          bright: '#22c55e',
-          glow: 'rgba(22, 163, 74, 0.10)',
-          soft: 'rgba(22, 163, 74, 0.08)',
+          DEFAULT: '#c2410c',
+          dim: '#9a3412',
+          bright: '#ea580c',
+          glow: 'rgba(194, 65, 12, 0.10)',
+          soft: 'rgba(194, 65, 12, 0.07)',
         },
         amber: {
-          DEFAULT: '#d97706',
-          dim: '#b45309',
+          DEFAULT: '#a16207',
+          dim: '#854d0e',
         },
         danger: {
-          DEFAULT: '#dc2626',
-          dim: '#b91c1c',
+          DEFAULT: '#b91c1c',
+          dim: '#991b1b',
         },
         text: {
-          primary: '#0f172a',
-          secondary: '#475569',
-          muted: '#64748b',
-          faint: '#94a3b8',
+          primary: '#1c1b19',
+          secondary: '#4a4741',
+          muted: '#6f6b63',
+          faint: '#9b968c',
         },
       },
       fontFamily: {
-        sans: [
-          'Inter',
-          'ui-sans-serif',
-          'system-ui',
-          '-apple-system',
-          'BlinkMacSystemFont',
-          'Segoe UI',
-          'sans-serif',
-        ],
-        mono: ['"JetBrains Mono"', 'ui-monospace', 'Menlo', 'monospace'],
+        sans: ['"IBM Plex Sans"', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+        mono: ['"IBM Plex Mono"', 'ui-monospace', 'monospace'],
       },
       fontSize: {
-        '2xs': ['0.6875rem', { lineHeight: '1rem', letterSpacing: '0.06em' }],
+        '2xs': ['0.75rem', { lineHeight: '1rem' }],
       },
       letterSpacing: {
-        widest: '0.14em',
+        widest: '0',
       },
       borderRadius: {
-        sm: '6px',
-        DEFAULT: '8px',
-        md: '10px',
-        lg: '14px',
-        xl: '18px',
-        '2xl': '24px',
+        sm: '2px',
+        DEFAULT: '3px',
+        md: '3px',
+        lg: '4px',
+        xl: '4px',
+        '2xl': '6px',
       },
       boxShadow: {
-        card: '0 1px 2px rgba(15,23,42,0.04), 0 1px 3px rgba(15,23,42,0.05)',
-        elevated:
-          '0 4px 12px rgba(15,23,42,0.06), 0 1px 3px rgba(15,23,42,0.04)',
-        ring: '0 0 0 4px rgba(22,163,74,0.12)',
+        card: 'none',
+        elevated: '0 12px 32px rgba(28, 27, 25, 0.18)',
+        ring: '0 0 0 2px #1c1b19',
       },
       animation: {
         'pulse-soft': 'pulseSoft 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite',

@@ -26,23 +26,23 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
     ref
   ) => {
     const baseClasses =
-      'group relative inline-flex items-center justify-center gap-2 font-medium rounded-md border transition-[background,border-color,color,box-shadow] duration-150 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:shadow-ring';
+      'group relative inline-flex items-center justify-center gap-2 font-medium rounded border transition-colors duration-100 disabled:opacity-40 disabled:cursor-not-allowed';
 
     const sizeClass = {
-      sm: 'h-8 px-3 text-xs',
-      md: 'h-10 px-4 text-sm',
-      lg: 'h-12 px-6 text-base',
+      sm: 'h-8 px-3 text-sm',
+      md: 'h-9 px-4 text-sm',
+      lg: 'h-11 px-5 text-base',
     }[size];
 
     const variantClass = {
       primary:
-        'bg-phosphor text-white border-phosphor hover:bg-phosphor-dim hover:border-phosphor-dim active:bg-phosphor-dim',
+        'bg-text-primary text-ink-950 border-text-primary hover:bg-black',
       secondary:
-        'bg-white text-text-primary border-ink-500 hover:bg-ink-800 hover:border-ink-300',
+        'bg-transparent text-text-primary border-ink-300 hover:border-text-primary',
       ghost:
-        'bg-transparent text-text-secondary border-transparent hover:text-text-primary hover:bg-ink-800',
+        'bg-transparent text-text-secondary border-transparent hover:text-text-primary underline-offset-4 hover:underline',
       danger:
-        'bg-white text-danger border-danger/30 hover:bg-danger/5 hover:border-danger',
+        'bg-transparent text-danger border-danger/40 hover:border-danger',
     }[variant];
 
     return (

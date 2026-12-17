@@ -39,15 +39,15 @@ const INSET = { x: 4, top: 3, bottom: 7 };
 const R_SKIRT = 6;
 const R_TOP = 5;
 
-const FONT = 'Inter, ui-sans-serif, system-ui, sans-serif';
+const FONT = "'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif";
 
 type CapKind = 'alpha' | 'mod' | 'accent';
 
 /** Cap colors: [top surface, skirt] per kind, base and FN layer. */
 const CAP_COLORS: Record<CapKind, { top: string; skirt: string; fnTop: string; text: string }> = {
-  alpha: { top: '#fbfbfc', skirt: '#d9dde3', fnTop: '#eef9f1', text: '#1f2937' },
-  mod: { top: '#e4e7ec', skirt: '#c3c9d1', fnTop: '#d9eee0', text: '#374151' },
-  accent: { top: '#22a855', skirt: '#15803d', fnTop: '#22a855', text: '#ffffff' },
+  alpha: { top: '#f7f5f0', skirt: '#d6d1c6', fnTop: '#f6e7dc', text: '#1c1b19' },
+  mod: { top: '#dedad1', skirt: '#bcb6a9', fnTop: '#ecd6c6', text: '#33312c' },
+  accent: { top: '#45433e', skirt: '#2c2b28', fnTop: '#45433e', text: '#f3f2ee' },
 };
 
 /**
@@ -82,11 +82,11 @@ export function KeyboardLayout({
       >
         <defs>
           <linearGradient id="kbCase" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#30343b" />
-            <stop offset="100%" stopColor="#22252a" />
+            <stop offset="0%" stopColor="#2f2e2b" />
+            <stop offset="100%" stopColor="#232220" />
           </linearGradient>
           <filter id="kbCaseShadow" x="-5%" y="-5%" width="110%" height="120%">
-            <feDropShadow dx="0" dy="4" stdDeviation="4" floodColor="#0f172a" floodOpacity="0.25" />
+            <feDropShadow dx="0" dy="4" stdDeviation="4" floodColor="#1c1b19" floodOpacity="0.18" />
           </filter>
           <filter id="kbCapShadow" x="-10%" y="-10%" width="120%" height="130%">
             <feDropShadow dx="0" dy="1.5" stdDeviation="1" floodColor="#000" floodOpacity="0.45" />
@@ -281,8 +281,8 @@ function Cap({
   const palette = CAP_COLORS[kind];
   const topFill = color ?? (fn ? palette.fnTop : palette.top);
   const skirtFill = color ?? palette.skirt;
-  const text = color ? readableOn(color) : remapped ? '#15803d' : palette.text;
-  const sub = color ? text : kind === 'accent' ? 'rgba(255,255,255,0.8)' : '#6b7280';
+  const text = color ? readableOn(color) : remapped ? '#b4410f' : palette.text;
+  const sub = color ? text : kind === 'accent' ? 'rgba(243,242,238,0.75)' : '#7a756b';
 
   // One character: large. Short names (F1, F10, DEL, FN): medium. Words: small caps.
   const len = [...legend.label].length;
@@ -311,7 +311,7 @@ function Cap({
           d={capPath(l - 1.5, t - 1.5, r + 1.5, b + 1.5, R_SKIRT + 1.5,
             isoEnter ? { x: stepX - 1.5, y: stepY + 1.5 } : undefined)}
           fill="none"
-          stroke="#16a34a"
+          stroke="#ea580c"
           strokeWidth={2.5}
         />
       )}
@@ -367,9 +367,9 @@ function Lcd({ col, y, width, height }: { col: number; y: number; width: number;
       <rect x={x - 2} y={top - 2} width={w + 4} height={h + 4} rx={4} fill="#0b0c0e" />
       <rect x={x} y={top} width={w} height={h} rx={2.5} fill="#11151c" stroke="#2c323b" strokeWidth={0.8} />
       <text x={x + w / 2} y={top + h / 2 - 2} textAnchor="middle" fontSize={11} fontWeight={600}
-        fill="#e5e7eb" fontFamily={FONT}>{hh}</text>
+        fill="#e7e5df" fontFamily={FONT}>{hh}</text>
       <text x={x + w / 2} y={top + h / 2 + 11} textAnchor="middle" fontSize={11} fontWeight={600}
-        fill="#22c55e" fontFamily={FONT}>{mm}</text>
+        fill="#e7e5df" fontFamily={FONT}>{mm}</text>
     </g>
   );
 }

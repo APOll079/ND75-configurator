@@ -34,14 +34,14 @@ pnpm -F @control-room/protocol build
 
 ## ISO layout (ND75 ISO)
 
-The Keymap tab has an **ANSI / ISO** switch (saved in the browser). ISO draws ISO Enter, the ISO key
-next to Enter (slot 6.11, as numbered by the official configurator) and a split left Shift. The key
-left of Z has no slot in the official configurator's data; the firmware sends KEY_102ND (`<` `>`) for
-it, so it is drawn dashed and can't be read or remapped. **Read from device** reads both layers,
-and clicking a key shows its base and FN bindings. While ISO is selected, Quick Actions writes are
+The app draws the ISO board by default, with Swedish/Finnish key labels; both can be changed under
+**Settings → This app** (saved in the browser). ISO draws ISO Enter, the ISO key next to Enter
+(slot 6.11, as numbered by the official configurator) and a split left Shift. The key left of Z has
+no slot in the official configurator's data; the firmware sends KEY_102ND (`<` `>`) for it, so it is
+drawn dashed and can't be read or remapped. While ISO is selected, the Actions tab's writes are
 disabled, because they push a full ANSI base map.
 
-### Changing a key (ISO view)
+### Changing a key
 
 Click a key and pick what it should do (the keymap is read from the keyboard first if needed). Before
 anything is written, the app shows the slot's 4 bytes before and after. On **Write to keyboard** it:
@@ -51,7 +51,7 @@ anything is written, the app shows the slot's 4 bytes before and after. On **Wri
    layer lighting or Bluetooth functions, are written back unchanged),
 3. writes the layer, reads it back and compares.
 
-**Undo last change** writes the layer back to how it was. **Backup** downloads both layers as JSON
+**Undo** writes the layer back to how it was. **Save backup** downloads both layers as JSON
 in the official export's shape. Writes go through the configurator's keymap command only; nothing
 is flashed. Not yet tested on real hardware.
 

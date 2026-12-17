@@ -19,9 +19,9 @@ export const LAYOUTS: Record<LayoutVariant, KeyboardLayoutDef> = {
 
 function readVariant(): LayoutVariant {
   try {
-    return localStorage.getItem(STORAGE_KEY) === 'iso' ? 'iso' : 'ansi';
+    return localStorage.getItem(STORAGE_KEY) === 'ansi' ? 'ansi' : 'iso';
   } catch {
-    return 'ansi';
+    return 'iso';
   }
 }
 

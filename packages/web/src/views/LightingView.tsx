@@ -6,7 +6,7 @@ import {
   DEFAULT_RGB_STATE,
   type RGBState,
 } from '@control-room/protocol';
-import { Panel } from '../components/Panel';
+import { Segmented } from '../components/Segmented';
 import { Button } from '../components/Button';
 import { SectionHeader } from '../components/SectionHeader';
 import { KeyboardLayout } from '../components/KeyboardLayout';
@@ -36,11 +36,11 @@ export function LightingView({ device }: LightingViewProps) {
     try {
       await device.setRGBState(state);
       const elapsed = Math.round(performance.now() - start);
-      setLastPush({ ok: true, message: `PUSHED IN ${elapsed}MS` });
+      setLastPush({ ok: true, message: `Sent (${elapsed} ms)` });
     } catch (err) {
       setLastPush({
         ok: false,
-        message: err instanceof Error ? err.message.toUpperCase() : 'UNKNOWN ERROR',
+        message: err instanceof Error ? err.message : 'Unknown error',
       });
     } finally {
       setPushing(false);
@@ -50,145 +50,112 @@ export function LightingView({ device }: LightingViewProps) {
   const hex = rgbToHex(state.color);
 
   return (
-    <div className="p-6 lg:p-8 space-y-8">
+    <div className="mx-auto max-w-6xl px-6 py-8 space-y-6">
       <SectionHeader
-        index="02"
-        label="LIGHTING"
-        subtitle="Pick a mode and color. Push to write it to the keyboard. The keyboard remembers your last state across reboots."
+        label="Lighting"
+        subtitle="Choose an effect and colour, then send it. The keyboard keeps it after a restart."
         action={
-          <div className="flex items-center gap-3">
+          <>
             {lastPush && (
-              <span
-                className={cn(
-                  'text-2xs tracking-widest uppercase',
-                  lastPush.ok ? 'text-phosphor' : 'text-danger'
-                )}
-              >
+              <span className={cn('text-sm', lastPush.ok ? 'text-text-muted' : 'text-danger')}>
                 {lastPush.message}
               </span>
             )}
             <Button onClick={push} loading={pushing}>
-              PUSH TO DEVICE
+              Send to keyboard
             </Button>
-          </div>
+          </>
         }
       />
 
-      <div className="grid grid-cols-1 lg:grid-cols-[1fr,420px] gap-6">
-        {/* Keyboard preview with the current color applied across keys for visualization */}
-        <Panel padding="lg">
-          <div className="text-2xs tracking-widest uppercase text-text-muted mb-4">
-            PREVIEW
+      <KeyboardLayout
+        layout={layout}
+        legends={legends}
+        keyColors={
+          state.mode === LightingMode.Off
+            ? {}
+            : Object.fromEntries(layout.keys.map((k) => [k.slot, hex]))
+        }
+      />
+      <p className="text-sm text-text-muted">
+        The preview shows the colour only; the effect itself runs on the keyboard.
+      </p>
+
+      <div className="grid gap-x-10 gap-y-8 border-t border-ink-600 pt-6 md:grid-cols-[1fr,16rem,16rem]">
+        <fieldset>
+          <legend className="font-medium mb-2">Effect</legend>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1">
+            {LIGHTING_MODE_NAMES.map((name, idx) => (
+              <label key={idx} className="flex items-center gap-2 text-sm cursor-pointer py-0.5">
+                <input
+                  type="radio"
+                  name="effect"
+                  className="accent-text-primary"
+                  checked={state.mode === idx}
+                  onChange={() => update({ mode: idx as LightingMode })}
+                />
+                {name}
+              </label>
+            ))}
           </div>
-          <KeyboardLayout
-            layout={layout}
-            legends={legends}
-            keyColors={
-              state.mode === LightingMode.Off
-                ? {}
-                : Object.fromEntries(
-                    layout.keys.map((k) => [k.slot, hex])
-                  )
-            }
-          />
-          <p className="mt-4 text-2xs tracking-widest uppercase text-text-faint">
-            PREVIEW REFLECTS COLOR ONLY. ACTUAL ANIMATION RUNS ON THE KEYBOARD.
-          </p>
-        </Panel>
+        </fieldset>
 
-        {/* Controls */}
-        <div className="space-y-4">
-          {/* Mode picker */}
-          <Panel padding="md">
-            <div className="text-2xs tracking-widest uppercase text-text-muted mb-3">
-              MODE
-            </div>
-            <div className="grid grid-cols-2 gap-1.5">
-              {LIGHTING_MODE_NAMES.map((name, idx) => {
-                const active = state.mode === idx;
-                return (
-                  <button
-                    key={idx}
-                    onClick={() => update({ mode: idx as LightingMode })}
-                    className={cn(
-                      'flex items-center gap-2 px-2.5 py-2 text-2xs tracking-widest uppercase border transition-colors',
-                      active
-                        ? 'border-phosphor bg-phosphor/10 text-phosphor'
-                        : 'border-ink-400 text-text-secondary hover:border-text-muted hover:text-text-primary'
-                    )}
-                  >
-                    <span className={active ? 'text-phosphor' : 'text-text-faint'}>
-                      {idx.toString().padStart(2, '0')}
-                    </span>
-                    <span className="truncate">{name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </Panel>
-
-          {/* Color */}
-          <Panel padding="md">
-            <div className="text-2xs tracking-widest uppercase text-text-muted mb-3">
-              COLOR
-            </div>
-            <div className="flex items-center gap-3">
-              <label className="relative block w-14 h-14 cursor-pointer border border-ink-400 overflow-hidden">
-                <span
-                  className="absolute inset-0"
-                  style={{ background: hex }}
-                />
-                <input
-                  type="color"
-                  value={hex}
-                  onChange={(e) => {
-                    const rgb = hexToRgb(e.target.value);
-                    if (rgb) update({ color: rgb });
-                  }}
-                  className="absolute inset-0 opacity-0 cursor-pointer"
-                />
-              </label>
-              <div className="flex-1">
-                <div className="text-text-primary text-sm font-mono">{hex}</div>
-                <div className="text-2xs tracking-widest uppercase text-text-faint mt-1">
-                  R {state.color.r.toString().padStart(3, '0')} ·
-                  G {state.color.g.toString().padStart(3, '0')} ·
-                  B {state.color.b.toString().padStart(3, '0')}
-                </div>
+        <div>
+          <h2 className="font-medium mb-2">Colour</h2>
+          <div className="flex items-center gap-3">
+            <label className="relative block w-12 h-12 cursor-pointer rounded border border-ink-500 overflow-hidden">
+              <span className="absolute inset-0" style={{ background: hex }} />
+              <input
+                type="color"
+                value={hex}
+                onChange={(e) => {
+                  const rgb = hexToRgb(e.target.value);
+                  if (rgb) update({ color: rgb });
+                }}
+                className="absolute inset-0 opacity-0 cursor-pointer"
+                aria-label="Colour"
+              />
+            </label>
+            <div className="text-sm">
+              <div className="font-mono">{hex.toUpperCase()}</div>
+              <div className="text-text-muted">
+                {state.color.r}, {state.color.g}, {state.color.b}
               </div>
-              <label className="flex items-center gap-2 text-2xs tracking-widest uppercase text-text-secondary cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={state.singleColor}
-                  onChange={(e) => update({ singleColor: e.target.checked })}
-                  className="accent-phosphor"
-                />
-                SINGLE
-              </label>
             </div>
-          </Panel>
+          </div>
+          <label className="mt-3 flex items-center gap-2 text-sm cursor-pointer">
+            <input
+              type="checkbox"
+              checked={state.singleColor}
+              onChange={(e) => update({ singleColor: e.target.checked })}
+              className="accent-text-primary"
+            />
+            Single colour
+          </label>
+        </div>
 
-          {/* Sliders */}
-          <Panel padding="md" className="space-y-4">
-            <SliderRow
-              label="BRIGHTNESS"
-              value={state.brightness}
-              max={6}
-              onChange={(v) => update({ brightness: v })}
-            />
-            <SliderRow
-              label="SPEED"
-              value={state.speed}
-              max={6}
-              onChange={(v) => update({ speed: v })}
-            />
-            <SliderRow
-              label="DIRECTION"
-              value={state.direction}
-              max={1}
-              onChange={(v) => update({ direction: v })}
-            />
-          </Panel>
+        <div className="space-y-4">
+          <SliderRow
+            label="Brightness"
+            value={state.brightness}
+            max={6}
+            onChange={(v) => update({ brightness: v })}
+          />
+          <SliderRow
+            label="Speed"
+            value={state.speed}
+            max={6}
+            onChange={(v) => update({ speed: v })}
+          />
+          <Segmented
+            label="Direction"
+            value={state.direction}
+            options={[
+              { value: 0, label: 'Normal' },
+              { value: 1, label: 'Reversed' },
+            ]}
+            onChange={(v) => update({ direction: v })}
+          />
         </div>
       </div>
     </div>
@@ -207,27 +174,22 @@ function SliderRow({
   onChange: (v: number) => void;
 }) {
   return (
-    <div>
-      <div className="flex items-center justify-between mb-2">
-        <span className="text-2xs tracking-widest uppercase text-text-muted">
-          {label}
+    <label className="block text-sm">
+      <span className="flex justify-between">
+        <span className="font-medium">{label}</span>
+        <span className="text-text-muted">
+          {value} of {max}
         </span>
-        <span className="text-2xs tracking-widest uppercase text-phosphor font-mono">
-          {value}/{max}
-        </span>
-      </div>
-      <div className="flex gap-1">
-        {Array.from({ length: max + 1 }).map((_, i) => (
-          <button
-            key={i}
-            onClick={() => onChange(i)}
-            className={cn(
-              'flex-1 h-2 transition-colors',
-              i <= value ? 'bg-phosphor' : 'bg-ink-500 hover:bg-ink-400'
-            )}
-          />
-        ))}
-      </div>
-    </div>
+      </span>
+      <input
+        type="range"
+        min={0}
+        max={max}
+        step={1}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="mt-1 w-full accent-text-primary"
+      />
+    </label>
   );
 }

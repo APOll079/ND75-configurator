@@ -49,23 +49,23 @@ const kb = (id: string, code: number, label?: string, note?: string) => ({ id, c
 
 /** Modifiers, stored the way the official tool does (modifier byte, no key). */
 const MODIFIERS: [string, number][] = [
-  ['CTRL', Modifier.CtrlL],
-  ['SHIFT', Modifier.ShiftL],
-  ['ALT', Modifier.AltL],
-  ['WIN', Modifier.WinL],
-  ['RCTRL', Modifier.CtrlR],
-  ['RSHIFT', Modifier.ShiftR],
-  ['ALTGR', Modifier.AltR],
-  ['RWIN', Modifier.WinR],
+  ['Ctrl', Modifier.CtrlL],
+  ['Shift', Modifier.ShiftL],
+  ['Alt', Modifier.AltL],
+  ['Win', Modifier.WinL],
+  ['Right Ctrl', Modifier.CtrlR],
+  ['Right Shift', Modifier.ShiftR],
+  ['AltGr', Modifier.AltR],
+  ['Right Win', Modifier.WinR],
 ];
 
 /** Modifiers offered for combos (e.g. Ctrl+C). */
 export const COMBO_MODIFIERS: [string, number][] = [
-  ['CTRL', Modifier.CtrlL],
-  ['SHIFT', Modifier.ShiftL],
-  ['ALT', Modifier.AltL],
-  ['WIN', Modifier.WinL],
-  ['ALTGR', Modifier.AltR],
+  ['Ctrl', Modifier.CtrlL],
+  ['Shift', Modifier.ShiftL],
+  ['Alt', Modifier.AltL],
+  ['Win', Modifier.WinL],
+  ['AltGr', Modifier.AltR],
 ];
 
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
@@ -81,15 +81,15 @@ export function buildCatalog(legends: LegendSet): CatalogGroup[] {
 
   return [
     {
-      name: 'LETTERS',
+      name: 'Letters',
       entries: range(KEY.A, KEY.Z).map((c) => keyEntry(c, `k${c}`)),
     },
     {
-      name: 'NUMBERS',
+      name: 'Numbers',
       entries: range(KEY.Num1, KEY.Num0).map((c) => keyEntry(c, `k${c}`)),
     },
     {
-      name: 'SYMBOLS',
+      name: 'Symbols',
       note: 'Labels follow your legend setting; the OS keyboard layout decides the character.',
       entries: [
         kb('k53', 0x35), kb('k45', 0x2d), kb('k46', 0x2e), kb('k47', 0x2f), kb('k48', 0x30),
@@ -101,37 +101,37 @@ export function buildCatalog(legends: LegendSet): CatalogGroup[] {
       ].map((e) => keyEntry(e.code, e.id, e.label, e.note)),
     },
     {
-      name: 'EDITING',
+      name: 'Editing',
       entries: [
-        keyEntry(KEY.Escape, 'esc', 'ESC'),
-        keyEntry(KEY.Tab, 'tab', 'TAB'),
-        keyEntry(KEY.CapsLock, 'caps', 'CAPS'),
-        keyEntry(KEY.Space, 'space', 'SPACE'),
-        keyEntry(KEY.Enter, 'enter', 'ENTER'),
-        keyEntry(KEY.Backspace, 'bksp', 'BKSP'),
-        keyEntry(KEY.Delete, 'del', 'DEL'),
-        keyEntry(KEY.Insert, 'ins', 'INS'),
-        keyEntry(0x65, 'menu', 'MENU', 'Context menu key'),
+        keyEntry(KEY.Escape, 'esc', 'Esc'),
+        keyEntry(KEY.Tab, 'tab', 'Tab'),
+        keyEntry(KEY.CapsLock, 'caps', 'Caps Lock'),
+        keyEntry(KEY.Space, 'space', 'Space'),
+        keyEntry(KEY.Enter, 'enter', 'Enter'),
+        keyEntry(KEY.Backspace, 'bksp', 'Backspace'),
+        keyEntry(KEY.Delete, 'del', 'Delete'),
+        keyEntry(KEY.Insert, 'ins', 'Insert'),
+        keyEntry(0x65, 'menu', 'Menu', 'Context menu key'),
       ],
     },
     {
-      name: 'NAVIGATION',
+      name: 'Navigation',
       entries: [
-        keyEntry(KEY.Home, 'home', 'HOME'),
-        keyEntry(KEY.End, 'end', 'END'),
-        keyEntry(KEY.PageUp, 'pgup', 'PGUP'),
-        keyEntry(KEY.PageDown, 'pgdn', 'PGDN'),
+        keyEntry(KEY.Home, 'home', 'Home'),
+        keyEntry(KEY.End, 'end', 'End'),
+        keyEntry(KEY.PageUp, 'pgup', 'Page Up'),
+        keyEntry(KEY.PageDown, 'pgdn', 'Page Down'),
         keyEntry(KEY.Up, 'up', '↑'),
         keyEntry(KEY.Down, 'down', '↓'),
         keyEntry(KEY.Left, 'left', '←'),
         keyEntry(KEY.Right, 'right', '→'),
-        keyEntry(KEY.PrintScreen, 'prtsc', 'PRTSC'),
-        keyEntry(KEY.ScrollLock, 'scrlk', 'SCRLK'),
-        keyEntry(KEY.Pause, 'pause', 'PAUSE'),
+        keyEntry(KEY.PrintScreen, 'prtsc', 'Print Screen'),
+        keyEntry(KEY.ScrollLock, 'scrlk', 'Scroll Lock'),
+        keyEntry(KEY.Pause, 'pause', 'Pause'),
       ],
     },
     {
-      name: 'FUNCTION',
+      name: 'F1–F12',
       entries: range(KEY.F1, KEY.F12).map((c, i) => keyEntry(c, `f${i + 1}`, `F${i + 1}`)),
     },
     {
@@ -140,7 +140,7 @@ export function buildCatalog(legends: LegendSet): CatalogGroup[] {
       entries: range(0x68, 0x73).map((c, i) => keyEntry(c, `f${i + 13}`, `F${i + 13}`)),
     },
     {
-      name: 'MODIFIERS',
+      name: 'Modifiers',
       note: 'Stored as a modifier byte, the same way the official tool stores AltGr.',
       entries: MODIFIERS.map(([label, bit]) => ({
         id: `mod${bit}`,
@@ -150,30 +150,30 @@ export function buildCatalog(legends: LegendSet): CatalogGroup[] {
       })),
     },
     {
-      name: 'NUMPAD',
+      name: 'Numpad',
       entries: [
-        keyEntry(KEY.NumLock, 'numlk', 'NUMLK'),
-        keyEntry(KEY.NumpadDivide, 'np/', 'NUM /'),
-        keyEntry(KEY.NumpadMultiply, 'np*', 'NUM *'),
-        keyEntry(KEY.NumpadMinus, 'np-', 'NUM -'),
-        keyEntry(KEY.NumpadPlus, 'np+', 'NUM +'),
-        keyEntry(KEY.NumpadEnter, 'npent', 'NUM ENT'),
+        keyEntry(KEY.NumLock, 'numlk', 'Num Lock'),
+        keyEntry(KEY.NumpadDivide, 'np/', 'Num /'),
+        keyEntry(KEY.NumpadMultiply, 'np*', 'Num *'),
+        keyEntry(KEY.NumpadMinus, 'np-', 'Num −'),
+        keyEntry(KEY.NumpadPlus, 'np+', 'Num +'),
+        keyEntry(KEY.NumpadEnter, 'npent', 'Num Enter'),
         ...range(KEY.Numpad1, KEY.Numpad0).map((c, i) =>
-          keyEntry(c, `np${(i + 1) % 10}`, `NUM ${(i + 1) % 10}`)
+          keyEntry(c, `np${(i + 1) % 10}`, `Num ${(i + 1) % 10}`)
         ),
-        keyEntry(KEY.NumpadDot, 'np.', 'NUM .'),
+        keyEntry(KEY.NumpadDot, 'np.', 'Num .'),
       ],
     },
     {
-      name: 'MEDIA',
+      name: 'Media',
       entries: [
-        ['PLAY', CONSUMER.PlayPause],
-        ['NEXT', CONSUMER.NextTrack],
-        ['PREV', CONSUMER.PreviousTrack],
-        ['STOP', CONSUMER.Stop],
-        ['MUTE', CONSUMER.Mute],
-        ['VOL +', CONSUMER.VolumeUp],
-        ['VOL -', CONSUMER.VolumeDown],
+        ['Play/pause', CONSUMER.PlayPause],
+        ['Next track', CONSUMER.NextTrack],
+        ['Previous track', CONSUMER.PreviousTrack],
+        ['Stop', CONSUMER.Stop],
+        ['Mute', CONSUMER.Mute],
+        ['Volume up', CONSUMER.VolumeUp],
+        ['Volume down', CONSUMER.VolumeDown],
       ].map(([label, u]) => ({
         id: `cc-${label}`,
         label: label as string,
@@ -182,18 +182,18 @@ export function buildCatalog(legends: LegendSet): CatalogGroup[] {
       })),
     },
     {
-      name: 'BROWSER & APPS',
+      name: 'Browser and apps',
       entries: [
-        ['BACK', CONSUMER.Back],
-        ['FWD', CONSUMER.Forward],
-        ['REFRESH', CONSUMER.Refresh],
-        ['FAV', CONSUMER.Favorites],
-        ['WWW HOME', CONSUMER.BrowserHome],
-        ['SEARCH', CONSUMER.Search],
-        ['MAIL', CONSUMER.Mail],
-        ['CALC', CONSUMER.Calculator],
-        ['MY PC', CONSUMER.LaunchComputer],
-        ['PLAYER', CONSUMER.LaunchMediaPlayer],
+        ['Back', CONSUMER.Back],
+        ['Forward', CONSUMER.Forward],
+        ['Refresh', CONSUMER.Refresh],
+        ['Favourites', CONSUMER.Favorites],
+        ['Browser home', CONSUMER.BrowserHome],
+        ['Search', CONSUMER.Search],
+        ['Mail', CONSUMER.Mail],
+        ['Calculator', CONSUMER.Calculator],
+        ['My computer', CONSUMER.LaunchComputer],
+        ['Media player', CONSUMER.LaunchMediaPlayer],
       ].map(([label, u]) => ({
         id: `cc-${label}`,
         label: label as string,
@@ -202,13 +202,13 @@ export function buildCatalog(legends: LegendSet): CatalogGroup[] {
       })),
     },
     {
-      name: 'MOUSE',
+      name: 'Mouse',
       entries: [
-        ['M-LEFT', MOUSE.Left],
-        ['M-RIGHT', MOUSE.Right],
-        ['M-MIDDLE', MOUSE.Middle],
-        ['M-BACK', MOUSE.Button4],
-        ['M-FWD', MOUSE.Button5],
+        ['Left click', MOUSE.Left],
+        ['Right click', MOUSE.Right],
+        ['Middle click', MOUSE.Middle],
+        ['Back button', MOUSE.Button4],
+        ['Forward button', MOUSE.Button5],
       ].map(([label, b]) => ({
         id: `m-${label}`,
         label: label as string,
@@ -217,11 +217,11 @@ export function buildCatalog(legends: LegendSet): CatalogGroup[] {
       })),
     },
     {
-      name: 'OTHER',
+      name: 'Other',
       entries: [
         {
           id: 'empty',
-          label: 'EMPTY SLOT',
+          label: 'Default (empty slot)',
           binding: unbound(),
           combinable: false,
           note: 'Writes 00 00 00 00. Your export stores unchanged keys this way, so this most likely means "firmware default".',

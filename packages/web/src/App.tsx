@@ -10,14 +10,13 @@ import { SettingsView } from './views/SettingsView';
 
 export function App() {
   const { status, device, connect, disconnect } = useDevice();
-  const [tab, setTab] = useState<Tab>('lighting');
+  const [tab, setTab] = useState<Tab>('keymap');
 
   if (status.state === 'initializing') {
     return (
       <div className="min-h-screen flex items-center justify-center bg-ink-950">
         <div className="flex items-center gap-3 text-text-muted">
-          <span className="block w-4 h-4 border-2 border-phosphor border-t-transparent rounded-full animate-spin" />
-          <span className="text-sm font-medium">Looking for your keyboard…</span>
+          <span className="text-sm">Looking for your keyboard…</span>
         </div>
       </div>
     );
@@ -35,17 +34,13 @@ export function App() {
         onTabChange={setTab}
         onDisconnect={disconnect}
       />
-      <main className="flex-1">
+      <main className="flex-1 pb-16">
         {tab === 'keymap' && <KeymapView device={device} />}
         {tab === 'lighting' && <LightingView device={device} />}
         {tab === 'actions' && <QuickActionsView device={device} />}
         {tab === 'screen' && <ScreenView device={device} />}
         {tab === 'settings' && <SettingsView device={device} />}
       </main>
-      <footer className="border-t border-ink-600 bg-white px-6 py-4 flex items-center justify-between text-xs text-text-muted">
-        <span>Control Room · HVW8 Labs</span>
-        <span className="text-text-faint font-mono">MIT</span>
-      </footer>
     </div>
   );
 }

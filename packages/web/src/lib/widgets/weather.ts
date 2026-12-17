@@ -99,7 +99,7 @@ function conditionForCode(code: number): string {
 export const WEATHER_WIDGET: Widget<WeatherData> = {
   id: 'weather',
   name: 'Weather',
-  description: 'Current conditions for your location. Refreshes every 15 min.',
+  description: 'current conditions where you are, updated every 15 minutes.',
   intervalSec: 60 * 15,
 
   async fetchData(): Promise<WeatherData> {
