@@ -161,6 +161,7 @@ export function KeyboardLayout({
                     altgr: remapped || builtIn ? undefined : legend?.altgr,
                   }}
                   remapped={remapped}
+                  builtIn={!!builtIn}
                 />
               </g>
             );
@@ -274,6 +275,7 @@ function Cap({
   hoverable,
   dashed = false,
   remapped = false,
+  builtIn = false,
   legend,
 }: {
   widthU: number;
@@ -285,6 +287,8 @@ function Cap({
   hoverable: boolean;
   dashed?: boolean;
   remapped?: boolean;
+  /** Label is a built-in keyboard function (Fn layer); drawn in red. */
+  builtIn?: boolean;
   legend: { label: string; sublabel?: string | undefined; altgr?: string | undefined };
 }) {
   const g = GAP / 2;
@@ -315,7 +319,15 @@ function Cap({
   const palette = CAP_COLORS[kind];
   const topFill = color ?? (fn ? palette.fnTop : palette.top);
   const skirtFill = color ?? palette.skirt;
-  const text = color ? readableOn(color) : remapped ? '#b4410f' : palette.text;
+  const text = color
+    ? readableOn(color)
+    : remapped
+      ? '#b4410f'
+      : builtIn
+        ? kind === 'accent'
+          ? '#ff8a80'
+          : '#c41a1a'
+        : palette.text;
   const sub = color ? text : kind === 'accent' ? 'rgba(243,242,238,0.75)' : '#7a756b';
 
   // One character: large. Short names (F1, F10, DEL, FN): medium. Words: small caps.

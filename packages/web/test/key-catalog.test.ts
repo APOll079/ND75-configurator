@@ -50,7 +50,7 @@ describe('key catalog', () => {
     expect(withModifiers(play, ctrl)).toBe(play.binding);
   });
 
-  it('shows SV/FI legends for the symbol keys', () => {
+  it('shows Swedish legends for the symbol keys', () => {
     const labels = all(LEGENDS_SV).map((e) => e.label);
     expect(labels).toEqual(expect.arrayContaining(['Ö', 'Ä', 'Å']));
   });

@@ -115,7 +115,7 @@ describe('binding labels for read keymaps', () => {
     expect(map.slice(1, 5).map((b) => bindingLabel(b))).toEqual(['A', '#', 'CTRL+C', 'VOL+']);
   });
 
-  it('uses SV/FI legends for character keys when given', () => {
+  it('uses Swedish legends for character keys when given', () => {
     expect(bindingLabel(key(0x33), LEGENDS_SV)).toBe('Ö');
     expect(bindingLabel(key(0x34), LEGENDS_SV)).toBe('Ä');
     expect(bindingLabel(key(0x2f), LEGENDS_SV)).toBe('Å');

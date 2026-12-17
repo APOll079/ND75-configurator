@@ -29,10 +29,10 @@ export interface LegendSet {
 
 export const LEGENDS_US: LegendSet = { id: 'us', name: 'US', byUsage: {} };
 
-/** Swedish and Finnish share the same layout. */
+/** Swedish layout. */
 export const LEGENDS_SV: LegendSet = {
   id: 'sv',
-  name: 'SV/FI',
+  name: 'Swedish',
   byUsage: {
     0x35: { label: '§', sublabel: '½' },
     0x1e: { label: '1', sublabel: '!' },
@@ -99,7 +99,7 @@ export function useLegendSet(): { legends: LegendSet; setLegends: (id: LegendSet
   return { legends: LEGEND_SETS[id], setLegends: setLegendSet };
 }
 
-/** The legend printed on a key for a legend set (Ö, not ;, in SV/FI). */
+/** The legend printed on a key for a legend set (Ö, not ;, in Swedish). */
 export function printedLegend(
   k: PhysicalKey,
   legends: LegendSet

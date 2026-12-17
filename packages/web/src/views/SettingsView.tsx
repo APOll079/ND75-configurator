@@ -6,9 +6,7 @@ import {
   systemModePayload,
   sleepTimerPayload,
   winLockPayload,
-  languagePayload,
   SystemMode,
-  Language,
 } from '@control-room/protocol';
 import { Panel } from '../components/Panel';
 import { Button } from '../components/Button';
@@ -34,8 +32,6 @@ export function SettingsView({ device }: SettingsViewProps) {
   const [sleepL1, setSleepL1] = useState(5);
   const [sleepL2, setSleepL2] = useState(30);
   const [winLock, setWinLock] = useState(false);
-  const [language, setLanguage] = useState<Language>(Language.English);
-  const [langAction, setLangAction] = useState<ActionState>({ status: 'idle' });
   const { variant, setVariant } = useLayoutVariant();
   const { legends, setLegends } = useLegendSet();
 
@@ -78,23 +74,6 @@ export function SettingsView({ device }: SettingsViewProps) {
       await device.writeConfig(winLockPayload(locked));
     } catch (err) {
       console.error(err);
-    }
-  };
-
-  const applyLanguage = async (lang: Language) => {
-    setLanguage(lang);
-    setLangAction({ status: 'pending' });
-    try {
-      await device.writeConfig(languagePayload(lang));
-      setLangAction({
-        status: 'ok',
-        message: 'Sent. Check the keyboard\u2019s screen.',
-      });
-    } catch (err) {
-      setLangAction({
-        status: 'error',
-        message: err instanceof Error ? err.message : 'unknown error',
-      });
     }
   };
 
@@ -170,21 +149,6 @@ export function SettingsView({ device }: SettingsViewProps) {
         </label>
       </Row>
 
-      <Row
-        title="Screen language"
-        body="The keyboard's screen text is in Chinese by default. There's no documented way to change it, so this sends a guess; if nothing changes, it didn't work."
-      >
-        <Segmented
-          value={language}
-          options={[
-            { value: Language.English, label: 'English' },
-            { value: Language.Chinese, label: '中文' },
-          ]}
-          onChange={applyLanguage}
-        />
-        {langAction.message && <Note ok={langAction.status === 'ok'}>{langAction.message}</Note>}
-      </Row>
-
       <h2 className="pt-6 text-lg font-semibold">This app</h2>
       <Row
         title="Layout"
@@ -206,7 +170,7 @@ export function SettingsView({ device }: SettingsViewProps) {
         <Segmented
           value={legends.id}
           options={[
-            { value: 'sv', label: 'Swedish/Finnish' },
+            { value: 'sv', label: 'Swedish' },
             { value: 'us', label: 'US' },
           ]}
           onChange={setLegends}

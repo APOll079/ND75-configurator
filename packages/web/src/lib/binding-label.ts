@@ -64,7 +64,7 @@ export function isUnbound(b: KeyBinding): boolean {
 
 /**
  * Compact label, e.g. "A", "ALTGR", "CTRL+C", "VOL+", "0x87". With a legend
- * set, character keys use that language's legend (0x33 is "Ö" in SV/FI).
+ * set, character keys use that language's legend (0x33 is "Ö" in Swedish).
  */
 export function bindingLabel(b: KeyBinding, legends?: LegendSet): string {
   if (isUnbound(b)) return '—';

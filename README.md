@@ -34,7 +34,7 @@ pnpm -F @control-room/protocol build
 
 ## ISO layout (ND75 ISO)
 
-The app draws the ISO board by default, with Swedish/Finnish key labels; both can be changed under
+The app draws the ISO board by default, with Swedish key labels; both can be changed under
 **Settings → This app** (saved in the browser). ISO draws ISO Enter, the ISO key next to Enter
 (slot 6.11, as numbered by the official configurator) and a split left Shift. The key left of Z has
 no slot in the official configurator's data; the firmware sends KEY_102ND (`<` `>`) for it, so it is
@@ -55,7 +55,7 @@ anything is written, the app shows the slot's 4 bytes before and after. On **Wri
 in the official export's shape. Writes go through the configurator's keymap command only; nothing
 is flashed. Not yet tested on real hardware.
 
-What a key can become: letters, numbers, all symbol keys (including the two ISO keys, with SV/FI
+What a key can become: letters, numbers, all symbol keys (including the two ISO keys, with Swedish
 legends), editing and navigation keys, F1–F24, modifiers (stored as a modifier byte, like the
 official tool stores AltGr), numpad, media, browser/app keys, mouse buttons, an empty slot, and
 combos (Ctrl/Shift/Alt/Win/AltGr held with a key, e.g. Ctrl+C). Left out on purpose: Power, Sleep
