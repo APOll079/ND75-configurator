@@ -3,6 +3,8 @@ import { decodeKeymap, KEYMAP_PACKET_COUNT, PACKET_SIZE } from '@control-room/pr
 import { ND75_ANSI, ISO_ENTER_BOTTOM } from '../src/lib/nd75-layout';
 import { ND75_ISO, ISO_HASH_SLOT, ANSI_BACKSLASH_SLOT } from '../src/lib/nd75-layout-iso';
 import { bindingLabel } from '../src/lib/binding-label';
+import { LEGENDS_SV } from '../src/lib/legends';
+import { key } from '@control-room/protocol';
 
 // page.pageNumber of every key in the official configurator's exported
 // profile (`rowList0`), row by row, as exported from an ND75 ISO.
@@ -93,6 +95,14 @@ describe('binding labels for read keymaps', () => {
     packets[0]!.set([0x02, 0x01, 0x06, 0x00], 12); // slot 3: Ctrl+C
     packets[0]!.set([0x03, 0xe9, 0x00, 0x00], 16); // slot 4: Vol+
     const map = decodeKeymap(packets);
-    expect(map.slice(1, 5).map(bindingLabel)).toEqual(['A', '#', 'CTRL+C', 'VOL+']);
+    expect(map.slice(1, 5).map((b) => bindingLabel(b))).toEqual(['A', '#', 'CTRL+C', 'VOL+']);
+  });
+
+  it('uses SV/FI legends for character keys when given', () => {
+    expect(bindingLabel(key(0x33), LEGENDS_SV)).toBe('Ö');
+    expect(bindingLabel(key(0x34), LEGENDS_SV)).toBe('Ä');
+    expect(bindingLabel(key(0x2f), LEGENDS_SV)).toBe('Å');
+    expect(bindingLabel(key(0x33))).toBe(';');
+    expect(bindingLabel(key(0x04), LEGENDS_SV)).toBe('A');
   });
 });

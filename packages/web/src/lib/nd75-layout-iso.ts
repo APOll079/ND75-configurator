@@ -104,12 +104,12 @@ export const ND75_ISO: KeyboardLayoutDef = {
       row: 4,
       col: U * 1.25,
       width: U,
+      usage: HID_NON_US_BACKSLASH,
       note:
         'No key index in the official configurator data (left Shift is 4.9, Z is 4.10). ' +
         'The firmware sends KEY_102ND (HID 0x64) for it; it cannot be read or remapped here.',
     },
   ],
-  knob: ND75_ANSI.knob,
   width: ND75_ANSI.width,
   height: ND75_ANSI.height,
 };

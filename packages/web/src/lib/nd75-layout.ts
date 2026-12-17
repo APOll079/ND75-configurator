@@ -10,8 +10,8 @@
  * sparse on purpose — the firmware reserves certain pageNumber positions
  * inside each packet for variant-specific keys we don't ship.
  *
- * The rotary knob is NOT part of the keymap. It comes through as separate
- * input reports (`r[0] === 0x14`) and rendered as a non-clickable disc.
+ * The rotary knob is NOT part of the keymap (its turns arrive as separate
+ * input reports, `r[0] === 0x14`), so the layout drawing leaves it out.
  */
 
 import { KEY, key, type KeyBinding } from '@control-room/protocol';
@@ -55,6 +55,8 @@ export interface FixedKey {
   row: number;
   col: number;
   width: number;
+  /** HID usage the firmware sends for it, if known (used for legends). */
+  usage?: number;
   /** Tooltip / detail text explaining why the key is fixed. */
   note: string;
 }
@@ -65,7 +67,6 @@ export interface KeyboardLayoutDef {
   name: string;
   keys: PhysicalKey[];
   fixedKeys: FixedKey[];
-  knob: { row: number; col: number; diameter: number };
   /** Width in 0.25u units. */
   width: number;
   /** Height in 0.25u units. */
@@ -223,15 +224,8 @@ export const ND75_LAYOUT: PhysicalKey[] = [
   ...ROW_5,
 ];
 
-/** Visual rotary knob (separate input device, not in the keymap). */
-export const KNOB = {
-  row: 0,
-  col: 60, // sits just past the last key in row 0 (15u)
-  diameter: 4, // 1u
-};
-
 /** Total layout width in 0.25u units. */
-export const LAYOUT_WIDTH = 64; // 15u keys + 1u knob slot = 16u
+export const LAYOUT_WIDTH = 64; // 16u: PgUp/PgDn sit past the 15u main block
 /** Total layout height in 0.25u units. */
 export const LAYOUT_HEIGHT = 24;
 
@@ -241,7 +235,6 @@ export const ND75_ANSI: KeyboardLayoutDef = {
   name: 'ANSI',
   keys: ND75_LAYOUT,
   fixedKeys: [],
-  knob: KNOB,
   width: LAYOUT_WIDTH,
   height: LAYOUT_HEIGHT,
 };

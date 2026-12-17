@@ -16,6 +16,7 @@ import { KeyboardLayout } from '../components/KeyboardLayout';
 import { type PhysicalKey } from '../lib/nd75-layout';
 import { useLayoutVariant, type LayoutVariant } from '../lib/layout-variant';
 import { bindingLabel, bindingRaw, isUnbound } from '../lib/binding-label';
+import { useLegendSet, type LegendSet, type LegendSetId } from '../lib/legends';
 import { cn } from '../lib/utils';
 
 interface KeymapViewProps {
@@ -101,6 +102,7 @@ export function KeymapView({ device }: KeymapViewProps) {
   // Local labeled-overrides for visual feedback. Real read/write to come.
   const [overrides, setOverrides] = useState<Record<number, string>>({});
   const { variant, layout, setVariant } = useLayoutVariant();
+  const { legends, setLegends } = useLegendSet();
   const readOnly = variant === 'iso';
   const [read, setRead] = useState<ReadState>({ status: 'idle' });
 
@@ -131,10 +133,10 @@ export function KeymapView({ device }: KeymapViewProps) {
       const b = deviceMap[k.slot];
       if (!b || isUnbound(b)) continue;
       if (layer === LAYER.BASE && sameBinding(b, k.defaultBase)) continue;
-      out[k.slot] = bindingLabel(b);
+      out[k.slot] = bindingLabel(b, legends);
     }
     return out;
-  }, [deviceMap, layout, layer]);
+  }, [deviceMap, layout, layer, legends]);
 
   const labelOverrides = readOnly ? deviceLabels : { ...deviceLabels, ...overrides };
 
@@ -163,6 +165,7 @@ export function KeymapView({ device }: KeymapViewProps) {
                 setSelected(null);
               }}
             />
+            <LegendToggle value={legends.id} onChange={setLegends} />
             <LayerToggle layer={layer} onChange={setLayer} />
             <Button
               variant="secondary"
@@ -207,6 +210,7 @@ export function KeymapView({ device }: KeymapViewProps) {
         </div>
         <KeyboardLayout
           layout={layout}
+          legends={legends}
           selectedSlot={selected?.slot ?? null}
           labelOverrides={labelOverrides}
           fnLayerActive={layer === LAYER.FN}
@@ -230,6 +234,7 @@ export function KeymapView({ device }: KeymapViewProps) {
       {readOnly && selected && (
         <KeyDetails
           k={selected}
+          legends={legends}
           base={read.status === 'ok' ? read.base[selected.slot] : undefined}
           fn={read.status === 'ok' ? read.fn[selected.slot] : undefined}
           onClose={() => setSelected(null)}
@@ -343,15 +348,19 @@ function VariantToggle({
 
 function KeyDetails({
   k,
+  legends,
   base,
   fn,
   onClose,
 }: {
   k: PhysicalKey;
+  legends: LegendSet;
   base: KeyBinding | undefined;
   fn: KeyBinding | undefined;
   onClose: () => void;
 }) {
+  const printed =
+    (k.defaultBase.page === 0 && legends.byUsage[k.defaultBase.usageLow]) || k;
   const row = (name: string, b: KeyBinding | undefined) => (
     <div className="flex items-baseline justify-between gap-4 py-2 border-b border-ink-600 last:border-b-0">
       <span className="text-2xs tracking-widest uppercase text-text-muted">{name}</span>
@@ -363,7 +372,7 @@ function KeyDetails({
         </span>
       ) : (
         <span className="text-xs text-text-primary">
-          <span className="text-phosphor">{bindingLabel(b)}</span>{' '}
+          <span className="text-phosphor">{bindingLabel(b, legends)}</span>{' '}
           <span className="text-text-faint font-mono">{bindingRaw(b)}</span>
         </span>
       )}
@@ -377,8 +386,8 @@ function KeyDetails({
             KEY // SLOT {k.slot.toString().padStart(3, '0')} · PAGE {k.page} · PAGENUMBER {k.pageNumber}
           </div>
           <div className="text-lg text-text-primary mt-1">
-            {k.label}
-            {k.sublabel ? ` ${k.sublabel}` : ''}
+            {printed.label}
+            {printed.sublabel ? ` ${printed.sublabel}` : ''}
           </div>
         </div>
         <Button variant="ghost" size="sm" onClick={onClose}>
@@ -391,5 +400,36 @@ function KeyDetails({
         Read-only view. Remapping from the ISO layout is not enabled yet.
       </p>
     </Panel>
+  );
+}
+
+function LegendToggle({
+  value,
+  onChange,
+}: {
+  value: LegendSetId;
+  onChange: (id: LegendSetId) => void;
+}) {
+  const options: { id: LegendSetId; label: string }[] = [
+    { id: 'us', label: 'US' },
+    { id: 'sv', label: 'SV/FI' },
+  ];
+  return (
+    <div className="inline-flex border border-ink-400" role="group" aria-label="Keycap legends">
+      {options.map((o) => (
+        <button
+          key={o.id}
+          onClick={() => onChange(o.id)}
+          aria-pressed={value === o.id}
+          title="Keycap legends for your OS keyboard language. Display only; nothing is written to the keyboard."
+          className={cn(
+            'h-10 px-4 text-2xs tracking-widest uppercase border-r border-ink-400 last:border-r-0',
+            value === o.id ? 'text-phosphor bg-phosphor/10' : 'text-text-muted hover:text-text-primary'
+          )}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
   );
 }

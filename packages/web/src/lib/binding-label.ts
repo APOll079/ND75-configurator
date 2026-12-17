@@ -11,6 +11,7 @@ import {
   SYSTEM,
   type KeyBinding,
 } from '@control-room/protocol';
+import type { LegendSet } from './legends';
 
 const KEY_NAMES: Record<number, string> = {
   [KEY.Num1]: '1', [KEY.Num2]: '2', [KEY.Num3]: '3', [KEY.Num4]: '4', [KEY.Num5]: '5',
@@ -52,8 +53,11 @@ export function isUnbound(b: KeyBinding): boolean {
   return b.usageLow === 0 && b.usageHigh === 0 && (b.modifiers ?? 0) === 0;
 }
 
-/** Compact label, e.g. "A", "ALTGR", "CTRL+C", "VOL+", "0x87". */
-export function bindingLabel(b: KeyBinding): string {
+/**
+ * Compact label, e.g. "A", "ALTGR", "CTRL+C", "VOL+", "0x87". With a legend
+ * set, character keys use that language's legend (0x33 is "Ö" in SV/FI).
+ */
+export function bindingLabel(b: KeyBinding, legends?: LegendSet): string {
   if (isUnbound(b)) return '—';
   switch (b.page) {
     case KeyPage.Keyboard: {
@@ -61,7 +65,7 @@ export function bindingLabel(b: KeyBinding): string {
         ([, n]) => n
       );
       if (b.usageLow === 0) return mods.join('+');
-      const base = KEY_NAMES[b.usageLow] ?? hex(b.usageLow);
+      const base = legends?.byUsage[b.usageLow]?.label ?? KEY_NAMES[b.usageLow] ?? hex(b.usageLow);
       return [...mods, base].join('+');
     }
     case KeyPage.Consumer:
