@@ -167,3 +167,73 @@ function encodeBindingWire(b: KeyBinding): [number, number, number, number] {
       return [0, 0, 0, 0];
   }
 }
+
+// ---------------------------------------------------------------------------
+// Raw layer editing: change one slot and leave every other byte untouched.
+// ---------------------------------------------------------------------------
+
+/** The four wire bytes for a binding (see the table at the top of this file). */
+export function encodeBinding(b: KeyBinding): [number, number, number, number] {
+  return encodeBindingWire(b);
+}
+
+/** Byte offset of a slot inside its packet, and the packet index. */
+function slotPosition(slot: number): { packet: number; offset: number } {
+  if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_KEY_SLOTS) {
+    throw new Error(`Slot ${slot} is outside 0-${MAX_KEY_SLOTS - 1}.`);
+  }
+  return { packet: Math.floor(slot / KEYS_PER_PACKET), offset: (slot % KEYS_PER_PACKET) * KEY_ENTRY_SIZE };
+}
+
+/** The four raw bytes of one slot. */
+export function readSlotBytes(packets: readonly Uint8Array[], slot: number): number[] {
+  const { packet, offset } = slotPosition(slot);
+  return Array.from(packets[packet]!.subarray(offset, offset + KEY_ENTRY_SIZE));
+}
+
+/**
+ * Problems that make a raw layer unsafe to write back: wrong packet count or
+ * size, or a missing 0xAA 0x55 terminator. Empty when the layer looks sound.
+ */
+export function rawLayerProblems(packets: readonly Uint8Array[]): string[] {
+  const problems: string[] = [];
+  if (packets.length !== KEYMAP_PACKET_COUNT) {
+    problems.push(`expected ${KEYMAP_PACKET_COUNT} packets, got ${packets.length}`);
+    return problems;
+  }
+  packets.forEach((p, i) => {
+    if (p.length !== PACKET_SIZE) problems.push(`packet ${i} is ${p.length} bytes, not ${PACKET_SIZE}`);
+  });
+  const last = packets[KEYMAP_PACKET_COUNT - 1]!;
+  if (last[PACKET_SIZE - 2] !== 0xaa || last[PACKET_SIZE - 1] !== 0x55) {
+    problems.push('the last packet has no 0xAA 0x55 terminator');
+  }
+  return problems;
+}
+
+/**
+ * Copy a raw layer with one slot's four bytes replaced. Every other byte is
+ * kept exactly as read. The last slot overlaps the terminator, so it's refused.
+ */
+export function patchSlot(
+  packets: readonly Uint8Array[],
+  slot: number,
+  bytes: readonly [number, number, number, number]
+): Uint8Array[] {
+  if (slot === MAX_KEY_SLOTS - 1) throw new Error('The last slot holds the terminator.');
+  const { packet, offset } = slotPosition(slot);
+  const copy = packets.map((p) => Uint8Array.from(p));
+  copy[packet]!.set(bytes, offset);
+  return copy;
+}
+
+/** Slots whose bytes differ between two raw layers. */
+export function changedSlots(a: readonly Uint8Array[], b: readonly Uint8Array[]): number[] {
+  const out: number[] = [];
+  for (let slot = 0; slot < MAX_KEY_SLOTS; slot++) {
+    const x = readSlotBytes(a, slot);
+    const y = readSlotBytes(b, slot);
+    if (x.some((v, i) => v !== y[i])) out.push(slot);
+  }
+  return out;
+}

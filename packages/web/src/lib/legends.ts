@@ -10,6 +10,7 @@
  */
 
 import { useEffect, useState } from 'react';
+import type { PhysicalKey } from './nd75-layout';
 
 export interface Legend {
   label: string;
@@ -96,4 +97,12 @@ export function useLegendSet(): { legends: LegendSet; setLegends: (id: LegendSet
     };
   }, []);
   return { legends: LEGEND_SETS[id], setLegends: setLegendSet };
+}
+
+/** The legend printed on a key for a legend set (Ö, not ;, in SV/FI). */
+export function printedLegend(
+  k: PhysicalKey,
+  legends: LegendSet
+): { label: string; sublabel?: string | undefined } {
+  return (k.defaultBase.page === 0 && legends.byUsage[k.defaultBase.usageLow]) || k;
 }

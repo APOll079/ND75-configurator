@@ -149,6 +149,15 @@ export class ND75Device {
 
   /** Read a full keymap layer (base or FN) from the keyboard. */
   async readKeymap(layer: Layer): Promise<Keymap> {
+    return decodeKeymap(await this.readKeymapRaw(layer));
+  }
+
+  /**
+   * Read a keymap layer as the 9 raw 64-byte packets the keyboard returns,
+   * without decoding. Use this when writing back, so bytes the decoder
+   * doesn't understand are preserved exactly.
+   */
+  async readKeymapRaw(layer: Layer): Promise<Uint8Array[]> {
     await this.beginTransaction();
 
     const opcode = readKeymapOp(layer);
@@ -166,15 +175,25 @@ export class ND75Device {
     const packets: Uint8Array[] = [];
     for (let i = 0; i < KEYMAP_PACKET_COUNT; i++) {
       await sleep(DELAY.KEYMAP_PACKET_MS);
-      packets.push(await this.control.receiveFeatureReport(0));
+      packets.push(Uint8Array.from(await this.control.receiveFeatureReport(0)));
     }
 
     await this.endTransaction();
-    return decodeKeymap(packets);
+    return packets;
   }
 
-  /** Write a complete keymap layer back to the keyboard. */
   async writeKeymap(layer: Layer, keymap: Keymap): Promise<void> {
+    await this.writeKeymapRaw(layer, encodeKeymap(keymap));
+  }
+
+  /**
+   * Write a keymap layer from 9 raw 64-byte packets, sent exactly as given
+   * (e.g. a layer read with readKeymapRaw with one slot patched).
+   */
+  async writeKeymapRaw(layer: Layer, packets: readonly Uint8Array[]): Promise<void> {
+    if (packets.length !== KEYMAP_PACKET_COUNT || packets.some((p) => p.length !== 64)) {
+      throw new Error(`A keymap layer is ${KEYMAP_PACKET_COUNT} packets of 64 bytes.`);
+    }
     await this.beginTransaction();
 
     const opcode = writeKeymapOp(layer);
@@ -188,7 +207,6 @@ export class ND75Device {
       throw new Error(`Keymap write command for layer ${layer} was rejected.`);
     }
 
-    const packets = encodeKeymap(keymap);
     for (const packet of packets) {
       await this.control.sendFeatureReport(0, packet);
       await sleep(DELAY.KEYMAP_PACKET_MS);

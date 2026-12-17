@@ -77,6 +77,11 @@ export {
   encodeKeymap,
   decodeKeymap,
   blankKeymap,
+  encodeBinding,
+  readSlotBytes,
+  rawLayerProblems,
+  patchSlot,
+  changedSlots,
   type Keymap,
 } from './keymap.js';
 

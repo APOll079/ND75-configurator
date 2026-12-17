@@ -37,9 +37,31 @@ pnpm -F @control-room/protocol build
 The Keymap tab has an **ANSI / ISO** switch (saved in the browser). ISO draws ISO Enter, the ISO key
 next to Enter (slot 6.11, as numbered by the official configurator) and a split left Shift. The key
 left of Z has no slot in the official configurator's data; the firmware sends KEY_102ND (`<` `>`) for
-it, so it is drawn dashed and can't be read or remapped. The ISO view is read-only: **Read from
-device** reads both layers, and clicking a key shows its base and FN bindings. While ISO is
-selected, Quick Actions writes are disabled, because they push a full ANSI base map.
+it, so it is drawn dashed and can't be read or remapped. **Read from device** reads both layers,
+and clicking a key shows its base and FN bindings. While ISO is selected, Quick Actions writes are
+disabled, because they push a full ANSI base map.
+
+### Changing a key (ISO view)
+
+Read from device, click a key, then **Change on base/FN layer** and pick what it should do. Before
+anything is written, the app shows the slot's 4 bytes before and after. On **Write to keyboard** it:
+
+1. reads the layer again and stops if it changed since your last read,
+2. changes only that slot's 4 bytes in the raw layer (bytes the app doesn't understand, such as FN
+   layer lighting or Bluetooth functions, are written back unchanged),
+3. writes the layer, reads it back and compares.
+
+**Undo last change** writes the layer back to how it was. **Backup** downloads both layers as JSON
+in the official export's shape. Writes go through the configurator's keymap command only; nothing
+is flashed. Not yet tested on real hardware.
+
+What a key can become: letters, numbers, all symbol keys (including the two ISO keys, with SV/FI
+legends), editing and navigation keys, F1–F24, modifiers (stored as a modifier byte, like the
+official tool stores AltGr), numpad, media, browser/app keys, mouse buttons, an empty slot, and
+combos (Ctrl/Shift/Alt/Win/AltGr held with a key, e.g. Ctrl+C). Left out on purpose: Power, Sleep
+and Wake (unconfirmed wire format), FN-layer functions such as Bluetooth and RGB controls (unknown
+wire format), and the Fn key itself (it can't be changed, so you can't lock yourself out of the FN
+layer).
 
 WebHID needs a Chromium-based browser. On Linux, Chromium also needs read/write access to the
 keyboard's `hidraw` nodes (usually a udev rule for vendor `36b5`, product `2ba7`).

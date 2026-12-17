@@ -32,6 +32,15 @@ const KEY_NAMES: Record<number, string> = {
 for (const [name, code] of Object.entries(KEY)) {
   if (/^[A-Z]$/.test(name) || /^F\d+$/.test(name)) KEY_NAMES[code] = name;
 }
+// F13-F24 are standard HID usages 0x68-0x73.
+for (let i = 0; i < 12; i++) KEY_NAMES[0x68 + i] = `F${13 + i}`;
+// Numpad.
+Object.assign(KEY_NAMES, {
+  [KEY.NumLock]: 'NUMLK', [KEY.NumpadDivide]: 'NUM /', [KEY.NumpadMultiply]: 'NUM *',
+  [KEY.NumpadMinus]: 'NUM -', [KEY.NumpadPlus]: 'NUM +', [KEY.NumpadEnter]: 'NUM ENT',
+  [KEY.NumpadDot]: 'NUM .',
+});
+for (let i = 0; i < 10; i++) KEY_NAMES[KEY.Numpad1 + i] = `NUM ${(i + 1) % 10}`;
 
 const MOD_NAMES: [number, string][] = [
   [Modifier.CtrlL, 'CTRL'], [Modifier.ShiftL, 'SHIFT'], [Modifier.AltL, 'ALT'],

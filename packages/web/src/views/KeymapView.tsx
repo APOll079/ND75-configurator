@@ -8,15 +8,23 @@ import {
   consumer,
   type KeyBinding,
   type Keymap,
+  type Layer,
+  decodeKeymap,
+  encodeBinding,
+  readSlotBytes,
+  rawLayerProblems,
+  patchSlot,
+  changedSlots,
 } from '@control-room/protocol';
 import { Panel } from '../components/Panel';
 import { Button } from '../components/Button';
 import { SectionHeader } from '../components/SectionHeader';
 import { KeyboardLayout } from '../components/KeyboardLayout';
+import { ConfirmChange, KeyPicker, downloadBackup, type WriteStatus } from '../components/IsoRemap';
 import { type PhysicalKey } from '../lib/nd75-layout';
 import { useLayoutVariant, type LayoutVariant } from '../lib/layout-variant';
 import { bindingLabel, bindingRaw, isUnbound } from '../lib/binding-label';
-import { useLegendSet, type LegendSet, type LegendSetId } from '../lib/legends';
+import { printedLegend, useLegendSet, type LegendSet, type LegendSetId } from '../lib/legends';
 import { cn } from '../lib/utils';
 
 interface KeymapViewProps {
@@ -87,8 +95,23 @@ const KEY_OPTIONS: KeyOption[] = [
 type ReadState =
   | { status: 'idle' }
   | { status: 'reading' }
-  | { status: 'ok'; base: Keymap; fn: Keymap; at: Date }
+  | {
+      status: 'ok';
+      base: Keymap;
+      fn: Keymap;
+      /** Raw packets as read, used for byte-exact writes. */
+      rawBase: Uint8Array[];
+      rawFn: Uint8Array[];
+      at: Date;
+    }
   | { status: 'error'; message: string };
+
+/** Slot of the Fn key; never remapped here, or the FN layer could be lost. */
+const FN_SLOT = 6 * 16 + 0;
+
+type Pending =
+  | { kind: 'change'; layer: Layer; k: PhysicalKey; to: KeyBinding }
+  | { kind: 'undo'; layer: Layer; k: PhysicalKey; before: Uint8Array[] };
 
 const sameBinding = (a: KeyBinding, b: KeyBinding) =>
   a.page === b.page &&
@@ -105,15 +128,26 @@ export function KeymapView({ device }: KeymapViewProps) {
   const { legends, setLegends } = useLegendSet();
   const readOnly = variant === 'iso';
   const [read, setRead] = useState<ReadState>({ status: 'idle' });
+  const [picking, setPicking] = useState(false);
+  const [pending, setPending] = useState<Pending | null>(null);
+  const [write, setWrite] = useState<WriteStatus>({ status: 'idle' });
+  const [undo, setUndo] = useState<{ layer: Layer; k: PhysicalKey; before: Uint8Array[] } | null>(null);
 
   // Read both layers. This only sends read commands (0x10 / 0x26); it never
   // writes the keymap or flashes anything.
   const readFromDevice = async () => {
     setRead({ status: 'reading' });
     try {
-      const base = await device.readKeymap(LAYER.BASE);
-      const fn = await device.readKeymap(LAYER.FN);
-      setRead({ status: 'ok', base, fn, at: new Date() });
+      const rawBase = await device.readKeymapRaw(LAYER.BASE);
+      const rawFn = await device.readKeymapRaw(LAYER.FN);
+      setRead({
+        status: 'ok',
+        base: decodeKeymap(rawBase),
+        fn: decodeKeymap(rawFn),
+        rawBase,
+        rawFn,
+        at: new Date(),
+      });
     } catch (err) {
       setRead({
         status: 'error',
@@ -123,6 +157,59 @@ export function KeymapView({ device }: KeymapViewProps) {
   };
 
   const deviceMap = read.status === 'ok' ? (layer === LAYER.BASE ? read.base : read.fn) : null;
+  const rawOf = (l: Layer) => (read.status === 'ok' ? (l === LAYER.BASE ? read.rawBase : read.rawFn) : null);
+  const layerName = (l: Layer) => (l === LAYER.BASE ? 'BASE' : 'FN');
+  const rawProblems = read.status === 'ok' ? rawLayerProblems(rawOf(layer)!) : [];
+
+  // Write one change (or an undo) byte-exactly: re-read, check nothing changed
+  // since the last read, patch, write, read back and compare.
+  const runWrite = async (p: Pending) => {
+    const stored = rawOf(p.layer);
+    if (!stored || read.status !== 'ok') return;
+    try {
+      setWrite({ status: 'busy', step: 'Reading the layer again' });
+      const fresh = await device.readKeymapRaw(p.layer);
+      if (changedSlots(stored, fresh).length > 0) {
+        throw new Error('The keyboard changed since your last read. Click READ FROM DEVICE, then try again.');
+      }
+      const problems = rawLayerProblems(fresh);
+      if (problems.length > 0) {
+        throw new Error(`Not writing: the layer read back looks wrong (${problems.join('; ')}).`);
+      }
+      const target =
+        p.kind === 'change' ? patchSlot(fresh, p.k.slot, encodeBinding(p.to)) : p.before;
+      setWrite({ status: 'busy', step: 'Writing' });
+      await device.writeKeymapRaw(p.layer, target);
+      setWrite({ status: 'busy', step: 'Reading back to check' });
+      const after = await device.readKeymapRaw(p.layer);
+      setRead((r) =>
+        r.status === 'ok'
+          ? p.layer === LAYER.BASE
+            ? { ...r, rawBase: after, base: decodeKeymap(after) }
+            : { ...r, rawFn: after, fn: decodeKeymap(after) }
+          : r
+      );
+      setUndo(p.kind === 'change' ? { layer: p.layer, k: p.k, before: fresh } : null);
+      const mismatch = changedSlots(target, after);
+      if (mismatch.length > 0) {
+        setWrite({
+          status: 'error',
+          message: `Written, but the keyboard reads back differently at slot(s) ${mismatch.join(', ')}. The view now shows what the keyboard has.`,
+        });
+      } else {
+        setWrite({
+          status: 'ok',
+          message:
+            p.kind === 'change'
+              ? `${layerName(p.layer)} layer: ${printedLegend(p.k, legends).label} is now ${bindingLabel(p.to, legends)}. Checked by reading it back.`
+              : `${layerName(p.layer)} layer restored to how it was before the last change. Checked by reading it back.`,
+        });
+      }
+      setPending(null);
+    } catch (err) {
+      setWrite({ status: 'error', message: err instanceof Error ? err.message : 'Unknown write error' });
+    }
+  };
 
   // Labels from the keyboard: an empty slot keeps its printed legend (the
   // firmware's default); on the base layer, only differences are relabeled.
@@ -139,6 +226,7 @@ export function KeymapView({ device }: KeymapViewProps) {
   }, [deviceMap, layout, layer, legends]);
 
   const labelOverrides = readOnly ? deviceLabels : { ...deviceLabels, ...overrides };
+  const backup = () => read.status === 'ok' && downloadBackup(read.rawBase, read.rawFn);
 
   const handleKeyPick = (option: KeyOption) => {
     if (!selected) return;
@@ -153,7 +241,7 @@ export function KeymapView({ device }: KeymapViewProps) {
         label="KEYMAP"
         subtitle={
           readOnly
-            ? 'ISO layout, read-only. Read the keymap from your keyboard, then click a key to see what it does on the base and FN layers. Nothing is written to the keyboard.'
+            ? 'ISO layout. Read the keymap from your keyboard, then click a key to see what it does or change it. Every change is shown byte by byte before anything is written.'
             : "Click any key to remap it. Switch between the base layer and the FN layer with the toggle. Push the whole map to your keyboard when you're ready."
         }
         action={
@@ -175,6 +263,11 @@ export function KeymapView({ device }: KeymapViewProps) {
             >
               READ FROM DEVICE
             </Button>
+            {readOnly && read.status === 'ok' && (
+              <Button variant="secondary" size="md" onClick={backup}>
+                BACKUP
+              </Button>
+            )}
             {!readOnly && (
               <Button size="md" disabled={Object.keys(overrides).length === 0}>
                 PUSH MAP
@@ -191,7 +284,7 @@ export function KeymapView({ device }: KeymapViewProps) {
           </span>
           {readOnly ? (
             <span className="text-text-muted">
-              {layout.name} · READ-ONLY ·{' '}
+              {layout.name} ·{' '}
               {read.status === 'ok' ? (
                 <>
                   READ <span className="text-phosphor">{read.at.toLocaleTimeString()}</span>
@@ -214,7 +307,11 @@ export function KeymapView({ device }: KeymapViewProps) {
           selectedSlot={selected?.slot ?? null}
           labelOverrides={labelOverrides}
           fnLayerActive={layer === LAYER.FN}
-          onKeySelect={setSelected}
+          onKeySelect={(k) => {
+            setSelected(k);
+            setPending(null);
+            if (write.status !== 'busy') setWrite({ status: 'idle' });
+          }}
         />
         {read.status === 'error' && (
           <p className="mt-4 text-xs text-danger">Couldn't read the keymap: {read.message}</p>
@@ -230,14 +327,80 @@ export function KeymapView({ device }: KeymapViewProps) {
         )}
       </Panel>
 
-      {/* Read-only key details (ISO view) */}
-      {readOnly && selected && (
+      {/* Result of the last write, and undo */}
+      {readOnly && !pending && (write.status === 'ok' || write.status === 'error') && (
+        <Panel padding="md">
+          <p className={cn('text-sm', write.status === 'ok' ? 'text-phosphor-dim' : 'text-danger')}>
+            {write.message}
+          </p>
+          {undo && (
+            <div className="mt-3">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setWrite({ status: 'idle' });
+                  setPending({ kind: 'undo', ...undo });
+                }}
+              >
+                UNDO LAST CHANGE
+              </Button>
+            </div>
+          )}
+        </Panel>
+      )}
+
+      {/* Confirm the exact bytes before writing */}
+      {readOnly && pending && (
+        <ConfirmChange
+          title={pending.kind === 'change' ? 'CONFIRM CHANGE' : 'CONFIRM UNDO'}
+          layerName={layerName(pending.layer)}
+          k={pending.k}
+          fromBytes={readSlotBytes(rawOf(pending.layer)!, pending.k.slot)}
+          to={pending.kind === 'change' ? pending.to : null}
+          legends={legends}
+          write={write}
+          onConfirm={() => runWrite(pending)}
+          onCancel={() => {
+            setPending(null);
+            setWrite({ status: 'idle' });
+          }}
+          onBackup={backup}
+        />
+      )}
+
+      {/* Key details (ISO view) */}
+      {readOnly && selected && !pending && (
         <KeyDetails
           k={selected}
           legends={legends}
           base={read.status === 'ok' ? read.base[selected.slot] : undefined}
           fn={read.status === 'ok' ? read.fn[selected.slot] : undefined}
           onClose={() => setSelected(null)}
+          change={
+            read.status !== 'ok'
+              ? { disabled: 'Click READ FROM DEVICE first.' }
+              : selected.slot === FN_SLOT
+                ? { disabled: 'The Fn key can\u2019t be changed here, so you can\u2019t lose the FN layer.' }
+                : rawProblems.length > 0
+                  ? { disabled: `Changes are off: the layer read looks wrong (${rawProblems.join('; ')}).` }
+                  : { layerName: layerName(layer), onClick: () => setPicking(true) }
+          }
+        />
+      )}
+
+      {readOnly && picking && selected && (
+        <KeyPicker
+          k={selected}
+          layerName={layerName(layer)}
+          current={deviceMap?.[selected.slot]}
+          legends={legends}
+          onClose={() => setPicking(false)}
+          onPick={(to) => {
+            setPicking(false);
+            setWrite({ status: 'idle' });
+            setPending({ kind: 'change', layer, k: selected, to });
+          }}
         />
       )}
 
@@ -352,15 +515,16 @@ function KeyDetails({
   base,
   fn,
   onClose,
+  change,
 }: {
   k: PhysicalKey;
   legends: LegendSet;
   base: KeyBinding | undefined;
   fn: KeyBinding | undefined;
   onClose: () => void;
+  change: { disabled: string } | { layerName: string; onClick: () => void };
 }) {
-  const printed =
-    (k.defaultBase.page === 0 && legends.byUsage[k.defaultBase.usageLow]) || k;
+  const printed = printedLegend(k, legends);
   const row = (name: string, b: KeyBinding | undefined) => (
     <div className="flex items-baseline justify-between gap-4 py-2 border-b border-ink-600 last:border-b-0">
       <span className="text-2xs tracking-widest uppercase text-text-muted">{name}</span>
@@ -396,9 +560,15 @@ function KeyDetails({
       </div>
       {row('BASE LAYER', base)}
       {row('FN LAYER', fn)}
-      <p className="mt-3 text-2xs text-text-faint">
-        Read-only view. Remapping from the ISO layout is not enabled yet.
-      </p>
+      <div className="mt-4 flex items-center gap-3">
+        {'onClick' in change ? (
+          <Button size="sm" onClick={change.onClick}>
+            CHANGE ON {change.layerName} LAYER
+          </Button>
+        ) : (
+          <p className="text-2xs text-text-faint">{change.disabled}</p>
+        )}
+      </div>
     </Panel>
   );
 }
