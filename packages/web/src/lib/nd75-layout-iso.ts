@@ -110,6 +110,8 @@ export const ND75_ISO: KeyboardLayoutDef = {
         'The firmware sends KEY_102ND (HID 0x64) for it; it cannot be read or remapped here.',
     },
   ],
+  fRowGap: ND75_ANSI.fRowGap,
+  screen: ND75_ANSI.screen,
   width: ND75_ANSI.width,
   height: ND75_ANSI.height,
 };

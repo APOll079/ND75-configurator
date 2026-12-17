@@ -3,7 +3,10 @@
  *
  * Slot indices, labels, and HID keycodes were extracted directly from the
  * official configurator bundle's `Jg` (base layer) and `pk` (FN layer) data
- * structures. Visual widths follow the standard 75% ANSI key spec.
+ * structures. Positions and widths are measured from a product photo of the
+ * ND75 (ISO): a ¼u gap after Esc and between F-key groups, a ¼u gap under the
+ * function row, Ins before Del, 1¼u keys right of Space, the arrow cluster at
+ * 13–16u, and the LCD in the right column next to rows 3–4.
  *
  * Protocol slot encoding: each key lives in packet `page` (0-8) at position
  * `pageNumber` (0-15), so `slot = page * 16 + pageNumber`. The arrangement is
@@ -67,6 +70,10 @@ export interface KeyboardLayoutDef {
   name: string;
   keys: PhysicalKey[];
   fixedKeys: FixedKey[];
+  /** Extra space under the function row (row 0), in 0.25u units. */
+  fRowGap: number;
+  /** The LCD, in 0.25u units (col/row offsets are from the key grid). */
+  screen: { col: number; y: number; width: number; height: number };
   /** Width in 0.25u units. */
   width: number;
   /** Height in 0.25u units. */
@@ -85,6 +92,8 @@ export interface KeyDef {
   sublabel?: string;
   fnLabel?: string;
   width?: number;
+  /** Empty space before this key, in 0.25u units. */
+  gapBefore?: number;
   shape?: 'iso-enter';
   binding: KeyBinding;
 }
@@ -93,6 +102,7 @@ export function layoutRow(rowIndex: number, defs: KeyDef[]): PhysicalKey[] {
   let col = 0;
   return defs.map((d) => {
     const width = d.width ?? U;
+    col += d.gapBefore ?? 0;
     const k: PhysicalKey = {
       slot: d.page * 16 + d.pageNumber,
       page: d.page,
@@ -114,20 +124,21 @@ export function layoutRow(rowIndex: number, defs: KeyDef[]): PhysicalKey[] {
 // Row 0: Esc, F1-F12, Delete, Insert (15 keys, all 1u)
 export const ROW_0 = layoutRow(0, [
   { page: 0, pageNumber: 1, label: 'ESC', fnLabel: 'Reset', binding: key(KEY.Escape) },
-  { page: 0, pageNumber: 2, label: 'F1', binding: key(KEY.F1) },
+  { page: 0, pageNumber: 2, label: 'F1', gapBefore: 1, binding: key(KEY.F1) },
   { page: 0, pageNumber: 3, label: 'F2', binding: key(KEY.F2) },
   { page: 0, pageNumber: 4, label: 'F3', binding: key(KEY.F3) },
   { page: 0, pageNumber: 5, label: 'F4', binding: key(KEY.F4) },
-  { page: 0, pageNumber: 6, label: 'F5', binding: key(KEY.F5) },
+  { page: 0, pageNumber: 6, label: 'F5', gapBefore: 1, binding: key(KEY.F5) },
   { page: 0, pageNumber: 7, label: 'F6', binding: key(KEY.F6) },
   { page: 0, pageNumber: 8, label: 'F7', binding: key(KEY.F7) },
   { page: 0, pageNumber: 9, label: 'F8', binding: key(KEY.F8) },
-  { page: 0, pageNumber: 10, label: 'F9', binding: key(KEY.F9) },
+  { page: 0, pageNumber: 10, label: 'F9', gapBefore: 1, binding: key(KEY.F9) },
   { page: 0, pageNumber: 11, label: 'F10', binding: key(KEY.F10) },
   { page: 0, pageNumber: 12, label: 'F11', binding: key(KEY.F11) },
   { page: 0, pageNumber: 13, label: 'F12', binding: key(KEY.F12) },
+  // Printed order on the board is Ins, then Del (the configurator lists Del first).
+  { page: 7, pageNumber: 4, label: 'INS', gapBefore: 1, binding: key(KEY.Insert) },
   { page: 7, pageNumber: 7, label: 'DEL', binding: key(KEY.Delete) },
-  { page: 7, pageNumber: 4, label: 'INS', binding: key(KEY.Insert) },
 ]);
 
 // Row 1: ` 1-0 - = Backspace(2u) PgUp
@@ -208,9 +219,9 @@ export const ROW_5 = layoutRow(5, [
   { page: 5, pageNumber: 12, label: 'WIN', width: U * 1.25, binding: key(KEY.LeftWin) },
   { page: 5, pageNumber: 13, label: 'ALT', width: U * 1.25, binding: key(KEY.LeftAlt) },
   { page: 5, pageNumber: 14, label: 'SPACE', width: U * 6.25, binding: key(KEY.Space) },
-  { page: 6, pageNumber: 0, label: 'FN', binding: key(0) },
-  { page: 6, pageNumber: 2, label: 'CTRL', binding: key(KEY.RightCtrl) },
-  { page: 6, pageNumber: 3, label: '←', binding: key(KEY.Left) },
+  { page: 6, pageNumber: 0, label: 'FN', width: U * 1.25, binding: key(0) },
+  { page: 6, pageNumber: 2, label: 'CTRL', width: U * 1.25, binding: key(KEY.RightCtrl) },
+  { page: 6, pageNumber: 3, label: '←', gapBefore: 2, binding: key(KEY.Left) },
   { page: 6, pageNumber: 4, label: '↓', binding: key(KEY.Down) },
   { page: 6, pageNumber: 6, label: '→', binding: key(KEY.Right) },
 ]);
@@ -227,7 +238,16 @@ export const ND75_LAYOUT: PhysicalKey[] = [
 /** Total layout width in 0.25u units. */
 export const LAYOUT_WIDTH = 64; // 16u: PgUp/PgDn sit past the 15u main block
 /** Total layout height in 0.25u units. */
-export const LAYOUT_HEIGHT = 24;
+export const LAYOUT_HEIGHT = 25; // 6 rows + the ¼u gap under the function row
+
+/** ¼u between the function row and the number row. */
+export const F_ROW_GAP = 1;
+
+/**
+ * LCD position, measured from the photo: ¾u wide, about 1¼u tall, centered in
+ * the right column (15–16u) across rows 3–4. `y` is from the top of the grid.
+ */
+export const LCD_POSITION = { col: 60.5, y: 3 * U + F_ROW_GAP + 1.5, width: 3, height: 5 };
 
 /** The stock (ANSI) ND75 layout, as upstream Control Room draws it. */
 export const ND75_ANSI: KeyboardLayoutDef = {
@@ -235,6 +255,8 @@ export const ND75_ANSI: KeyboardLayoutDef = {
   name: 'ANSI',
   keys: ND75_LAYOUT,
   fixedKeys: [],
+  fRowGap: F_ROW_GAP,
+  screen: LCD_POSITION,
   width: LAYOUT_WIDTH,
   height: LAYOUT_HEIGHT,
 };

@@ -52,22 +52,39 @@ describe('ND75 ISO layout', () => {
     expect(z.col).toBe(9);
   });
 
-  it('tiles every row without gaps or overlaps (ISO Enter fills row 3)', () => {
+  it('matches key positions measured from a photo of the ND75 ISO', () => {
+    // [row, label, start in u, width in u], measured at 1u = 37.5px.
+    const measured: [number, string, number, number][] = [
+      [0, 'ESC', 0, 1], [0, 'F1', 1.25, 1], [0, 'F4', 4.25, 1], [0, 'F5', 5.5, 1],
+      [0, 'F8', 8.5, 1], [0, 'F9', 9.75, 1], [0, 'F12', 12.75, 1], [0, 'INS', 14, 1], [0, 'DEL', 15, 1],
+      [1, 'BACKSPACE', 13, 2], [1, 'PGUP', 15, 1],
+      [2, 'TAB', 0, 1.5], [2, 'ENTER', 13.5, 1.5], [2, 'PGDN', 15, 1],
+      [3, 'CAPS', 0, 1.75], [3, '#', 12.75, 1],
+      [4, 'SHIFT', 0, 1.25], [4, 'Z', 2.25, 1], [4, '↑', 14, 1],
+      [5, 'CTRL', 0, 1.25], [5, 'SPACE', 3.75, 6.25], [5, 'FN', 10, 1.25],
+      [5, '←', 13, 1], [5, '↓', 14, 1], [5, '→', 15, 1],
+    ];
+    for (const [row, label, start, width] of measured) {
+      const k = ND75_ISO.keys.find((x) => x.row === row && x.label === label);
+      expect(k, `${label} in row ${row}`).toBeDefined();
+      expect([k!.col / 4, k!.width / 4], label).toEqual([start, width]);
+    }
+    const rshift = ND75_ISO.keys.filter((k) => k.label === 'SHIFT').find((k) => k.col > 0)!;
+    expect([rshift.col / 4, rshift.width / 4]).toEqual([12.25, 1.75]);
+    // The LCD fills the right column beside rows 3-4; no key sits there.
+    expect(ND75_ISO.keys.some((k) => k.col === 60 && (k.row === 3 || k.row === 4))).toBe(false);
+  });
+
+  it('never overlaps keys within a row', () => {
     for (let row = 0; row < 6; row++) {
-      const spans: [number, number][] = [
-        ...ND75_ISO.keys.filter((k) => k.row === row).map((k) => [k.col, k.col + k.width] as [number, number]),
-        ...ND75_ISO.fixedKeys.filter((f) => f.row === row).map((f) => [f.col, f.col + f.width] as [number, number]),
+      const spans = [
+        ...ND75_ISO.keys.filter((k) => k.row === row).map((k) => [k.col, k.col + k.width]),
+        ...ND75_ISO.fixedKeys.filter((f) => f.row === row).map((f) => [f.col, f.col + f.width]),
         ...ND75_ISO.keys
           .filter((k) => k.shape === 'iso-enter' && k.row + 1 === row)
-          .map((k) => [k.col + k.width - ISO_ENTER_BOTTOM, k.col + k.width] as [number, number]),
-      ].sort((a, b) => a[0] - b[0]);
-      expect(spans[0]![0]).toBe(0);
-      for (let i = 1; i < spans.length; i++) expect(spans[i]![0]).toBe(spans[i - 1]![1]);
-      // Each row ends where the matching ANSI row ends.
-      const ansiEnd = Math.max(
-        ...ND75_ANSI.keys.filter((k) => k.row === row).map((k) => k.col + k.width)
-      );
-      expect(spans.at(-1)![1]).toBe(ansiEnd);
+          .map((k) => [k.col + k.width - ISO_ENTER_BOTTOM, k.col + k.width]),
+      ].sort((a, b) => a[0]! - b[0]!);
+      for (let i = 1; i < spans.length; i++) expect(spans[i]![0]).toBeGreaterThanOrEqual(spans[i - 1]![1]!);
     }
   });
 

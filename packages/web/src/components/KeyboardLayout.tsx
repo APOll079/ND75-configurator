@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { cn } from '../lib/utils';
 import {
   ND75_ANSI,
@@ -65,6 +66,8 @@ export function KeyboardLayout({
 }: KeyboardLayoutProps) {
   const caseW = layout.width * SCALE + CASE_PAD * 2;
   const caseH = layout.height * SCALE + CASE_PAD * 2;
+  // Rows below the function row sit lower by the ¼u gap.
+  const rowY = (row: number) => row * UNIT + (row > 0 ? layout.fRowGap * SCALE : 0);
   const widthPx = caseW + MARGIN * 2;
   const heightPx = caseH + MARGIN * 2 + 4;
 
@@ -126,7 +129,7 @@ export function KeyboardLayout({
             return (
               <g
                 key={k.slot}
-                transform={`translate(${k.col * SCALE}, ${k.row * UNIT})`}
+                transform={`translate(${k.col * SCALE}, ${rowY(k.row)})`}
                 style={{ cursor: onKeySelect ? 'pointer' : 'default' }}
                 onClick={() => onKeySelect?.(k)}
                 className="group"
@@ -158,7 +161,7 @@ export function KeyboardLayout({
             return (
               <g
                 key={`fixed-${f.row}-${f.col}`}
-                transform={`translate(${f.col * SCALE}, ${f.row * UNIT})`}
+                transform={`translate(${f.col * SCALE}, ${rowY(f.row)})`}
                 style={{ cursor: 'help' }}
               >
                 <title>{f.note}</title>
@@ -178,6 +181,7 @@ export function KeyboardLayout({
               </g>
             );
           })}
+          <Lcd {...layout.screen} />
         </g>
       </svg>
     </div>
@@ -340,6 +344,32 @@ function Cap({
           </text>
         )}
       </g>
+    </g>
+  );
+}
+
+/** The ND75's small LCD in the right column, showing the computer's clock. */
+function Lcd({ col, y, width, height }: { col: number; y: number; width: number; height: number }) {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const x = col * SCALE;
+  const top = y * SCALE;
+  const w = width * SCALE;
+  const h = height * SCALE;
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  return (
+    <g style={{ pointerEvents: 'none' }}>
+      <title>LCD screen (not part of the keymap)</title>
+      <rect x={x - 2} y={top - 2} width={w + 4} height={h + 4} rx={4} fill="#0b0c0e" />
+      <rect x={x} y={top} width={w} height={h} rx={2.5} fill="#11151c" stroke="#2c323b" strokeWidth={0.8} />
+      <text x={x + w / 2} y={top + h / 2 - 2} textAnchor="middle" fontSize={11} fontWeight={600}
+        fill="#e5e7eb" fontFamily={FONT}>{hh}</text>
+      <text x={x + w / 2} y={top + h / 2 + 11} textAnchor="middle" fontSize={11} fontWeight={600}
+        fill="#22c55e" fontFamily={FONT}>{mm}</text>
     </g>
   );
 }
