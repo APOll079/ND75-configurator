@@ -73,10 +73,10 @@ impl App {
             Some("ansi") => Variant::Ansi,
             _ => Variant::Iso,
         };
-        let legends = match get(K_LEGENDS).as_deref() {
-            Some("us") => LegendSet::Us,
-            _ => LegendSet::Swedish,
-        };
+        let legends = get(K_LEGENDS)
+            .as_deref()
+            .and_then(LegendSet::from_key)
+            .unwrap_or_default();
         let tab = match get(K_TAB).as_deref() {
             Some("lighting") => Tab::Lighting,
             Some("settings") => Tab::Settings,
@@ -422,14 +422,7 @@ impl eframe::App for App {
             }
             .into(),
         );
-        storage.set_string(
-            K_LEGENDS,
-            match self.legends {
-                LegendSet::Swedish => "sv",
-                LegendSet::Us => "us",
-            }
-            .into(),
-        );
+        storage.set_string(K_LEGENDS, self.legends.key().into());
         storage.set_string(K_CASE, self.case.key().into());
         storage.set_string(macros::STORAGE_KEY, self.macros.to_json());
         storage.set_string(
