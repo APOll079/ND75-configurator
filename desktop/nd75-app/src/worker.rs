@@ -7,6 +7,7 @@
 use crate::screen::{self, Job};
 use eframe::egui;
 use nd75_protocol::keymap::{changed_slots, patch_slot, raw_layer_problems, Layer9};
+use nd75_protocol::macros::{decode_macros, MacroStep};
 use nd75_protocol::rgb::RgbState;
 use nd75_protocol::tft::rgba_to_rgb565;
 use nd75_protocol::{Layer, Nd75Device, Packet};
@@ -56,6 +57,8 @@ pub enum Cmd {
     },
     /// Replace every macro on the keyboard (macros::encode_macros output).
     WriteMacros(Vec<Packet>),
+    /// Read the macros back (read-only, 0x14).
+    ReadMacros,
     /// Set the key debounce preset (1..=5): read, change that byte, write, read back.
     SetDebounce(u8),
     /// Keep the clock or weather on the screen up to date (None stops).
@@ -92,6 +95,8 @@ pub enum Event {
         what: &'static str,
         result: Result<(), String>,
     },
+    /// The macros as stored on the keyboard.
+    MacrosRead(Result<Vec<Vec<MacroStep>>, String>),
 }
 
 pub struct Worker {
@@ -269,6 +274,16 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                     wrote: true,
                     result,
                 });
+            }
+            Cmd::ReadMacros => {
+                let result = match dev.as_mut() {
+                    Some(d) => d
+                        .read_macros()
+                        .map_err(|e| e.to_string())
+                        .and_then(|p| decode_macros(&p).map_err(|e| e.to_string())),
+                    None => Err("Not connected".into()),
+                };
+                emit(Event::MacrosRead(result));
             }
             Cmd::WriteMacros(packets) => {
                 let result = match dev.as_mut() {

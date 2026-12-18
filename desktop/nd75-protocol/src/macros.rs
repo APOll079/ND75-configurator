@@ -1,7 +1,7 @@
 //! Macros, as the official configurator writes them (its `set0415`).
 //!
 //! All macros go in one write that replaces whatever the keyboard had.
-//! The keyboard can't be asked for its macros, so the app keeps its own copy.
+//! They can be read back with 0x14 ([`decode_macros`]); names aren't stored.
 //!
 //! Layout of the bytes sent (64-byte packets, at least 7, then one packet
 //! that is all zeros except AA 55 at 62-63):
@@ -179,6 +179,80 @@ pub fn encode_macros(macros: &[Vec<MacroStep>]) -> Result<Vec<Packet>, MacroErro
     Ok(out)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// An offset points outside the data read.
+    BadOffset(usize),
+    /// A macro header or event doesn't look like what 0x15 writes.
+    BadData(usize),
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecodeError::BadOffset(i) | DecodeError::BadData(i) => {
+                write!(f, "macro {} isn't in the expected format", i + 1)
+            }
+        }
+    }
+}
+
+/// Inverse of [`encode_macros`]: macros from the packets 0x14 returns (the
+/// terminator packet may be missing or present). All zeros or all 0xFF means
+/// no macros. A run of events on the same key and direction whose waits are
+/// all 255 ticks but the last is one step again, the way `encode_macros`
+/// splits long waits; anything else stays as raw steps.
+pub fn decode_macros(packets: &[Packet]) -> Result<Vec<Vec<MacroStep>>, DecodeError> {
+    let bytes: Vec<u8> = packets.iter().flatten().copied().collect();
+    if bytes.iter().all(|b| *b == 0) || bytes.iter().all(|b| *b == 0xff) {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<Vec<MacroStep>> = Vec::new();
+    for i in 0..MAX_MACROS {
+        let Some(e) = bytes.get(i * 4..i * 4 + 4) else {
+            break;
+        };
+        if e == [0, 0, 0, 0] || e == [0xff; 4] {
+            break;
+        }
+        if e[2] != 0 || e[3] != 0 {
+            return Err(DecodeError::BadOffset(i));
+        }
+        let off = e[0] as usize | (e[1] as usize) << 8;
+        if off < DATA_START || off + 8 > bytes.len() {
+            return Err(DecodeError::BadOffset(i));
+        }
+        let n = bytes[off] as usize / 2;
+        if !bytes[off].is_multiple_of(2) || n > MAX_STEPS || off + 8 + 8 * n > bytes.len() {
+            return Err(DecodeError::BadData(i));
+        }
+        let mut steps: Vec<MacroStep> = Vec::with_capacity(n);
+        let mut prev_long = false;
+        for k in 0..n {
+            let ev = &bytes[off + 8 + 8 * k..off + 16 + 8 * k];
+            let down = match ev[3] {
+                DOWN => true,
+                UP => false,
+                _ => return Err(DecodeError::BadData(i)),
+            };
+            let s = MacroStep {
+                usage: ev[2],
+                down,
+                delay: ev[4] as u16,
+            };
+            match steps.last_mut() {
+                Some(p) if prev_long && p.usage == s.usage && p.down == s.down => {
+                    p.delay += s.delay;
+                }
+                _ => steps.push(s),
+            }
+            prev_long = ev[4] == MAX_EVENT_DELAY as u8;
+        }
+        out.push(steps);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,7 +379,7 @@ mod tests {
         });
         assert_eq!(encoded_len(&m), 61);
         assert_eq!(
-            encode_macros(&[m.clone()]),
+            encode_macros(std::slice::from_ref(&m)),
             Err(MacroError::TooManySteps(0))
         );
         m[0].delay = 1;
@@ -349,5 +423,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decode_round_trips() {
+        let a = tap(0x04).to_vec();
+        let b = vec![
+            MacroStep {
+                usage: 0xe1,
+                down: true,
+                delay: 1,
+            },
+            MacroStep {
+                usage: 0x05,
+                down: true,
+                delay: 7,
+            },
+            MacroStep {
+                usage: 0x05,
+                down: false,
+                delay: 600,
+            },
+            MacroStep {
+                usage: 0xe1,
+                down: false,
+                delay: 255,
+            },
+        ];
+        let c = vec![];
+        let list = vec![a, b, c, tap(0x2c).to_vec()];
+        let p = encode_macros(&list).unwrap();
+        let mut want = list.clone();
+        // A delay of 0 is written as 10.
+        want[0][1].delay = 10;
+        want[3][1].delay = 10;
+        assert_eq!(decode_macros(&p).unwrap(), want);
+    }
+
+    #[test]
+    fn decode_merges_split_delays_only_when_recognisable() {
+        let m = vec![MacroStep {
+            usage: 4,
+            down: true,
+            delay: 900,
+        }];
+        let p = encode_macros(std::slice::from_ref(&m)).unwrap();
+        assert_eq!(decode_macros(&p).unwrap(), vec![m]);
+        // Two real presses of the same key, the first waiting 255: merged
+        // (can't be told apart); one waiting 254 stays two steps.
+        let two = vec![
+            MacroStep {
+                usage: 4,
+                down: true,
+                delay: 254,
+            },
+            MacroStep {
+                usage: 4,
+                down: true,
+                delay: 3,
+            },
+        ];
+        let p = encode_macros(std::slice::from_ref(&two)).unwrap();
+        assert_eq!(decode_macros(&p).unwrap(), vec![two]);
+    }
+
+    #[test]
+    fn decode_empty_memory() {
+        assert_eq!(
+            decode_macros(&vec![[0; 64]; 48]).unwrap(),
+            Vec::<Vec<MacroStep>>::new()
+        );
+        assert_eq!(
+            decode_macros(&vec![[0xff; 64]; 48]).unwrap(),
+            Vec::<Vec<MacroStep>>::new()
+        );
+        assert_eq!(decode_macros(&[]).unwrap(), Vec::<Vec<MacroStep>>::new());
+    }
+
+    #[test]
+    fn decode_pads_with_zero_packets() {
+        let list = vec![tap(0x04).to_vec()];
+        let mut p = encode_macros(&list).unwrap();
+        p.resize(48, [0; 64]);
+        assert_eq!(decode_macros(&p).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn decode_rejects_garbage() {
+        let mut p = vec![[0u8; 64]; 48];
+        p[0][..4].copy_from_slice(&[0x00, 0x7f, 0, 0]);
+        assert!(decode_macros(&p).is_err());
+        let mut p = encode_macros(&[tap(4).to_vec()]).unwrap();
+        p[6][27] = 0x11; // not down/up
+        assert!(decode_macros(&p).is_err());
     }
 }

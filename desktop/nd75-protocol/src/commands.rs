@@ -24,6 +24,7 @@ pub mod op {
     pub const READ_RGB_STATE: u8 = 0x12;
     pub const WRITE_RGB_STATE: u8 = 0x13;
     /// Write every macro (after BEGIN_TX_MACROS); `[8]` = packet count.
+    pub const READ_MACROS: u8 = 0x14;
     pub const WRITE_MACROS: u8 = 0x15;
     /// Settings page (1 packet): read / write.
     pub const READ_SETTINGS: u8 = 0x16;

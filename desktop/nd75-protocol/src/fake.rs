@@ -12,8 +12,8 @@
 //! real keyboard).
 use crate::commands::{op, KEYMAP_PACKET_COUNT, MAX_KEY_SLOTS};
 use crate::keymap::Layer9;
-use crate::settings_page::factory_settings_page;
 use crate::packet::{ack_packet, apply_terminator, empty_packet};
+use crate::settings_page::factory_settings_page;
 use crate::{Layer, Packet, Result, Transport};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -273,6 +273,14 @@ impl FakeState {
             op::WRITE_SETTINGS => {
                 self.responses.push_back(ack_packet());
                 self.expect(PayloadKind::Settings, 1);
+            }
+            op::READ_MACROS => {
+                self.responses.push_back(ack_packet());
+                let n = (data[8] as usize).min(crate::macros::MAX_PACKETS);
+                for i in 0..n {
+                    self.responses
+                        .push_back(self.macros.get(i).copied().unwrap_or_else(empty_packet));
+                }
             }
             op::WRITE_MACROS => {
                 self.responses.push_back(ack_packet());
