@@ -65,11 +65,14 @@ pub fn spawn() -> std::io::Result<()> {
 
 /// The running helper's pid, if the pid file points at one.
 fn running_pid() -> Option<i32> {
-    let pid: i32 = std::fs::read_to_string(pid_path()).ok()?.trim().parse().ok()?;
+    let pid: i32 = std::fs::read_to_string(pid_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-    (args.iter().any(|a| *a == b"--background") && pid != std::process::id() as i32)
-        .then_some(pid)
+    (args.iter().any(|a| *a == b"--background") && pid != std::process::id() as i32).then_some(pid)
 }
 
 /// Stop a running helper so the app can use the keyboard. Waits up to 3 s.

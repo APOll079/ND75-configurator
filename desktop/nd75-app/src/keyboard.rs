@@ -65,10 +65,10 @@ impl CaseColor {
 
     fn fill(self) -> Color32 {
         match self {
-            CaseColor::PureWhite => Color32::from_rgb(0xd8, 0xd8, 0xd6),
-            CaseColor::JetBlack => Color32::from_rgb(0x1a, 0x1a, 0x1a),
-            CaseColor::MountainBlue => Color32::from_rgb(0x08, 0x74, 0x8f),
-            CaseColor::ElegantPurple => Color32::from_rgb(0xa7, 0x7e, 0xa9),
+            CaseColor::PureWhite => Color32::from_rgb(0xec, 0xec, 0xea),
+            CaseColor::JetBlack => Color32::from_rgb(0x1e, 0x1e, 0x1e),
+            CaseColor::MountainBlue => Color32::from_rgb(0x09, 0x80, 0x9d),
+            CaseColor::ElegantPurple => Color32::from_rgb(0xb7, 0x8a, 0xba),
         }
     }
 
@@ -90,6 +90,44 @@ impl CaseColor {
         ctx.data(|d| d.get_temp(egui::Id::new("nd75-case")))
             .unwrap_or_default()
     }
+}
+
+/// Brushed-metal texture (white, 0.80..1.0), made once per window.
+fn aluminium(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::new("nd75-aluminium");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t;
+    }
+    let (w, h) = (512usize, 160usize);
+    // Fine horizontal streaks: a cheap per-row hash, smoothed a little.
+    let hash = |n: u32| {
+        let mut x = n.wrapping_mul(0x9e37_79b9) ^ 0x85eb_ca6b;
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x2c1b_3c6d);
+        x ^= x >> 12;
+        (x & 0xffff) as f32 / 65535.0
+    };
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        // Light from above: brighter at the top, darker towards the front.
+        let t = y as f32 / (h - 1) as f32;
+        let light = 1.0 - 0.12 * t;
+        for x in 0..w {
+            let streak =
+                0.5 * hash((y * 7919 + x / 48) as u32) + 0.5 * hash((y * 104_729 + x / 9) as u32);
+            let v = (light - 0.06 * streak).clamp(0.0, 1.0);
+            let c = (v * 255.0) as u8;
+            pixels.push(Color32::from_rgb(c, c, c));
+        }
+    }
+    let img = egui::ColorImage {
+        size: [w, h],
+        source_size: vec2(w as f32, h as f32),
+        pixels,
+    };
+    let t = ctx.load_texture("aluminium", img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+    t
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -192,8 +230,20 @@ impl Keyboard<'_> {
             .as_shape(case, cr),
         );
         let case_color = CaseColor::current(ui.ctx());
-        p.rect_filled(case, cr, case_color.fill());
+        // Anodised aluminium: the case colour times a brushed, softly lit
+        // texture, a light top edge and a slightly darker bottom edge.
+        p.add(
+            egui::epaint::RectShape::filled(case, cr, case_color.fill()).with_texture(
+                aluminium(ui.ctx()).id(),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            ),
+        );
         p.rect_stroke(case.shrink(1.0), cr, case_color.edge(), StrokeKind::Inside);
+        p.hline(
+            case.x_range().shrink(16.0 * s),
+            case.top() + 1.5,
+            Stroke::new(1.0_f32, Color32::from_white_alpha(46)),
+        );
 
         let ox = MARGIN + CASE_PAD;
         let oy = MARGIN + CASE_PAD;

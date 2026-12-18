@@ -21,8 +21,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use themes::{colors_at, Group, Theme, DEFAULT_THEME, THEMES};
-use weather::Unit;
 pub use weather::Place;
+use weather::Unit;
 pub use widgets::WeatherData;
 use widgets::WeatherView;
 
@@ -104,7 +104,10 @@ impl Job {
 
     pub fn from_json(s: &str) -> Option<Job> {
         let v: serde_json::Value = serde_json::from_str(s).ok()?;
-        let theme = THEMES.iter().find(|t| Some(t.id) == v["theme"].as_str())?.id;
+        let theme = THEMES
+            .iter()
+            .find(|t| Some(t.id) == v["theme"].as_str())?
+            .id;
         Some(Job {
             mode: match v["mode"].as_str()? {
                 "clock" => JobMode::Clock,
@@ -114,12 +117,19 @@ impl Job {
             theme,
             inverted: v["inverted"].as_bool().unwrap_or(false),
             location: v["location"].as_str().unwrap_or("").to_owned(),
-            unit: if v["unit"].as_str() == Some("F") { Unit::F } else { Unit::C },
+            unit: if v["unit"].as_str() == Some("F") {
+                Unit::F
+            } else {
+                Unit::C
+            },
         })
     }
 
     fn colors(&self) -> themes::Colors {
-        let t = THEMES.iter().find(|t| t.id == self.theme).unwrap_or(&THEMES[DEFAULT_THEME]);
+        let t = THEMES
+            .iter()
+            .find(|t| t.id == self.theme)
+            .unwrap_or(&THEMES[DEFAULT_THEME]);
         colors_at(t, self.inverted, 0.0)
     }
 }
@@ -228,7 +238,10 @@ impl ScreenTab {
 
     /// Carry on where the background helper was, with "Keep it up to date" on.
     pub fn resume(&mut self, ctx: &Context, job: &Job) {
-        self.theme = THEMES.iter().position(|t| t.id == job.theme).unwrap_or(DEFAULT_THEME);
+        self.theme = THEMES
+            .iter()
+            .position(|t| t.id == job.theme)
+            .unwrap_or(DEFAULT_THEME);
         self.inverted = job.inverted;
         self.location = job.location.clone();
         self.unit = job.unit;
