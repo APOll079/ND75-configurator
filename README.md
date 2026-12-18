@@ -31,12 +31,6 @@ cargo install --path nd75-app && install -Dm644 nd75.desktop ~/.local/share/appl
 
 This puts `nd75` in `~/.cargo/bin`, which must be on your `PATH`.
 
-To try the app without a keyboard, click "Try without a keyboard" or run:
-
-```bash
-ND75_FAKE=1 cargo run --release
-```
-
 ## Safety
 
 - The app never flashes firmware.
@@ -46,13 +40,11 @@ ND75_FAKE=1 cargo run --release
 
 ## Screen updates
 
-With "Keep it up to date" on, the clock or weather keeps updating after you close the window. A background process (`nd75 --background`) does this and stops when you open the app again. To stop it manually:
+"Keep it up to date" keeps running after the window closes. To stop it:
 
 ```bash
 pkill -f "nd75 --background"
 ```
-
-Weather data comes from Open-Meteo.
 
 ## Development
 
@@ -66,6 +58,7 @@ docs/ND75_PROTOCOL_SPEC.md   Protocol reference
 ```bash
 cd desktop
 cargo test
+ND75_FAKE=1 cargo run   # run against a fake keyboard
 ```
 
 ## License
