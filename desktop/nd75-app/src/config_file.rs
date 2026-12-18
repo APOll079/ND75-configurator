@@ -100,6 +100,49 @@ pub fn folder() -> PathBuf {
 }
 
 pub fn save(base: &Layer9, fn_layer: &Layer9) -> std::io::Result<PathBuf> {
+    write_config(&folder(), "nd75-config", "%Y%m%d%H%M%S", base, fn_layer)
+}
+
+/// How many automatic backups are kept.
+const KEEP_BACKUPS: usize = 10;
+
+/// Saves the layers as they are on the keyboard, in `backups` next to the
+/// saved configs, and deletes all but the newest ten.
+pub fn auto_backup(base: &Layer9, fn_layer: &Layer9) -> std::io::Result<PathBuf> {
+    let dir = folder().join("backups");
+    let path = write_config(&dir, "nd75-backup", "%Y%m%d%H%M%S%3f", base, fn_layer)?;
+    prune(&dir, "nd75-backup", KEEP_BACKUPS);
+    Ok(path)
+}
+
+/// Deletes the oldest `prefix*.json` files in `dir` beyond `keep`.
+fn prune(dir: &Path, prefix: &str, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension().is_some_and(|x| x == "json")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(prefix))
+        })
+        .collect();
+    files.sort();
+    let extra = files.len().saturating_sub(keep);
+    for p in files.into_iter().take(extra) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn write_config(
+    dir: &Path,
+    prefix: &str,
+    stamp: &str,
+    base: &Layer9,
+    fn_layer: &Layer9,
+) -> std::io::Result<PathBuf> {
     let now = chrono::Local::now();
     let data = serde_json::json!({
         "format": FORMAT,
@@ -109,9 +152,8 @@ pub fn save(base: &Layer9, fn_layer: &Layer9) -> std::io::Result<PathBuf> {
         "keyboardJson": as_official(base),
         "keyboardJson1": as_official(fn_layer),
     });
-    let dir = folder();
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("nd75-config-{}.json", now.format("%Y%m%d%H%M%S")));
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{prefix}-{}.json", now.format(stamp)));
     std::fs::write(
         &path,
         serde_json::to_string_pretty(&data).unwrap_or_default(),
@@ -221,5 +263,25 @@ mod tests {
         assert!(parse("{}").is_err());
         let short = serde_json::json!({"keyboardJson": [[0]], "keyboardJson1": [[0]]});
         assert!(parse(&short.to_string()).is_err());
+    }
+
+    #[test]
+    fn only_the_newest_backups_are_kept() {
+        let dir = std::env::temp_dir().join(format!("nd75-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..14 {
+            std::fs::write(dir.join(format!("nd75-backup-{i:02}.json")), "{}").unwrap();
+        }
+        std::fs::write(dir.join("other.json"), "{}").unwrap();
+        prune(&dir, "nd75-backup", 10);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 11);
+        assert_eq!(left[0], "nd75-backup-04.json");
+        assert!(left.contains(&"other.json".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

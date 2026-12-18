@@ -251,6 +251,11 @@ impl KeymapTab {
         }
     }
 
+    /// A write to the keyboard is in progress.
+    pub fn writing(&self) -> bool {
+        matches!(self.write, WriteStatus::Busy(_))
+    }
+
     pub fn busy(&self) -> bool {
         matches!(self.write, WriteStatus::Busy(_)) || matches!(self.read, ReadState::Reading)
     }
@@ -1341,6 +1346,13 @@ impl KeymapTab {
             self.write = WriteStatus::Idle;
         }
         if confirm {
+            if let ReadState::Ok(r) = &self.read {
+                if let Err(e) = crate::config_file::auto_backup(&r.raw_base, &r.raw_fn) {
+                    self.write =
+                        WriteStatus::Error(format!("Not writing: couldn't back up first ({e})."));
+                    return;
+                }
+            }
             self.write = WriteStatus::Busy("Starting");
             let layer = p.layer();
             let change = match p {

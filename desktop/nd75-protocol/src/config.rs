@@ -48,7 +48,8 @@ pub fn sleep_timer_payload(level1_min: u8, level2_min: u8) -> Packet {
     p
 }
 
-/// `[3]=0x20`, `[4]` = 0 Windows / 1 Mac.
+/// `[3]=0x20`, `[4]` = 0 Windows / 1 Mac. The keyboard ignores it (checked on
+/// hardware); the OS mode is set from its own screen menu. Not used by the app.
 pub fn system_mode_payload(mode: SystemMode) -> Packet {
     let mut p = empty_packet();
     p[3] = 0x20;

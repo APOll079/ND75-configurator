@@ -8,8 +8,14 @@
 //!
 //! * bytes 0..400: one 4-byte entry per macro, `[offset lo, offset hi, 0, 0]`,
 //!   the offset of that macro's data counted from byte 0.
-//! * from byte 400, each macro: an 8-byte header `[steps * 2, 0, 0, 0, 0, 0, 0, 0]`,
-//!   then 8 bytes per step `[0, 0, usage, 0xB0 down / 0x30 up, delay, 0, 0, 0x50]`.
+//! * from byte 400, each macro: an 8-byte header `[events * 2` as 16 bits
+//!   little endian`, 0, 0, 0, 0, 0, 0]`, then 8 bytes per event
+//!   `[0, 0, value, type, delay lo, delay hi, 0, 0x50]`. Type 0xB0 / 0x30 is a
+//!   key down / up, 0x90 / 0x10 a mouse button down / up (value = button
+//!   mask), 0x20 a wheel step (value 0xFF up, 1 down, as in keymap mouse
+//!   entries; sent by the next mouse
+//!   event). The delay is 28 bits; the firmware reads the layout from code,
+//!   hardware has only seen key events with one delay byte.
 //!
 //! A key bound to a macro sends `[6, macro number, run mode, count]`.
 use crate::Packet;
@@ -20,32 +26,59 @@ const MIN_PACKETS: usize = 7;
 /// Most packets in one write, terminator included. The firmware stores packet
 /// n at 0xA000 + 64n; a 49th would land on the Fn keymap page (0xAC00).
 pub const MAX_PACKETS: usize = 48;
-/// The official recorder stops at 60 steps.
-pub const MAX_STEPS: usize = 60;
+/// Most events in one macro. The official recorder stops at 60; the
+/// firmware has no limit of its own (about 325 events fit in all).
+pub const MAX_STEPS: usize = 250;
 /// Room in the offset table.
 pub const MAX_MACROS: usize = DATA_START / 4;
 
 const DOWN: u8 = 0xb0;
 const UP: u8 = 0x30;
+const MOUSE_DOWN: u8 = 0x90;
+const MOUSE_UP: u8 = 0x10;
+const WHEEL: u8 = 0x20;
+
+/// What a step does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    /// `usage` is a HID keyboard usage (modifiers as 0xE0..=0xE7).
+    Key,
+    /// `usage` is a button mask (see [`MOUSE_BUTTONS`]).
+    Mouse,
+    /// One wheel step: `usage` 0xFF scrolls up, 1 down (the keymap's values).
+    /// `down` is ignored.
+    Wheel,
+}
+
+/// Mouse button masks the macro player ORs into the mouse report; the same
+/// values a keymap mouse entry uses.
+pub const MOUSE_BUTTONS: [(u8, &str); 5] = [
+    (0x01, "Left"),
+    (0x04, "Middle"),
+    (0x02, "Right"),
+    (0x10, "Back"),
+    (0x08, "Forward"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacroStep {
-    /// HID keyboard usage (modifiers as 0xE0..=0xE7).
     pub usage: u8,
     pub down: bool,
     /// Wait after this step in 10 ms ticks (the official recorder counts
-    /// the same). 0 is sent as 10, like the official tool. One event holds at
-    /// most 255 ticks; longer waits are split when encoding, see
-    /// [`encoded_len`].
+    /// the same; the firmware's own unit is unverified). 0 is sent as 10,
+    /// like the official tool.
     pub delay: u16,
+    pub kind: StepKind,
 }
 
-/// Most a single event can wait, in ticks (2.55 s).
-pub const MAX_EVENT_DELAY: u16 = 255;
-
-/// How many events a step takes once its delay is split.
+/// How many events a step takes: a wheel step sends a second event that
+/// carries the wait and makes the keyboard send the wheel.
 pub fn step_events(s: &MacroStep) -> usize {
-    1 + (s.delay.saturating_sub(MAX_EVENT_DELAY) as usize).div_ceil(MAX_EVENT_DELAY as usize)
+    if s.kind == StepKind::Wheel {
+        2
+    } else {
+        1
+    }
 }
 
 /// Events a macro takes on the keyboard, long delays included. This is what
@@ -54,21 +87,21 @@ pub fn encoded_len(m: &[MacroStep]) -> usize {
     m.iter().map(step_events).sum()
 }
 
-/// The events one step becomes. A wait over 255 ticks goes first on the step
-/// itself, the rest on repeats of the same event (a key already down gets
-/// pressed again, a key already up released again), which should change
-/// nothing. UNCONFIRMED on hardware: the official tool never writes more than
-/// 255 ticks, so how the firmware treats these repeats isn't known.
-fn split(s: &MacroStep) -> Vec<MacroStep> {
-    let mut out = Vec::with_capacity(step_events(s));
-    let mut left = s.delay;
-    loop {
-        let d = left.min(MAX_EVENT_DELAY);
-        out.push(MacroStep { delay: d, ..*s });
-        left -= d;
-        if left == 0 {
-            return out;
-        }
+/// The bytes of the events a step becomes.
+fn events(s: &MacroStep) -> Vec<[u8; 8]> {
+    let delay = if s.delay == 0 { 10 } else { s.delay };
+    let [lo, hi] = delay.to_le_bytes();
+    let ev = |value: u8, kind: u8, d: [u8; 2]| [0, 0, value, kind, d[0], d[1], 0, 0x50];
+    match s.kind {
+        StepKind::Key => vec![ev(s.usage, if s.down { DOWN } else { UP }, [lo, hi])],
+        StepKind::Mouse => vec![ev(
+            s.usage,
+            if s.down { MOUSE_DOWN } else { MOUSE_UP },
+            [lo, hi],
+        )],
+        // The wheel value goes out with the next mouse event, so an empty
+        // button press follows it and carries the wait.
+        StepKind::Wheel => vec![ev(s.usage, WHEEL, [1, 0]), ev(0, MOUSE_DOWN, [lo, hi])],
     }
 }
 
@@ -137,9 +170,9 @@ pub fn encode_macros(macros: &[Vec<MacroStep>]) -> Result<Vec<Packet>, MacroErro
     if let Some(i) = macros.iter().position(|m| encoded_len(m) > MAX_STEPS) {
         return Err(MacroError::TooManySteps(i));
     }
-    let macros: Vec<Vec<MacroStep>> = macros
+    let macros: Vec<Vec<[u8; 8]>> = macros
         .iter()
-        .map(|m| m.iter().flat_map(split).collect())
+        .map(|m| m.iter().flat_map(events).collect())
         .collect();
     let data_len: usize = macros.iter().map(|m| 8 + 8 * m.len()).sum();
     let packets = (DATA_START + data_len).div_ceil(64).max(MIN_PACKETS);
@@ -152,13 +185,12 @@ pub fn encode_macros(macros: &[Vec<MacroStep>]) -> Result<Vec<Packet>, MacroErro
     for (i, m) in macros.iter().enumerate() {
         bytes[i * 4] = (offset % 256) as u8;
         bytes[i * 4 + 1] = (offset / 256) as u8;
-        bytes[offset] = (m.len() * 2) as u8;
+        let [h0, h1] = ((m.len() * 2) as u16).to_le_bytes();
+        bytes[offset] = h0;
+        bytes[offset + 1] = h1;
         let mut at = offset + 8;
-        for s in m {
-            bytes[at + 2] = s.usage;
-            bytes[at + 3] = if s.down { DOWN } else { UP };
-            bytes[at + 4] = if s.delay == 0 { 10 } else { s.delay as u8 };
-            bytes[at + 7] = 0x50;
+        for e in m {
+            bytes[at..at + 8].copy_from_slice(e);
             at += 8;
         }
         offset = at;
@@ -222,31 +254,65 @@ pub fn decode_macros(packets: &[Packet]) -> Result<Vec<Vec<MacroStep>>, DecodeEr
         if off < DATA_START || off + 8 > bytes.len() {
             return Err(DecodeError::BadOffset(i));
         }
-        let n = bytes[off] as usize / 2;
-        if !bytes[off].is_multiple_of(2) || n > MAX_STEPS || off + 8 + 8 * n > bytes.len() {
+        let count = bytes[off] as usize | (bytes[off + 1] as usize) << 8;
+        let n = count / 2;
+        if !count.is_multiple_of(2) || n > MAX_STEPS * 2 || off + 8 + 8 * n > bytes.len() {
             return Err(DecodeError::BadData(i));
         }
         let mut steps: Vec<MacroStep> = Vec::with_capacity(n);
         let mut prev_long = false;
+        // A wheel step waiting for the empty mouse event that carries its wait.
+        let mut wheel_open = false;
         for k in 0..n {
             let ev = &bytes[off + 8 + 8 * k..off + 16 + 8 * k];
-            let down = match ev[3] {
-                DOWN => true,
-                UP => false,
+            let delay32 = ev[4] as u32
+                | (ev[5] as u32) << 8
+                | (ev[6] as u32) << 16
+                | ((ev[7] & 0x0f) as u32) << 24;
+            let Ok(delay) = u16::try_from(delay32) else {
+                return Err(DecodeError::BadData(i));
+            };
+            let press = ev[3] & 0x80 != 0;
+            let kind = match ev[3] & 0x70 {
+                0x30 => StepKind::Key,
+                0x10 => StepKind::Mouse,
+                0x20 => StepKind::Wheel,
                 _ => return Err(DecodeError::BadData(i)),
             };
+            if kind == StepKind::Mouse && wheel_open && ev[2] == 0 && press {
+                if let Some(w) = steps.last_mut() {
+                    w.delay = delay;
+                }
+                wheel_open = false;
+                prev_long = false;
+                continue;
+            }
+            if wheel_open {
+                return Err(DecodeError::BadData(i));
+            }
             let s = MacroStep {
                 usage: ev[2],
-                down,
-                delay: ev[4] as u16,
+                down: kind == StepKind::Wheel || press,
+                delay,
+                kind,
             };
+            wheel_open = kind == StepKind::Wheel;
             match steps.last_mut() {
-                Some(p) if prev_long && p.usage == s.usage && p.down == s.down => {
+                Some(p)
+                    if prev_long
+                        && kind == StepKind::Key
+                        && p.kind == StepKind::Key
+                        && p.usage == s.usage
+                        && p.down == s.down =>
+                {
                     p.delay += s.delay;
                 }
                 _ => steps.push(s),
             }
-            prev_long = ev[4] == MAX_EVENT_DELAY as u8;
+            prev_long = kind == StepKind::Key && ev[4] == 255 && ev[5] == 0;
+        }
+        if wheel_open {
+            return Err(DecodeError::BadData(i));
         }
         out.push(steps);
     }
@@ -263,11 +329,13 @@ mod tests {
                 usage,
                 down: true,
                 delay: 5,
+                kind: StepKind::Key,
             },
             MacroStep {
                 usage,
                 down: false,
                 delay: 0,
+                kind: StepKind::Key,
             },
         ]
     }
@@ -318,79 +386,68 @@ mod tests {
         }
     }
 
+    fn step(usage: u8, down: bool, delay: u16, kind: StepKind) -> MacroStep {
+        MacroStep {
+            usage,
+            down,
+            delay,
+            kind,
+        }
+    }
+
     #[test]
-    fn long_delay_is_split_over_repeats_of_the_step() {
-        // 6 s = 600 ticks = 255 + 255 + 90.
+    fn a_long_delay_is_one_event_with_a_16_bit_wait() {
+        // 6 s = 600 ticks = 0x0258.
         let m = vec![
-            MacroStep {
-                usage: 0x04,
-                down: true,
-                delay: 5,
-            },
-            MacroStep {
-                usage: 0x04,
-                down: false,
-                delay: 600,
-            },
+            step(4, true, 5, StepKind::Key),
+            step(4, false, 600, StepKind::Key),
         ];
-        assert_eq!(encoded_len(&m), 4);
-        let p = encode_macros(&[m]).unwrap();
-        assert_eq!(p[6][16], 8); // 4 events * 2
+        assert_eq!(encoded_len(&m), 2);
+        let p = encode_macros(std::slice::from_ref(&m)).unwrap();
+        assert_eq!(&p[6][16..18], &[4, 0]);
+        assert_eq!(&p[6][32..40], &[0, 0, 4, 0x30, 0x58, 0x02, 0, 0x50]);
+        assert_eq!(decode_macros(&p).unwrap(), vec![m]);
+    }
+
+    #[test]
+    fn old_split_waits_still_read_back_as_one_step() {
+        let mut p = encode_macros(&[vec![step(4, true, 5, StepKind::Key)]]).unwrap();
+        // Rewrite as the old encoding: 255 + 255 + 90 on the same event.
+        p[6][16] = 6;
+        for (k, d) in [255u8, 255, 90].into_iter().enumerate() {
+            let at = 24 + 8 * k;
+            p[6][at..at + 8].copy_from_slice(&[0, 0, 4, 0x30, d, 0, 0, 0x50]);
+        }
+        let m = decode_macros(&p).unwrap();
+        assert_eq!(m, vec![vec![step(4, false, 600, StepKind::Key)]]);
+    }
+
+    #[test]
+    fn mouse_click_and_wheel_round_trip() {
+        let m = vec![
+            step(0x01, true, 3, StepKind::Mouse),
+            step(0x01, false, 7, StepKind::Mouse),
+            step(0x01, true, 20, StepKind::Wheel),
+            step(0xff, true, 4, StepKind::Wheel),
+        ];
+        assert_eq!(encoded_len(&m), 6);
+        let p = encode_macros(std::slice::from_ref(&m)).unwrap();
+        assert_eq!(p[6][16], 12);
         let ev = |i: usize| &p[6][24 + 8 * i..32 + 8 * i];
-        assert_eq!(ev(0), &[0, 0, 4, 0xb0, 5, 0, 0, 0x50]);
-        assert_eq!(ev(1), &[0, 0, 4, 0x30, 255, 0, 0, 0x50]);
-        assert_eq!(ev(2), &[0, 0, 4, 0x30, 255, 0, 0, 0x50]);
-        assert_eq!(ev(3), &[0, 0, 4, 0x30, 90, 0, 0, 0x50]);
+        assert_eq!(ev(0), &[0, 0, 1, 0x90, 3, 0, 0, 0x50]);
+        assert_eq!(ev(1), &[0, 0, 1, 0x10, 7, 0, 0, 0x50]);
+        // The wheel goes first, an empty press then carries the wait.
+        assert_eq!(ev(2), &[0, 0, 1, 0x20, 1, 0, 0, 0x50]);
+        assert_eq!(ev(3), &[0, 0, 0, 0x90, 20, 0, 0, 0x50]);
+        assert_eq!(decode_macros(&p).unwrap(), vec![m]);
     }
 
     #[test]
-    fn long_delay_on_a_key_down_keeps_it_down() {
-        let m = vec![MacroStep {
-            usage: 0xe1,
-            down: true,
-            delay: 256,
-        }];
-        let p = encode_macros(&[m]).unwrap();
-        assert_eq!(&p[6][24..32], &[0, 0, 0xe1, 0xb0, 255, 0, 0, 0x50]);
-        assert_eq!(&p[6][32..40], &[0, 0, 0xe1, 0xb0, 1, 0, 0, 0x50]);
-    }
-
-    #[test]
-    fn exactly_255_ticks_is_one_event() {
-        let s = MacroStep {
-            usage: 4,
-            down: true,
-            delay: 255,
-        };
-        assert_eq!(step_events(&s), 1);
-        assert_eq!(step_events(&MacroStep { delay: 256, ..s }), 2);
-        assert_eq!(step_events(&MacroStep { delay: 510, ..s }), 2);
-        assert_eq!(step_events(&MacroStep { delay: 511, ..s }), 3);
-    }
-
-    #[test]
-    fn split_events_count_against_the_step_limit() {
-        // 59 plain steps plus one that needs 2 events = 61.
-        let mut m = vec![tap(4)[0]; 59];
-        m.push(MacroStep {
-            usage: 4,
-            down: false,
-            delay: 300,
-        });
-        assert_eq!(encoded_len(&m), 61);
-        assert_eq!(
-            encode_macros(std::slice::from_ref(&m)),
-            Err(MacroError::TooManySteps(0))
-        );
-        m[0].delay = 1;
-        m.pop();
-        m.push(MacroStep {
-            usage: 4,
-            down: false,
-            delay: 255,
-        });
-        assert_eq!(encoded_len(&m), 60);
-        assert!(encode_macros(&[m]).is_ok());
+    fn a_macro_over_127_events_has_a_16_bit_header() {
+        let m = vec![step(4, true, 1, StepKind::Key); 200];
+        let p = encode_macros(std::slice::from_ref(&m)).unwrap();
+        assert_eq!(u16::from_le_bytes([p[6][16], p[6][17]]), 400);
+        assert_eq!(decode_macros(&p).unwrap(), vec![m]);
     }
 
     #[test]
@@ -410,6 +467,7 @@ mod tests {
                 usage: 0x04,
                 down: i % 2 == 0,
                 delay: 1,
+                kind: StepKind::Key,
             })
             .collect();
         let mut list = Vec::new();
@@ -433,21 +491,25 @@ mod tests {
                 usage: 0xe1,
                 down: true,
                 delay: 1,
+                kind: StepKind::Key,
             },
             MacroStep {
                 usage: 0x05,
                 down: true,
                 delay: 7,
+                kind: StepKind::Key,
             },
             MacroStep {
                 usage: 0x05,
                 down: false,
                 delay: 600,
+                kind: StepKind::Key,
             },
             MacroStep {
                 usage: 0xe1,
                 down: false,
                 delay: 255,
+                kind: StepKind::Key,
             },
         ];
         let c = vec![];
@@ -466,6 +528,7 @@ mod tests {
             usage: 4,
             down: true,
             delay: 900,
+            kind: StepKind::Key,
         }];
         let p = encode_macros(std::slice::from_ref(&m)).unwrap();
         assert_eq!(decode_macros(&p).unwrap(), vec![m]);
@@ -476,11 +539,13 @@ mod tests {
                 usage: 4,
                 down: true,
                 delay: 254,
+                kind: StepKind::Key,
             },
             MacroStep {
                 usage: 4,
                 down: true,
                 delay: 3,
+                kind: StepKind::Key,
             },
         ];
         let p = encode_macros(std::slice::from_ref(&two)).unwrap();
@@ -514,7 +579,7 @@ mod tests {
         p[0][..4].copy_from_slice(&[0x00, 0x7f, 0, 0]);
         assert!(decode_macros(&p).is_err());
         let mut p = encode_macros(&[tap(4).to_vec()]).unwrap();
-        p[6][27] = 0x11; // not down/up
+        p[6][27] = 0x41; // not a key, mouse or wheel event
         assert!(decode_macros(&p).is_err());
     }
 }

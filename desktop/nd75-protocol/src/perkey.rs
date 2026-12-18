@@ -21,11 +21,12 @@ pub fn has_led(slot: usize) -> bool {
     LED_SLOTS.contains(&slot)
 }
 
-/// The ISO "#" key has slot 107, which has no LED. The firmware does have an
-/// LED for slot 67, a slot no ISO key uses (the ANSI `\` key, in nearly the
-/// same place), so "#" is lit through 67.
+/// The ISO "#" key has slot 107, which has no LED entry. Its LED is 75, which
+/// the firmware's table lists at slot 110 (matrix, LED and keymap tables
+/// agree; static analysis, like the `<` key's slot 111 which hardware
+/// confirmed). Slot 67 is the ANSI `\` key's LED, not used by an ISO key.
 const ISO_HASH_SLOT: usize = 107;
-const ISO_HASH_LED: usize = 67;
+const ISO_HASH_LED: usize = 110;
 
 /// The per-key page slot that lights the key with keymap slot `slot`.
 pub fn led_slot(slot: usize) -> Option<usize> {

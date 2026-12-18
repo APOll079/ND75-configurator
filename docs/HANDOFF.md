@@ -197,11 +197,11 @@ keyboard.
   get redraws at all. That's why "Keep updated" runs in `worker.rs`
   (`Keeper`, `recv_timeout` loop), not in `ScreenTab`. The UI only sends
   `Cmd::Keep(Option<Job>)` when the job changes.
-- **Keep updated semantics:** pressing it snapshots the current clock/weather
+- **Keep updated semantics:** pressing it snapshots the current weather, calendar or mail
   settings into `ScreenTab.keeping`. Changing colours/mode afterwards does
   not affect it until pressed again. "Show on keyboard" clears it (the
   keyboard then shows something else). Stop is in the Screen tab and in the
-  header ("Updating the clock on the keyboard · Stop"). Disconnect also stops.
+  header ("Updating the screen on the keyboard · Stop"). Disconnect also stops.
   `forget_kept()` on connect/disconnect makes the tab re-send the job.
 - Weather jobs use the **looked-up place** (`place.query`), not the raw text
   field, so typing doesn't trigger a fetch per keystroke. No job exists until
@@ -271,9 +271,9 @@ keyboard.
    that (clock fix, lighting favourites/preview, label sets, typed and long
    macros, all new Screen features) is tested against `FakeNd75` only.
    ANSI has only been tested against `FakeNd75`.
-2. The Operating system row (Fn+A / Fn+S) sends the 0x28 packet, which
-   firmware V1.01 ignores; no working mechanism is known. Settings has four
-   rows built on settings-page bytes (static RE only, never on hardware):
+2. There is no Operating system row: the 0x28 packet is ignored by firmware V1.01, and Fn+A / Fn+S do nothing (both checked on hardware). The OS mode is set only in the keyboard's screen menu and can't be read or written over HID. Settings has four
+   rows built on settings-page bytes (static RE; Block Alt+Tab and Block Alt+F4
+   confirmed on hardware with Right Alt, Left Alt not tested):
    Windows key lock `[4]`, Fn lock `[5]`, Block Alt+Tab `[2]`, Block Alt+F4
    `[3]` (`Flag` in `settings_page.rs`, one read-modify-write each, applied on
    click). `[2]`/`[3]` are not loaded at boot, so they reset on power loss.

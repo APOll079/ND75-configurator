@@ -39,6 +39,10 @@ pub struct Nd75Device {
     screen: Option<Box<dyn Transport>>,
     /// A begin was sent and its END has not been acknowledged yet.
     open: bool,
+    /// A write failed between its ACK and its END. The keyboard is still
+    /// taking data packets and would store the next command as page data,
+    /// so wait out its ~2 s timeout before the next begin.
+    quiet: bool,
 }
 
 impl Nd75Device {
@@ -47,9 +51,22 @@ impl Nd75Device {
             control,
             screen,
             open: false,
+            quiet: false,
         }
     }
     /// Send END if a failed command left a transaction open. No-op otherwise.
+    /// After a write command's ACK: the keyboard now takes page data. An END
+    /// would be stored as data, so none is sent on failure.
+    fn data_phase(&mut self) {
+        self.open = false;
+        self.quiet = true;
+    }
+    fn settle(&mut self) {
+        if self.quiet {
+            self.quiet = false;
+            ms(4500);
+        }
+    }
     pub fn close_if_open(&mut self) {
         if self.open {
             let _ = self.end_transaction();
@@ -125,6 +142,7 @@ impl Nd75Device {
             let _ = self.end_transaction();
             return Err(Error::NoAck("the settings write"));
         }
+        self.data_phase();
         ms(STEP_MS);
         self.control.send_feature(page)?;
         ms(LONG_MS);
@@ -272,7 +290,21 @@ impl Nd75Device {
         self.write_pages(write_keymap_op(layer), packets, "the keymap write")
     }
 
+    /// A failed attempt leaves a half-written page, which the keyboard treats
+    /// as unset (factory keys), so it is retried from the start.
     fn write_pages(&mut self, opcode: u8, packets: &Layer9, what: &'static str) -> Result<()> {
+        let mut last = self.write_pages_once(opcode, packets, what);
+        for _ in 0..2 {
+            // Only a failure after the ACK leaves a half-written page.
+            if last.is_ok() || !self.quiet {
+                break;
+            }
+            last = self.write_pages_once(opcode, packets, what);
+        }
+        last
+    }
+
+    fn write_pages_once(&mut self, opcode: u8, packets: &Layer9, what: &'static str) -> Result<()> {
         self.begin_transaction()?;
         let cmd = command_packet_param(opcode, KEYMAP_PACKET_COUNT as u8);
         ms(STEP_MS);
@@ -281,12 +313,14 @@ impl Nd75Device {
         if !is_ack(&self.control.receive_feature()?) {
             return Err(Error::NoAck(what));
         }
+        self.data_phase();
         for p in packets {
             self.control.send_feature(p)?;
             ms(KEYMAP_PACKET_MS);
         }
         ms(LONG_MS);
         self.open = false;
+        self.quiet = false;
         self.control.send_feature(&end_packet_param(1))?;
         ms(30);
         self.control.receive_feature()?;
@@ -313,6 +347,7 @@ impl Nd75Device {
         if !is_ack(&self.control.receive_feature()?) {
             return Err(Error::NoAck("the RGB state write"));
         }
+        self.data_phase();
         ms(STEP_MS);
         self.control.send_feature(&encode_rgb_state(state))?;
         ms(STEP_MS);
@@ -329,6 +364,7 @@ impl Nd75Device {
                 packets.len()
             )));
         }
+        self.settle();
         self.open = true;
         self.control.send_feature(&begin_tx_rgb_packet())?;
         ms(STEP_MS);
@@ -340,6 +376,7 @@ impl Nd75Device {
         if !is_ack(&self.control.receive_feature()?) {
             return Err(Error::NoAck("the macro write"));
         }
+        self.data_phase();
         ms(STEP_MS);
         for p in packets {
             self.control.send_feature(p)?;
@@ -382,6 +419,7 @@ impl Nd75Device {
         if !is_ack(&self.control.receive_feature()?) {
             return Err(Error::NoAck("the config write"));
         }
+        self.data_phase();
         let mut payload = *payload;
         apply_terminator(&mut payload);
         ms(STEP_MS);
@@ -458,6 +496,7 @@ impl Nd75Device {
     }
 
     fn begin_transaction(&mut self) -> Result<()> {
+        self.settle();
         self.open = true;
         self.control.send_feature(&begin_tx_packet())?;
         ms(STEP_MS);
@@ -467,6 +506,7 @@ impl Nd75Device {
 
     fn end_transaction(&mut self) -> Result<()> {
         self.open = false;
+        self.quiet = false;
         self.control.send_feature(&end_packet())?;
         ms(STEP_MS);
         self.control.receive_feature()?;

@@ -148,7 +148,7 @@ All five reads ACKed and returned the expected packet counts.
   Slot 107 (the ISO `#` key in the official layout) has no LED entry; slot
   67 does and no ISO key claims it, so the app maps `#` to slot 67 as a
   guess. Slot 111 is the ISO `<` key's LED (LED 85, between Left Shift
-  and Z; the app colours it). Slot 110 (LED 75) probably belongs to `#`, not 67
+  and Z; the app colours it; confirmed on hardware). Slot 110 (LED 75) probably belongs to `#`, not 67
   (untested). Slots 95, 96, 110 are preserved, unedited, on write.
 * LED brightness: output stage `0xb164` multiplies every LED by a level
   from the table at `0x151ac` (`00 30 60 90 c0 ff ff ff`), indexed
@@ -219,8 +219,8 @@ Bytes [0..4] are folded into RAM byte 0x200000b1 (with 0/1 values: [0] bits 0-3,
 | Byte | Effect |
 |---|---|
 | [1] | Nothing. The owner's `01` is a dead field. Writing 2 or 4 would set bit 5/6, so don't. |
-| [2] | Block Alt+Tab (bit 5). |
-| [3] | Block Alt+F4 (bit 6). |
+| [2] | Block Alt+Tab (bit 5). Confirmed on hardware (Right Alt; wev showed Tab only with the block off). |
+| [3] | Block Alt+F4 (bit 6). Confirmed on hardware, same test. |
 | [4] bit 0 | Win-key lock: drops Left Win, Right Win and Menu. Only while OS mode (0x2000004c) is Windows. Persistence M: boot state comes from a separate flash page at 0x800e. |
 | [5] | Latching Fn: keycode 0xAF toggles a latch (0x200000d8) that the keymap lookup at 0x24de uses. LED 0x73 blinks while latched (M). |
 
@@ -249,3 +249,89 @@ labels probably are 2.4G and USB (M).
 
 Entry types: 1 mouse, 2 keyboard, 3 consumer, 5 vendor report, 6 macro, 8+ swallowed;
 type 0 or a bad validity word keeps the ROM code.
+
+## Command engine, transactions and the keymap bypass (round 4, subagent static RE; full notes in its scratch file)
+
+* RAM byte `0x200000b5` bit 6 (set by `04 19`, cleared by `04 18`) has one reader: the key handler at `0x3248`. While set it skips the flash keymap lookup (`0x24de`), so every key uses its ROM default (factory layout, both layers, all entry types). It does not drop or delay keys. It is also zeroed by the next GET that reads an ACK, by a NACKed begin, and by the END ACK. Normal lifetime is one USB round trip. Only `write_macros` sends `04 19`. H for the code, M that nothing else sets it.
+* Commit: a write's begin erases the target page, then every data packet is programmed on arrival (`base + 64*n`). END writes nothing and ignores `[8]`; it only replies with ACK and a byte sum.
+* In the data phase any packet is stored as page data, including an early `04 02` or a new `04 xx`. A page cut short that way lacks its validity word, so that layer falls back to the ROM defaults (factory keys) until it is written again. There is no rollback.
+* The state-machine timeout (about 2 s, M) resets to idle without touching flash. The app waits it out (4.5 s) before the next begin after a failure that came after the ACK, then retries the page.
+* Reads end in a state that needs END; the next begin is NACKed until END or the timeout.
+* A write right after opcode `0x20` can be silently skipped (live-LED flag). The app never sends `0x20`.
+
+## Fn layer, wireless, battery, screen, macros (round 4, subagent static RE; notes in its scratch file c_misc.md)
+
+* Key path: Fn swap `0x2fea`, mode/BT keys `0x2cd8`, LED/screen keys `0x2798`, then the flash keymap `0x24de`. The built-ins come from a ROM table at `0x1477c` (variants `0x147c0`, `0x14804`, `0x1483a` by OS mode `0x2000004c`), so flash entries on those positions are dead. Built-ins: Fn+Q/W/E BT slots 1-3, Fn+R 2.4G, Fn+T "USB cable" screen only, Fn+Esc lighting reset (long press), Fn+LGui Win lock (OS mode 0/2), Fn+PgUp effect, Fn+PgDn colour, Fn+Up/Down brightness, Fn+Left/Right speed, Fn+,/./; second light state (unknown), Fn+-/=/Enter on-screen menu navigation.
+* Post-keymap codes (H on code flow, never tried on hardware): a type-2 entry with usage 0x92-0x99 gives Alt+Tab, Alt+Esc, Win+E, Win+Tab, Win+Q, Ctrl+Up; 0xAF is the Fn latch; 0xB0-0xCF are consumer usages via the ROM table at `0x14880` (incl. brightness up/down 0xCE/0xCF, calculator, mail); 0xA8-0xAA system keys.
+* Entry types: 1 mouse, 2 keyboard, 3 consumer, 4 system, 5 vendor, 6 macro, 7 unknown, 8+ swallowed.
+* Mode state: `0xde` 0 USB, 1 BT, 2 2.4G (M); `0xdf` BT slot; OS mode `0x4c` (0-3) is set from the on-screen menu and stored in flash page 0x8000, which has no HID access.
+* Battery % comes from an external fuel-gauge chip over bit-banged I2C (0xC6/0xC7, CW2015-style: reg 4 = SOC %), read about every 300 ticks. The screen draws it locally and sends it to the radio module (UART frame 0xA7). The host can read only the 0xF6 bucket 0-5. No percentage, charging flag, connection mode or OS mode goes to the host on any path.
+* Screen: only 0x72 image upload (256-byte header, 64,800 bytes per frame), 0x28 clock, and 0x38 (never send). No brightness, on/off or page opcode. Menu text is bitmaps in external flash; the "Volume" menu item is undetermined (no buzzer driver or volume-key sender found; menu handlers 0x11d2e/0x11e24/0x11e98/0x11f04 not traced).
+* Macros: about 333 events total (3072 bytes minus the 400-byte table, 8 bytes each), no 60-step limit, one running at a time. Delay field is 28 bits (app uses 8). Event types 0x30 keyboard, 0x10 mouse buttons, 0x20 wheel. Run modes 0 once, 1 `count` times, 2 repeat until pressed again, 3 repeat while held, 4 step per click (M/L).
+* Polling rate and NKRO are fixed.
+
+## Lighting and settings (round 4, subagent static RE; notes in its scratch file b_lighting.md)
+
+* RGB state byte0 = mode + 1 (1..19 select modes 0..18; 0 or 0x80 = per-key; 20 "off" is rejected). Order matches the app's `LIGHTING_MODE_NAMES`. Brightness `[9]`: 0 dark, 1..5 = 0x30/60/90/c0/ff, 6-7 full. Speed index 0..5 scales the frame period 0.64 ... 0.19 (6-7 = 0.10). Colour and rainbow bytes are ignored by Colorful and Spectrum. Direction `[11]` (1 or 2) matters for Scrolling (up/down), Rolling, Rotating, Flowing, Tilt (left/right) and also Colorful, Outward, Shuttle (firmware only, not offered). Mode 19 (off) clears every LED; Fn+PgUp reaches it.
+* Forced indicator LEDs override per-key colours: Caps key white while on, Left Win white while the Win lock is on, Fn blue blink while latched, Q/W/E/R/T blink for BT1/2/3, 2.4G and USB pairing.
+* Settings page: `[0]` bits 5/6 act like `[2]`/`[3]` (keep 0), `[1]` and `[7]` unused, `[9..61]` unused. Sleep `[6]`: 0 off, 1 = 600 counts, 2 (or >= 4) = 3000, 3 = 18000; about 1 / 5 / 30 minutes at 48 MHz (M, 24 MHz would double). The idle countdown only runs in the wireless main loop, so the sleep row does nothing over USB (M-H). Debounce `[8]`: preset 1..5 = 2, 3, 7, 10, 14 scan passes (H); about 4 to 28 ms (pass time L-M).
+* The earlier note "settings `[9]` is brightness" was wrong: it is RGB-state byte `[9]`.
+* ISO `#` key: LED 75, listed at slot 110 (three tables agree, M-H). Slot 67 is LED 55, the ANSI `\` position. The app now uses 110 (was 67). Untested on hardware.
+* Dormant, probably unreachable: an on-keyboard per-key editor with 10 profile slots at flash 0x8080-0x8500. No per-layer lighting, no sleep dimming.
+
+## On-screen menu (round 4, subagent static RE; notes in its scratch file d_volume.md)
+
+* Navigation: Fn+= next (event 8/0xA), Fn+- previous (9/0xB), Fn+Enter select (0xC/0xD). Menu cursor byte `0x200001db`, items 0..9. Menu text and icons are bitmaps in external flash (not in the image).
+* Item 7 **Volume** (state 10, `0x11d2e`) is a host volume remote, not a level: Fn+= sends consumer Volume Up (0xE9), Fn+- Volume Down (0xEA) as report `03 lo hi` on EP2 (UART frame 0xA3 when wireless). No stored value, no audio pin. The green bar is part of the background bitmap and never moves. No HID report can set it. (H)
+* Other items: 1 connection view (display only), 2 OS mode (flash 0x8000), 3 effect 0..19 (resets brightness/speed), 4 colour (refused for effects 5, 7, 19), 5 brightness 0..5, 6 speed 0..5, 8 toggles a bitmap set (language or theme, M), 9 user picture/GIF mode (external flash 0x740100). Items 2-6 and 8 are stored in flash page 0x8000, which has no HID access.
+* Possible quirk: the OS-mode cursor may wrap at 2, making modes 2 and 3 unreachable from the menu (M).
+
+## Macro player and post-keymap codes (round 5, subagent static RE; both built into the app, untested on hardware)
+
+* Macro header: 16-bit little endian `events * 2` (the app wrote one byte, which wraps at 128 events). Event: `[0, 0, value, type, delay lo, delay hi, delay b3, 0x50]`; the delay is 28 bits (low nibble of byte 7 is its top), unit is one player call (nominally 1 ms; the official tool's "10 ms ticks" is unproven). Type `b3 & 0x70`: 0x30 key (0xB0 down / 0x30 up), 0x10 mouse buttons (0x90 down / 0x10 up, value = button mask ORed into the report), 0x20 wheel (value into the wheel byte; **not sent until a later mouse event sets the pending flag**, so the app follows each wheel event with an empty `0x90` mouse press that also carries the wait). Anything else is a pure wait. Capacity about 325 events per write, no step limit in the firmware (the official recorder stops at 60; the app now allows 250). Count 0 or 1 means once for every mode but "Play multiple times".
+* Wheel direction: the app uses the keymap's values (0xFF up, 1 down); the agent read it the other way round (M).
+* Bad macro index in a key entry (`idx` unchecked) or an erased offset can hard-fault the keyboard (M); an event count longer than the stored data runs into whatever follows (an erased 0xFF event waits days).
+* Type-2 keymap usages the firmware turns into actions (`0x3284`): 0x92 Alt+Tab, 0x96 Alt+Esc, 0x93 and 0x97 Win+E, 0x94 Win+Tab, 0x95 Win+Q, 0x99 Ctrl+Up, 0x9A Win+Space (timed macro, M), 0xA8/A9/AA system power down / sleep / wake (dangerous, not offered), 0xAF Fn latch (not offered). The entry's modifier byte is ORed in (use 0 for consumer codes). OS mode is ignored, so Win+E is LGui even in Mac mode. Releasing one clears its modifier bit even if the physical key is held.
+* The app offers none of these codes ("Hold with" modifiers cover the same shortcuts). Consumer usages by code (`0xB0..0xCF`, ROM table `0x14880`) are the same as type-3 consumer entries; the app uses type 3 directly, plus Brightness up/down (0x6F/0x70) which are valid there.
+
+## Flash map, boot, USB, radio (round 6, subagent static RE; full tables in its scratch file h_rest.md)
+
+* The firmware's flash driver refuses any write or erase below 0x8000 (H): no HID or UART command can touch the code or the 0x7000/0x7400 default images. Pages are 1 KB.
+* Boot checks that byte 0x8000 is 0xA5. If not, the routine at 0x1dc0 runs a user-data factory reset; the Fn+Esc long press runs the same routine. It zero-fills the base keymap (0x9400) and Fn keymap (0xAC00), rewrites the settings page (all zero except [6]=2, [8]=2) and rebuilds 0x8000/0x8400 from the ROM defaults at 0x7000/0x7400. It leaves RGB state 0x9800, per-key colours 0x9C00 and macros 0xA000 alone. (H for the routine; the earlier note calling Fn+Esc a lighting reset was incomplete.)
+* Opcode 0xF0 erases and rewrites page 0x8000 (M-H). The official tool sends it after 0x05; the app doesn't.
+* Flash map: 0x8000 runtime state (effect, brightness, speed, link mode, BT slot, OS mode, menu cursor, Win-lock mask; no HID read, only 0xF0 writes it); 0x8080-0x8500 ten per-LED palette slots (dormant editor); 0x8800 dormant key-sequence store (4 x 64 B); 0x8F80 device info (0x05); 0x9000 settings (0x16/0x17); 0x9400 base keymap (0x10/0x11); 0x9800 RGB state (0x12/0x13); 0x9C00 per-key RGB (0x22/0x23); 0xA000-0xABFF macros (0x14/0x15); 0xAC00 Fn keymap (0x26/0x27). External SPI flash holds screen assets (0x38) and the user image at 0x740000 (0x72). A 4-byte value at 0x1FFF0C00 comes from the radio-pairing code.
+* USB: VID 36B5 PID 2BA7, 4 interfaces. IF0 boot keyboard (1-byte LED output); IF1 report IDs 1 NKRO (usages 0x00-0x77), 2 system, 3 consumer (up to 0x33C), 5 vendor, 6 mouse; IF2 FF68 screen channel; IF3 FF13 command channel (64 B in/out/feature). SET_REPORT is accepted on IF0 and IF3; a feature report goes to the command engine on either, and an output report sets the host lock-LED byte (Num/Caps/Scroll icons on the screen; Caps also lights its key white). Keymap usages >= 0x78 (Undo, Cut, Copy, Paste, Find, International/Hangul keys) are skipped and do nothing (M).
+* Bootloader: only the magic `AA 42 89 5A FF 71 62 CC` (feature report on IF0/IF3) jumps to ROM 0x1FFF0301; opcode 0x38 writes external flash and is not a bootloader entry. The update HEX is valid and identical to fw.bin over the code range; no signature, CRC or length header was found, and the updater only checks VID/PID, REV < 0x0109 and CodeSecurity (M that a modified image would pass). Documented only; nothing is run or flashed.
+* Official tool opcodes: 0x02, 0x05 then 0xF0, 0x10-0x13, 0x15 (with 0x19), 0x18, 0x26/0x27, 0x28 (clock only), 0x72. The app uses all but 0xF0 and adds 0x14, 0x16/0x17, 0x22/0x23, 0xF6. No official feature is missing from the app. Catalog gaps: Eject, Fast Forward, Rewind (consumer 0xB8, 0xB3, 0xB4).
+* Radio UART: module to MCU `0x81` frames (34 bytes: 0x81, 32 payload, byte-sum) can read device info, write keymap words, RGB state, settings, macros, clock, zero both keymaps (0x1F), upload images; no authentication beyond the sum. BT name is the ROM constant "ND75". Whether config works while in BT/2.4G mode is unknown.
+* Inert opcodes (ACK only): 0xAB, 0xE0, 0xF1, 0xF2, 0xF3; 0xF4 and 0xF7 NACK; 0xF5 reads live LED state (RAM).
+
+## Hidden features and the full Fn chord table (round 6, subagent static RE; notes in its scratch file g_unknown.md)
+
+* **Fn+Esc held about 1.5 s is a full user-data factory reset** (M-H; tick length unproven): 5-blink animation, then restores page 0x8000 and 0x8400 from the ROM defaults, zeroes both keymap pages (0x9400, 0xAC00), resets the settings page 0x9000 (Fn latch and the Alt blocks too). Keeps connection mode and BT slot; leaves RGB state, per-key colours and macros alone. Boot runs the same routine when byte 0x8000 is not 0xA5. The radio module's frame commands 0x0F and 0x1F do the same reset / zero the keymaps (not on USB).
+* Fn+, / Fn+. / Fn+; step a "second light": a 10-LED WS2812-style chain on P0.2 (preset, colour, brightness 0-5; saved in page 0x8000 bytes 6-9). Nothing visible on this board; no code sends animated frames to the chain (M-H). Fn+X forces that chain black (RAM only). Both invisible.
+* Fn+Del toggles the TFT backlight (P0.16, ST77xx sleep in/out; RAM only). Visible.
+* The on-keyboard per-key editor (10 profile slots, 126-byte palettes at 0x8080-0x8500) cannot be entered on a stock board: its codes (D0, DC-DE) are produced by no key table. E8/E9 (keystroke record/play) likewise. D0, D8, E9, DC-DE, E8, F7, AE, EF are unreachable.
+* Fn long-press on matrix column 13 row 2 (usage 0x31, the ANSI `\` position) opens a colour test; probably no switch there on ISO.
+* No double-taps, no key-hold-at-power-on logic. Bootloader entry is host-driven only.
+* OS-mode menu: only modes 0 (Windows) and 1 (macOS) are selectable; modes 2 and 3 are unreachable (and belong to another board's layout).
+
+| Fn + key | Code | Action |
+|---|---|---|
+| Esc | D2 | hold ~1.5 s: factory reset |
+| LGui | D1 | Win-lock toggle (Windows mode only) |
+| F1 / F2 | C9 / C7 | media select / calculator (Mac mode: plain F1/F2; without Fn F1/F2 are brightness -/+) |
+| F3 / F4 | 94 / 93 | Win+Tab / Win+E (Mac mode: plain F3/F4; without Fn F3 = Ctrl+Up, F4 = Cmd+Space) |
+| F5 / F6 | D5 / D4 | backlight brightness - / + |
+| F7 / F8 / F9 | B1 / B3 / B0 | previous / play-pause / next |
+| F10 / F11 / F12 | B5 / BA / B9 | mute / volume down / volume up |
+| PgUp / PgDn | D3 / DA | next effect / next colour |
+| Up / Down | D4 / D5 | brightness + / - |
+| Right / Left | D6 / D7 | speed + / - |
+| Q / W / E | EA / EB / EC | BT slot 1 / 2 / 3 (hold ~1.5 s to pair) |
+| R | F6 | 2.4G (hold to pair) |
+| T | F5 | "USB cable" prompt only |
+| - / = / Enter | 02 / 01 / 03 | screen menu previous / next / select |
+| , / . / ; | F0 / F1 / F2 | second light (invisible) |
+| Del | DB | screen backlight on/off |
+| X | 9F | second-light kill switch (invisible) |

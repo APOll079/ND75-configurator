@@ -2,7 +2,7 @@
 //! is set to). Characters are found from the printed legends: what a key
 //! types plain, with Shift, and with AltGr.
 use crate::legends::{by_usage, LegendSet};
-use nd75_protocol::macros::MacroStep;
+use nd75_protocol::macros::{MacroStep, StepKind};
 use std::collections::HashMap;
 
 /// Wait after each step, in 10 ms ticks.
@@ -180,6 +180,7 @@ pub fn text_to_steps(text: &str, set: LegendSet) -> Typed {
             usage,
             down,
             delay: KEY_DELAY,
+            kind: StepKind::Key,
         })
     };
     let mut hold = |steps: &mut Vec<MacroStep>, want_shift: bool, want_altgr: bool| {

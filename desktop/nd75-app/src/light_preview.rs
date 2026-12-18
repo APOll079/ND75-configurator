@@ -164,7 +164,7 @@ pub fn positions(layout: &nd75_data::layout::LayoutDef) -> Vec<KeyPos> {
         .map(|k| (k.col + k.width) as f32)
         .fold(1.0_f32, f32::max);
     let rows = layout.keys.iter().map(|k| k.row).max().unwrap_or(1).max(1) as f32;
-    layout
+    let mut out: Vec<KeyPos> = layout
         .keys
         .iter()
         .map(|k| KeyPos {
@@ -172,7 +172,19 @@ pub fn positions(layout: &nd75_data::layout::LayoutDef) -> Vec<KeyPos> {
             x: (k.col as f32 + k.width as f32 / 2.0) / width,
             y: k.row as f32 / rows,
         })
-        .collect()
+        .collect();
+    // Keys with an LED but no keymap slot (the ISO `<`) glow too, under
+    // their LED slot.
+    for f in &layout.fixed_keys {
+        if let Some(led) = f.led {
+            out.push(KeyPos {
+                slot: led,
+                x: (f.col as f32 + f.width as f32 / 2.0) / width,
+                y: f.row as f32 / rows,
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]

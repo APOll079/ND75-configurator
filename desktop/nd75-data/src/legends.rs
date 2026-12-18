@@ -24,13 +24,13 @@ pub enum LegendSet {
 impl LegendSet {
     pub const ALL: [LegendSet; 8] = [
         Self::Swedish,
-        Self::Us,
-        Self::German,
-        Self::Uk,
-        Self::French,
-        Self::Norwegian,
         Self::Danish,
         Self::Finnish,
+        Self::Norwegian,
+        Self::French,
+        Self::German,
+        Self::Uk,
+        Self::Us,
     ];
 
     pub fn name(self) -> &'static str {

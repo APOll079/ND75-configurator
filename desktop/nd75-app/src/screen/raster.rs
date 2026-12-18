@@ -14,26 +14,14 @@ pub const H: usize = SCREEN_HEIGHT;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Face {
     Mono,
-    Sans,
-    SansBold,
 }
 
 fn font_in(face: Face) -> &'static FontRef<'static> {
     static MONO: OnceLock<FontRef<'static>> = OnceLock::new();
-    static SANS: OnceLock<FontRef<'static>> = OnceLock::new();
-    static SANS_BOLD: OnceLock<FontRef<'static>> = OnceLock::new();
     let (cell, bytes): (_, &'static [u8]) = match face {
         Face::Mono => (
             &MONO,
             include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf"),
-        ),
-        Face::Sans => (
-            &SANS,
-            include_bytes!("../../assets/fonts/IBMPlexSans-Medium.ttf"),
-        ),
-        Face::SansBold => (
-            &SANS_BOLD,
-            include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf"),
         ),
     };
     cell.get_or_init(|| FontRef::try_from_slice(bytes).expect("embedded font is valid"))

@@ -19,6 +19,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Opcodes that must never reach a real keyboard: firmware update (0x38),
+/// live per-LED write (0x20) and the serial/unknown 0xF0.
+pub const FORBIDDEN_OPS: [u8; 3] = [0x38, 0x20, 0xF0];
+/// The bootloader entry magic.
+const BOOTLOADER_MAGIC: [u8; 8] = [0xAA, 0x42, 0x89, 0x5A, 0xFF, 0x71, 0x62, 0xCC];
+
 pub struct FakeState {
     pub base: Layer9,
     pub fn_layer: Layer9,
@@ -49,6 +55,10 @@ pub struct FakeState {
     /// The per-key colour page (0x22/0x23) and how often it was written.
     pub perkey: Layer9,
     pub perkey_writes: usize,
+    /// Anything the real keyboard must never be sent (see [`FORBIDDEN_OPS`]),
+    /// a macro write over the packet cap, or a bootloader magic. Tests
+    /// assert this stays empty.
+    pub violations: Vec<String>,
     responses: VecDeque<Packet>,
     screen_inputs: VecDeque<Vec<u8>>,
     payload: Option<Payload>,
@@ -203,6 +213,7 @@ impl FakeState {
             settings_writes: 0,
             perkey: std::array::from_fn(|_| empty_packet()),
             perkey_writes: 0,
+            violations: Vec::new(),
             responses: VecDeque::new(),
             screen_inputs: VecDeque::new(),
             payload: None,
@@ -226,11 +237,18 @@ impl FakeState {
             }
             return;
         }
+        if data[..8] == BOOTLOADER_MAGIC {
+            self.violations.push("bootloader magic".into());
+            return;
+        }
         if data[0] != 0x04 {
             return;
         }
         let opcode = data[1];
         self.ops.push(opcode);
+        if FORBIDDEN_OPS.contains(&opcode) {
+            self.violations.push(format!("opcode {opcode:#04x}"));
+        }
         match opcode {
             op::DEVICE_INFO => {
                 self.responses.push_back(ack_packet());
@@ -257,6 +275,12 @@ impl FakeState {
                     Layer::Fn
                 };
                 self.responses.push_back(ack_packet());
+                // The page is erased when the write begins: until every
+                // packet arrives the layer reads as the ROM defaults.
+                match layer {
+                    Layer::Base => self.base = default_base_layer(),
+                    Layer::Fn => self.fn_layer = default_fn_layer(),
+                }
                 self.expect(PayloadKind::Keymap(layer), KEYMAP_PACKET_COUNT);
             }
             op::READ_PERKEY => {
@@ -266,6 +290,7 @@ impl FakeState {
             }
             op::WRITE_PERKEY => {
                 self.responses.push_back(ack_packet());
+                self.perkey = std::array::from_fn(|_| empty_packet());
                 self.expect(PayloadKind::Perkey, KEYMAP_PACKET_COUNT);
             }
             op::READ_RGB_STATE => {
@@ -294,6 +319,7 @@ impl FakeState {
             }
             op::WRITE_SETTINGS => {
                 self.responses.push_back(ack_packet());
+                self.settings = factory_settings_page();
                 self.expect(PayloadKind::Settings, 1);
             }
             op::READ_MACROS => {
@@ -306,6 +332,11 @@ impl FakeState {
             }
             op::WRITE_MACROS => {
                 self.responses.push_back(ack_packet());
+                if data[8] as usize > crate::macros::MAX_PACKETS {
+                    self.violations
+                        .push(format!("macro write of {} packets", data[8]));
+                }
+                self.macros.clear();
                 self.expect(PayloadKind::Macros, data[8] as usize);
             }
             // BEGIN_TX, BEGIN_TX_RGB, END, TFT_BEGIN and anything else: plain ACK.
@@ -315,6 +346,17 @@ impl FakeState {
             }
             _ => self.responses.push_back(ack_packet()),
         }
+    }
+
+    /// The keyboard's data-phase timeout (about 2 s): the half-sent write is
+    /// dropped and the next packet is a command again.
+    pub fn abandon_write(&mut self) {
+        self.payload = None;
+    }
+
+    /// True while the keyboard is waiting for payload packets.
+    pub fn in_data_phase(&self) -> bool {
+        self.payload.is_some()
     }
 
     fn expect(&mut self, kind: PayloadKind, remaining: usize) {

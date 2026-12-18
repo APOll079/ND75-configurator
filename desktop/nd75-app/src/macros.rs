@@ -8,15 +8,14 @@ use nd75_data::labels::binding_label;
 use nd75_data::legends::LegendSet;
 use nd75_data::typing::text_to_steps;
 use nd75_protocol::macros::{
-    encode_macros, encoded_len, MacroStep, RunMode, MAX_MACROS, MAX_STEPS,
+    encode_macros, encoded_len, MacroStep, RunMode, StepKind, MAX_MACROS, MAX_STEPS, MOUSE_BUTTONS,
 };
 use nd75_protocol::KeyBinding;
 use std::time::Instant;
 
 pub const STORAGE_KEY: &str = "macros";
 
-/// Longest wait the editor takes for one step, in ms. Over 2.55 s the
-/// protocol crate splits it into extra events.
+/// Longest wait the editor takes for one step, in ms.
 const MAX_DELAY_MS: u32 = 300_000;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,7 +80,7 @@ impl MacrosTab {
                     "name": m.name,
                     "mode": m.mode as u8,
                     "count": m.count,
-                    "steps": m.steps.iter().map(|s| serde_json::json!([s.usage, s.down, s.delay])).collect::<Vec<_>>(),
+                    "steps": m.steps.iter().map(|s| serde_json::json!([s.usage, s.down, s.delay, kind_code(s.kind)])).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -396,6 +395,38 @@ impl MacrosTab {
             ui.label(RichText::new("Add a macro to start.").color(MUTED));
             return;
         };
+        if !recording {
+            ui.menu_button("Add mouse", |ui| {
+                let room = MAX_STEPS.saturating_sub(encoded_len(&m.steps));
+                for (mask, name) in MOUSE_BUTTONS {
+                    if ui
+                        .add_enabled(room >= 2, egui::Button::new(format!("{name} click")))
+                        .clicked()
+                    {
+                        for (down, delay) in [(true, 5), (false, 10)] {
+                            m.steps.push(MacroStep {
+                                usage: mask,
+                                down,
+                                delay,
+                                kind: StepKind::Mouse,
+                            });
+                        }
+                        ui.close();
+                    }
+                }
+                for (usage, name) in [(0xffu8, "Scroll up"), (0x01, "Scroll down")] {
+                    if ui.add_enabled(room >= 2, egui::Button::new(name)).clicked() {
+                        m.steps.push(MacroStep {
+                            usage,
+                            down: true,
+                            delay: 10,
+                            kind: StepKind::Wheel,
+                        });
+                        ui.close();
+                    }
+                }
+            });
+        }
         if recording {
             ui.label(
                 RichText::new(format!(
@@ -405,7 +436,7 @@ impl MacrosTab {
                 .color(theme::ACCENT),
             );
         } else if m.steps.is_empty() {
-            ui.label(RichText::new("Click Record, then type.").color(MUTED));
+            ui.label(RichText::new("Click Record, then type, or add mouse steps.").color(MUTED));
             return;
         }
         ui.add_space(8.0);
@@ -426,18 +457,19 @@ impl MacrosTab {
                         let n = m.steps.len();
                         for (i, s) in m.steps.iter_mut().enumerate() {
                             ui.label(RichText::new(format!("{}", i + 1)).color(MUTED));
-                            ui.label(
-                                RichText::new(binding_label(&KeyBinding::key(s.usage), legends))
-                                    .font(medium(14.5)),
-                            );
-                            ui.add_enabled_ui(!recording, |ui| {
-                                theme::segmented(
-                                    ui,
-                                    "",
-                                    &mut s.down,
-                                    &[(true, "Down"), (false, "Up")],
-                                );
-                            });
+                            ui.label(RichText::new(step_label(s, legends)).font(medium(14.5)));
+                            if s.kind == StepKind::Wheel {
+                                ui.label(RichText::new("Scroll").color(MUTED));
+                            } else {
+                                ui.add_enabled_ui(!recording, |ui| {
+                                    theme::segmented(
+                                        ui,
+                                        "",
+                                        &mut s.down,
+                                        &[(true, "Down"), (false, "Up")],
+                                    );
+                                });
+                            }
                             let mut ms = s.delay as u32 * 10;
                             if ui
                                 .add_enabled(
@@ -486,11 +518,12 @@ impl MacrosTab {
             theme::note(
                 ui,
                 used <= MAX_STEPS,
-                &format!("{used} of {MAX_STEPS} steps, long waits take extra steps."),
+                &format!("{used} of {MAX_STEPS} events, a scroll takes two."),
             );
         }
-        let downs = m.steps.iter().filter(|s| s.down).count();
-        let ups = m.steps.len() - downs;
+        let held = |s: &&MacroStep| s.kind != StepKind::Wheel;
+        let downs = m.steps.iter().filter(held).filter(|s| s.down).count();
+        let ups = m.steps.iter().filter(held).count() - downs;
         if !recording && downs != ups {
             ui.add_space(6.0);
             theme::note(ui, false, "Some keys are pressed but never released.");
@@ -613,6 +646,7 @@ impl MacrosTab {
                 usage,
                 down,
                 delay: 1,
+                kind: StepKind::Key,
             });
         };
         // Modifiers have no key events of their own.
@@ -690,6 +724,11 @@ fn from_json(s: &str) -> Vec<Macro> {
                         usage: s[0].as_u64()? as u8,
                         down: s[1].as_bool()?,
                         delay: s[2].as_u64()?.min(MAX_DELAY_MS as u64 / 10) as u16,
+                        kind: match s[3].as_u64() {
+                            Some(1) => StepKind::Mouse,
+                            Some(2) => StepKind::Wheel,
+                            _ => StepKind::Key,
+                        },
                     })
                 })
                 .take(MAX_STEPS)
@@ -703,6 +742,30 @@ fn from_json(s: &str) -> Vec<Macro> {
         })
         .take(MAX_MACROS)
         .collect()
+}
+
+fn kind_code(k: StepKind) -> u8 {
+    match k {
+        StepKind::Key => 0,
+        StepKind::Mouse => 1,
+        StepKind::Wheel => 2,
+    }
+}
+
+/// What a step presses, for the list.
+fn step_label(s: &MacroStep, legends: LegendSet) -> String {
+    match s.kind {
+        StepKind::Key => binding_label(&KeyBinding::key(s.usage), legends),
+        StepKind::Mouse => MOUSE_BUTTONS
+            .iter()
+            .find(|(m, _)| *m == s.usage)
+            .map_or_else(
+                || format!("Mouse {:#04x}", s.usage),
+                |(_, n)| format!("{n} click"),
+            ),
+        StepKind::Wheel if s.usage == 0xff => "Scroll up".into(),
+        StepKind::Wheel => "Scroll down".into(),
+    }
 }
 
 /// HID usage for a key by its position on a US board (egui's physical key).
@@ -771,11 +834,13 @@ mod tests {
                     usage: 0x0b,
                     down: true,
                     delay: 3,
+                    kind: StepKind::Key,
                 },
                 MacroStep {
                     usage: 0x0b,
                     down: false,
                     delay: 1,
+                    kind: StepKind::Key,
                 },
             ],
             mode: RunMode::PlayTimes,
@@ -790,6 +855,7 @@ mod tests {
             usage,
             down,
             delay: 5,
+            kind: StepKind::Key,
         }
     }
 

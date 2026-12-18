@@ -1,5 +1,5 @@
 //! Screen tab. Port of `ScreenView.tsx`: pick what the keyboard's small
-//! screen shows (clock, text, weather or a picture), preview it, and send it
+//! screen shows (text, weather, a picture or a widget), preview it, and send it
 //! only when asked.
 mod info;
 mod live;
@@ -14,7 +14,7 @@ mod widgets;
 use crate::colour_picker::{self, colour_button, hex, PickerState};
 use crate::theme::{self, LINE_STRONG, MUTED, TEXT, TEXT_2};
 use crate::worker::Cmd;
-use chrono::{DateTime, Local, Timelike};
+use chrono::{DateTime, Local};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, ColorImage, Context, CornerRadius, FontId, Layout,
     Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
@@ -33,9 +33,7 @@ use themes::{colors_at, Group, Theme, DEFAULT_THEME, THEMES};
 pub use weather::Place;
 use weather::Unit;
 pub use widgets::WeatherData;
-use widgets::{
-    ClockFace, ClockFont, ClockOpts, Scroll, TextOpts, TextSize, WeatherPage, WeatherView,
-};
+use widgets::{Scroll, TextOpts, TextSize, WeatherPage, WeatherView};
 
 /// About how much bigger than the screen's own pixels the preview is drawn.
 const PREVIEW_SCALE: f32 = 1.6;
@@ -63,7 +61,6 @@ const W_BYTES: usize = SCREEN_WIDTH * SCREEN_HEIGHT * 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    Clock,
     Text,
     Weather,
     Picture,
@@ -72,8 +69,7 @@ enum Mode {
 }
 
 /// Everything that can be shown, in the order of "What to show".
-const MODES: [Mode; 6] = [
-    Mode::Clock,
+const MODES: [Mode; 5] = [
     Mode::Text,
     Mode::Weather,
     Mode::Picture,
@@ -84,7 +80,6 @@ const MODES: [Mode; 6] = [
 impl Mode {
     fn name(self) -> &'static str {
         match self {
-            Mode::Clock => "Clock",
             Mode::Text => "Text",
             Mode::Weather => "Weather",
             Mode::Picture => "Image or GIF",
@@ -96,7 +91,6 @@ impl Mode {
     /// The job that keeps this mode up to date, if there is one.
     fn job_mode(self) -> Option<JobMode> {
         Some(match self {
-            Mode::Clock => JobMode::Clock,
             Mode::Weather => JobMode::Weather,
             Mode::Calendar => JobMode::Calendar,
             Mode::Mail => JobMode::Mail,
@@ -106,10 +100,7 @@ impl Mode {
 
     /// Modes drawn from local data that changes by itself.
     fn is_live(self) -> bool {
-        !matches!(
-            self,
-            Mode::Clock | Mode::Text | Mode::Weather | Mode::Picture
-        )
+        !matches!(self, Mode::Text | Mode::Weather | Mode::Picture)
     }
 
     fn id(self) -> &'static str {
@@ -143,23 +134,16 @@ enum Status {
 /// What the background helper keeps on the screen after the window closes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JobMode {
-    Clock,
     Weather,
     Calendar,
     Mail,
 }
 
 impl JobMode {
-    const ALL: [JobMode; 4] = [
-        JobMode::Clock,
-        JobMode::Weather,
-        JobMode::Calendar,
-        JobMode::Mail,
-    ];
+    const ALL: [JobMode; 3] = [JobMode::Weather, JobMode::Calendar, JobMode::Mail];
 
     fn id(self) -> &'static str {
         match self {
-            JobMode::Clock => "clock",
             JobMode::Weather => "weather",
             JobMode::Calendar => "calendar",
             JobMode::Mail => "mail",
@@ -168,7 +152,6 @@ impl JobMode {
 
     fn mode(self) -> Mode {
         match self {
-            JobMode::Clock => Mode::Clock,
             JobMode::Weather => Mode::Weather,
             JobMode::Calendar => Mode::Calendar,
             JobMode::Mail => Mode::Mail,
@@ -178,7 +161,7 @@ impl JobMode {
     /// Time between refreshes while the screen is kept up to date.
     pub fn interval(self) -> Duration {
         Duration::from_secs(match self {
-            JobMode::Clock | JobMode::Calendar | JobMode::Mail => 60,
+            JobMode::Calendar | JobMode::Mail => 60,
             JobMode::Weather => 15 * 60,
         })
     }
@@ -193,7 +176,6 @@ impl JobMode {
 
     fn label(self) -> &'static str {
         match self {
-            JobMode::Clock => "Updating the clock on the keyboard",
             JobMode::Weather => "Updating the weather on the keyboard",
             JobMode::Calendar => "Updating the next event on the keyboard",
             JobMode::Mail => "Updating the unread mail on the keyboard",
@@ -218,10 +200,9 @@ pub struct Job {
     inverted: bool,
     location: String,
     unit: Unit,
-    clock: ClockOpts,
     page: WeatherPage,
     x: Extra,
-    /// Send an animated theme as frames (clock and weather only).
+    /// Send an animated theme as frames (weather only).
     animate: bool,
 }
 
@@ -235,13 +216,6 @@ impl Job {
             "location": self.location,
             "unit": match self.unit { Unit::C => "C", Unit::F => "F" },
             "page": match self.page { WeatherPage::Now => "now", WeatherPage::Forecast => "forecast" },
-            "hour12": self.clock.hour12,
-            "face": match self.clock.face { ClockFace::Digital => "digital", ClockFace::Analogue => "analogue" },
-            "font": match self.clock.font {
-                ClockFont::Mono => "mono",
-                ClockFont::Sans => "sans",
-                ClockFont::SansBold => "sansbold",
-            },
             "calendar": self.x.calendar,
             "mail": self.x.mail,
             "animate": self.animate,
@@ -250,18 +224,33 @@ impl Job {
     }
 
     pub fn from_json(s: &str) -> Option<Job> {
+        Self::parse(s, true)
+    }
+
+    /// Like [`Job::from_json`], but an unknown or removed mode (the clock)
+    /// still gives the colours and options; the mode is then only a carrier.
+    fn from_saved_settings(s: &str) -> Option<Job> {
+        Self::parse(s, false)
+    }
+
+    fn parse(s: &str, strict: bool) -> Option<Job> {
         let v: serde_json::Value = serde_json::from_str(s).ok()?;
         let theme = THEMES
             .iter()
             .find(|t| Some(t.id) == v["theme"].as_str())?
             .id;
         Some(Job {
-            // An unknown or removed mode falls back to the clock.
-            mode: JobMode::ALL
-                .iter()
-                .find(|m| Some(m.id()) == v["mode"].as_str())
-                .copied()
-                .unwrap_or(JobMode::Clock),
+            mode: {
+                let found = JobMode::ALL
+                    .iter()
+                    .find(|m| Some(m.id()) == v["mode"].as_str())
+                    .copied();
+                match (found, strict) {
+                    (Some(m), _) => m,
+                    (None, false) => JobMode::Weather,
+                    (None, true) => return None,
+                }
+            },
             theme,
             custom: v["custom"].as_str().and_then(themes::from_hex),
             inverted: v["inverted"].as_bool().unwrap_or(false),
@@ -275,18 +264,6 @@ impl Job {
                 WeatherPage::Forecast
             } else {
                 WeatherPage::Now
-            },
-            clock: ClockOpts {
-                hour12: v["hour12"].as_bool().unwrap_or(false),
-                face: match v["face"].as_str() {
-                    Some("analogue") => ClockFace::Analogue,
-                    _ => ClockFace::Digital,
-                },
-                font: match v["font"].as_str() {
-                    Some("sans") => ClockFont::Sans,
-                    Some("sansbold") => ClockFont::SansBold,
-                    _ => ClockFont::Mono,
-                },
             },
             x: {
                 let d = Extra::default();
@@ -305,11 +282,7 @@ impl Job {
         if !sent {
             return Duration::from_secs(20);
         }
-        match self.mode {
-            // Just after the next minute starts.
-            JobMode::Clock => Duration::from_secs(61 - Local::now().second().min(59) as u64),
-            m => m.interval(),
-        }
+        self.mode.interval()
     }
 
     /// The remote data stays good this long.
@@ -382,7 +355,6 @@ pub struct ScreenTab {
     phase: f32,
     last_phase: Instant,
 
-    clock: ClockOpts,
     page: WeatherPage,
     location: String,
     unit: Unit,
@@ -428,7 +400,6 @@ pub struct ScreenTab {
 
     tex: Option<TextureHandle>,
     dirty: bool,
-    shown_minute: u32,
     right_height: f32,
     /// Height of the send block under the preview, from the last frame.
     send_height: f32,
@@ -448,7 +419,7 @@ impl ScreenTab {
             pending_history: None,
             resend: None,
             preset_name: String::new(),
-            mode: Mode::Clock,
+            mode: Mode::Text,
             text: "HELLO".into(),
             text_opts: TextOpts::default(),
             animate_send: false,
@@ -463,7 +434,6 @@ impl ScreenTab {
             inverted: false,
             phase: 0.0,
             last_phase: Instant::now(),
-            clock: ClockOpts::default(),
             page: WeatherPage::Now,
             location: String::new(),
             unit: Unit::C,
@@ -491,7 +461,6 @@ impl ScreenTab {
             status: Status::None,
             tex: None,
             dirty: true,
-            shown_minute: u32::MAX,
             right_height: 0.0,
             send_height: 0.0,
         }
@@ -503,8 +472,7 @@ impl ScreenTab {
         self.keeping.clone()
     }
 
-    /// One line for the top bar while updates run, e.g. "Clock on the
-    /// keyboard, updated every minute".
+    /// One line for the top bar while updates run.
     pub fn keeping_label(&self) -> Option<&'static str> {
         Some(self.keeping.as_ref()?.mode.label())
     }
@@ -526,18 +494,13 @@ impl ScreenTab {
                 _ => String::new(),
             },
             unit: self.unit,
-            clock: if mode == JobMode::Clock {
-                self.clock
-            } else {
-                ClockOpts::default()
-            },
             page: if mode == JobMode::Weather {
                 self.page
             } else {
                 WeatherPage::Now
             },
             x: self.x.clone(),
-            animate: self.animate_send && matches!(mode, JobMode::Clock | JobMode::Weather),
+            animate: self.animate_send && mode == JobMode::Weather,
         }
     }
 
@@ -549,7 +512,6 @@ impl ScreenTab {
             JobMode::Weather => self.place.is_some(),
             JobMode::Calendar => filled(&self.x.calendar),
             JobMode::Mail => filled(&self.x.mail),
-            _ => true,
         };
         ready.then(|| self.job_for(mode))
     }
@@ -567,7 +529,6 @@ impl ScreenTab {
         }
         self.location = job.location.clone();
         self.unit = job.unit;
-        self.clock = job.clock;
         self.page = job.page;
         self.x = job.x.clone();
         self.animate_send = job.animate;
@@ -593,9 +554,8 @@ impl ScreenTab {
     pub fn settings_json(&self) -> String {
         let job = Job {
             location: self.location.clone(),
-            clock: self.clock,
             page: self.page,
-            ..self.job_for(JobMode::Clock)
+            ..self.job_for(JobMode::Weather)
         };
         let mut v: serde_json::Value = serde_json::from_str(&job.to_json()).unwrap_or_default();
         v["ui_mode"] = self.mode.id().into();
@@ -610,7 +570,7 @@ impl ScreenTab {
 
     /// Put back what [`ScreenTab::settings_json`] saved.
     pub fn restore(&mut self, ctx: &Context, json: &str) {
-        let Some(job) = Job::from_json(json) else {
+        let Some(job) = Job::from_saved_settings(json) else {
             return;
         };
         let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
@@ -693,9 +653,7 @@ impl ScreenTab {
 
     /// Whether the animated theme goes to the keyboard as frames.
     fn animating(&self) -> bool {
-        self.animate_send
-            && self.animated()
-            && matches!(self.mode, Mode::Clock | Mode::Text | Mode::Weather)
+        self.animate_send && self.animated() && matches!(self.mode, Mode::Text | Mode::Weather)
     }
 
     /// What "Show on keyboard" sends: frames for a scroll or an animated
@@ -1227,14 +1185,6 @@ impl ScreenTab {
             }
             ctx.request_repaint_after(every);
         }
-        if self.mode == Mode::Clock {
-            let minute = Local::now().minute();
-            if minute != self.shown_minute {
-                self.shown_minute = minute;
-                self.dirty = true;
-            }
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
         if let Some(jm) = self.mode.job_mode().filter(|_| self.mode.is_live()) {
             // The preview of local data follows it while the window is drawn.
             let every = jm.interval().min(Duration::from_secs(2));
@@ -1364,7 +1314,6 @@ impl ScreenTab {
             Mode::Text => self.text_section(ui),
             Mode::Weather => self.weather_section(ui, ctx),
             Mode::Picture => self.picture_section(ui, ctx),
-            Mode::Clock => self.clock_section(ui),
             Mode::Calendar => self.path_section(ui, "Calendar", "Path to an .ics file", true),
             Mode::Mail => self.path_section(ui, "Mail", "Path to a Maildir, e.g. ~/Mail", false),
         }
@@ -1469,47 +1418,6 @@ impl ScreenTab {
             if self.scroll_plan().is_some_and(|p| p.cut) {
                 ui.add_space(6.0);
                 theme::note(ui, false, "Too long to scroll, the end is left out.");
-            }
-        });
-        ui.add_space(14.0);
-    }
-
-    fn clock_section(&mut self, ui: &mut Ui) {
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "Clock");
-            ui.add_space(4.0);
-            let before = self.clock;
-            theme::segmented(
-                ui,
-                "Face",
-                &mut self.clock.face,
-                &[
-                    (ClockFace::Digital, "Digital"),
-                    (ClockFace::Analogue, "Analogue"),
-                ],
-            );
-            if self.clock.face == ClockFace::Digital {
-                ui.add_space(6.0);
-                theme::segmented(
-                    ui,
-                    "Hours",
-                    &mut self.clock.hour12,
-                    &[(false, "24"), (true, "12")],
-                );
-            }
-            ui.add_space(6.0);
-            theme::segmented(
-                ui,
-                "Font",
-                &mut self.clock.font,
-                &[
-                    (ClockFont::Mono, "Mono"),
-                    (ClockFont::Sans, "Sans"),
-                    (ClockFont::SansBold, "Sans bold"),
-                ],
-            );
-            if self.clock != before {
-                self.dirty = true;
             }
         });
         ui.add_space(14.0);
@@ -1669,7 +1577,7 @@ impl ScreenTab {
 
     /// Modes whose animated theme can go to the keyboard as frames.
     fn mode_can_animate(&self) -> bool {
-        matches!(self.mode, Mode::Clock | Mode::Text | Mode::Weather)
+        matches!(self.mode, Mode::Text | Mode::Weather)
     }
 
     fn colours_section(&mut self, ui: &mut Ui) {
@@ -1835,7 +1743,7 @@ impl ScreenTab {
             Mode::Weather => !self.location.trim().is_empty(),
             Mode::Calendar => !self.x.calendar.trim().is_empty(),
             Mode::Mail => !self.x.mail.trim().is_empty(),
-            _ => true,
+            Mode::Text => true,
         };
         if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
             self.show_on_keyboard(ctx, send);
@@ -1914,17 +1822,12 @@ mod tests {
 
     fn job() -> Job {
         Job {
-            mode: JobMode::Clock,
+            mode: JobMode::Weather,
             theme: THEMES[1].id,
             custom: None,
             inverted: true,
             location: String::new(),
             unit: Unit::C,
-            clock: ClockOpts {
-                hour12: true,
-                face: ClockFace::Analogue,
-                font: ClockFont::SansBold,
-            },
             page: WeatherPage::Forecast,
             x: Extra::default(),
             animate: true,
@@ -1950,22 +1853,22 @@ mod tests {
             };
             assert_eq!(Job::from_json(&j.to_json()), Some(j));
         }
-        // A removed or unknown mode falls back to the clock.
-        for id in ["nope", "workspace", "timer", "price"] {
-            let old = Job::from_json(&format!(r#"{{"mode":"{id}","theme":"{}"}}"#, THEMES[0].id));
-            assert_eq!(old.map(|j| j.mode), Some(JobMode::Clock));
+        // A removed or unknown mode is not a job.
+        for id in ["nope", "clock", "workspace", "timer", "price"] {
+            let old = format!(r#"{{"mode":"{id}","theme":"{}"}}"#, THEMES[0].id);
+            assert_eq!(Job::from_json(&old), None);
         }
     }
 
     #[test]
-    fn clock_job_from_before_the_widgets_has_default_extras() {
+    fn saved_clock_settings_still_restore_their_colours() {
         let old = format!(
             r##"{{"mode":"clock","theme":"{}","custom":"#000000,#ffffff,#ff0000","inverted":true,"location":"","unit":"C","hour12":true,"face":"analogue","font":"sans"}}"##,
             THEMES[0].id
         );
-        let j = Job::from_json(&old).unwrap();
+        let j = Job::from_saved_settings(&old).unwrap();
         assert_eq!(j.x, Extra::default());
-        assert!(j.clock.hour12 && j.inverted);
+        assert!(j.inverted);
     }
 
     #[test]
@@ -2012,8 +1915,6 @@ mod tests {
             accent: [7, 8, 9],
         };
         a.text = "HI THERE".into();
-        a.clock.hour12 = true;
-        a.clock.face = ClockFace::Analogue;
         a.page = WeatherPage::Forecast;
         a.unit = Unit::F;
         a.x.calendar = "~/c.ics".into();
@@ -2024,12 +1925,11 @@ mod tests {
         assert_eq!((b.theme, b.inverted, b.use_custom), (5, true, true));
         assert_eq!(b.custom, a.custom);
         assert_eq!(b.text, "HI THERE");
-        assert_eq!(b.clock, a.clock);
         assert_eq!((b.page, b.unit), (WeatherPage::Forecast, Unit::F));
         assert_eq!(b.x, a.x);
         assert_eq!(b.settings_json(), json);
         // Text and picture modes come back too; junk changes nothing.
-        for m in [Mode::Text, Mode::Picture, Mode::Clock, Mode::Mail] {
+        for m in [Mode::Text, Mode::Picture, Mode::Weather, Mode::Mail] {
             a.mode = m;
             b.restore(&ctx, &a.settings_json());
             assert!(b.mode == m);
@@ -2059,7 +1959,7 @@ mod tests {
         assert!(a.history.items.is_empty());
         a.push_widget(&send);
         a.on_done(Ok(()));
-        a.mode = Mode::Clock;
+        a.mode = Mode::Text;
         a.text = "OTHER".into();
         a.push_widget(&send);
         a.on_done(Ok(()));
@@ -2089,7 +1989,7 @@ mod tests {
         a.x.calendar = "~/c.ics".into();
         let saved = a.saved();
         a.presets.put("Focus", saved);
-        a.mode = Mode::Clock;
+        a.mode = Mode::Text;
         a.theme = 0;
         a.x.calendar.clear();
         let preset = a.presets.items[0].saved.clone();
@@ -2118,13 +2018,12 @@ mod tests {
     #[test]
     fn old_job_file_still_reads() {
         let old = format!(
-            r##"{{"mode":"clock","theme":"{}","custom":null,"inverted":false,"location":"","unit":"C"}}"##,
+            r##"{{"mode":"weather","theme":"{}","custom":null,"inverted":false,"location":"","unit":"C"}}"##,
             THEMES[0].id
         );
         let j = Job::from_json(&old).expect("old format");
-        assert_eq!(j.clock, ClockOpts::default());
         assert_eq!(j.page, WeatherPage::Now);
-        assert_eq!(j.mode, JobMode::Clock);
+        assert_eq!(j.mode, JobMode::Weather);
     }
 
     const _: () = assert!(ANIM_FRAMES <= 60);
@@ -2183,8 +2082,8 @@ mod tests {
     fn animated_theme_is_sent_only_when_asked() {
         let mut a = ScreenTab::with_dir(std::env::temp_dir().join("nd75-tab-anim"));
         a.theme = animated_theme();
-        for mode in [Mode::Clock, Mode::Text] {
-            a.mode = mode;
+        {
+            a.mode = Mode::Text;
             a.animate_send = false;
             assert_eq!(a.frames().unwrap().0.delays, [0]);
             a.animate_send = true;
@@ -2204,22 +2103,5 @@ mod tests {
         a.theme = animated_theme();
         a.mode = Mode::Mail;
         assert_eq!(a.frames().unwrap().0.delays, [0]);
-    }
-
-    #[test]
-    fn kept_clock_job_animates_when_asked() {
-        let mut live = Live::new();
-        let mut j = Job {
-            mode: JobMode::Clock,
-            theme: THEMES[animated_theme()].id,
-            animate: true,
-            ..job()
-        };
-        let f = job_frames(&mut live, &j, None).unwrap();
-        assert_eq!(f.delays.len(), ANIM_FRAMES);
-        assert!(j.animating());
-        assert_eq!(Job::from_json(&j.to_json()), Some(j.clone()));
-        j.animate = false;
-        assert_eq!(job_frames(&mut live, &j, None).unwrap().delays, [0]);
     }
 }

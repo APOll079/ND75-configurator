@@ -7,12 +7,11 @@ use chrono::{Datelike, Timelike};
 use eframe::egui::{self, RichText, Ui};
 use nd75_data::layout::Variant;
 use nd75_data::legends::LegendSet;
-use nd75_protocol::config::{system_mode_payload, time_sync_payload, ClockTime, SystemMode};
+use nd75_protocol::config::{time_sync_payload, ClockTime};
 use nd75_protocol::settings_page::Flag;
 use std::collections::HashMap;
 
 pub struct SettingsTab {
-    os: SystemMode,
     /// Sleep preset 0 (off) or 1..=3 as last read from the keyboard.
     sleep: u8,
     /// Settings-page flags as last read, in `Flag::ALL` order.
@@ -21,14 +20,13 @@ pub struct SettingsTab {
     last_flag: Option<usize>,
     /// Debounce preset 1..=5 as last read from the keyboard.
     debounce: u8,
-    /// Result per action ("clock", "os", ...).
+    /// Result per action ("clock", ...).
     pub results: HashMap<&'static str, Result<(), String>>,
 }
 
 impl SettingsTab {
     pub fn new() -> Self {
         Self {
-            os: SystemMode::Windows,
             sleep: 2,
             flags: [false; 4],
             last_flag: None,
@@ -129,36 +127,22 @@ impl SettingsTab {
 
             row(
                 ui,
-                "Operating system",
-                "Same as Fn+A (Windows) and Fn+S (Mac) on the keyboard.",
+                "Sleep",
+                "Off, or 1 to 3. Higher waits longer. Bluetooth and 2.4G only.",
                 |ui| {
-                    let mut mac = self.os == SystemMode::Mac;
-                    theme::segmented(ui, "", &mut mac, &[(false, "Windows"), (true, "Mac")]);
-                    self.os = if mac {
-                        SystemMode::Mac
-                    } else {
-                        SystemMode::Windows
-                    };
+                    theme::segmented(
+                        ui,
+                        "",
+                        &mut self.sleep,
+                        &[(0, "Off"), (1, "1"), (2, "2"), (3, "3")],
+                    );
                     if theme::secondary(ui, "Apply", true).clicked() {
-                        config("os", system_mode_payload(self.os), &mut self.results);
+                        self.results.remove("sleep");
+                        send(Cmd::SetSleep(self.sleep));
                     }
-                    self.result(ui, "os", "Applied.");
+                    self.result(ui, "sleep", "Applied.");
                 },
             );
-
-            row(ui, "Sleep", "Off, or 1 to 3. Higher waits longer.", |ui| {
-                theme::segmented(
-                    ui,
-                    "",
-                    &mut self.sleep,
-                    &[(0, "Off"), (1, "1"), (2, "2"), (3, "3")],
-                );
-                if theme::secondary(ui, "Apply", true).clicked() {
-                    self.results.remove("sleep");
-                    send(Cmd::SetSleep(self.sleep));
-                }
-                self.result(ui, "sleep", "Applied.");
-            });
 
             for (i, flag) in Flag::ALL.into_iter().enumerate() {
                 let (title, body) = match flag {

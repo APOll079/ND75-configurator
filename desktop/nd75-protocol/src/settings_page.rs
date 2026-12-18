@@ -63,7 +63,8 @@ pub fn with_sleep(read: &Packet, preset: u8) -> Result<Packet> {
 }
 
 /// On/off options kept in single bytes of the settings page (static RE of
-/// firmware V1.01, see docs/FIRMWARE_NOTES.md; not seen on hardware).
+/// firmware V1.01, see docs/FIRMWARE_NOTES.md). Block Alt+Tab / Alt+F4 are
+/// confirmed on hardware (Right Alt); the other two are not yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flag {
     /// `[2]`: block Alt+Tab (lasts until the keyboard loses power).

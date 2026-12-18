@@ -229,6 +229,13 @@ impl App {
                             .color(light),
                     );
                 }
+                if self.keymap.writing() || self.lighting.sending || self.macros.sending {
+                    ui.label(
+                        RichText::new("Writing, don't unplug")
+                            .font(semibold(15.0))
+                            .color(light),
+                    );
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let r = ui

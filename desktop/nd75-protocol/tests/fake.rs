@@ -104,7 +104,7 @@ fn upload_image_of_one_frame_completes() {
 
 #[test]
 fn read_macros_returns_what_was_written() {
-    use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep};
+    use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep, StepKind};
     let (mut d, st) = device();
     let empty = d.read_macros().unwrap();
     assert_eq!(empty.len(), 48);
@@ -114,11 +114,13 @@ fn read_macros_returns_what_was_written() {
             usage: 4,
             down: true,
             delay: 5,
+            kind: StepKind::Key,
         },
         MacroStep {
             usage: 4,
             down: false,
             delay: 300,
+            kind: StepKind::Key,
         },
     ]];
     d.write_macros(&encode_macros(&m).unwrap()).unwrap();

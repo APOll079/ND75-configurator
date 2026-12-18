@@ -478,7 +478,7 @@ impl LightingTab {
                 click_lit: true,
                 enabled: |slot| led_slot(slot).is_some(),
                 brush: per_key,
-                lighting: per_key,
+                lighting: true,
             },
         );
         if per_key {

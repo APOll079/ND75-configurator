@@ -60,13 +60,11 @@ impl Frames {
 
 /// Draw a job for the USB thread and the helper. `remote` is the fetched
 /// weather. With the job's animation on, the frames are the colours
-/// going round; the content is drawn the same in each (the clock for one
+/// going round; the content is drawn the same in each (the weather for one
 /// moment).
 pub fn job_frames(live: &mut Live, job: &Job, remote: Option<&Remote>) -> Option<Frames> {
-    let now = Local::now().naive_local();
     let mut draw = |c: &Colors| -> Option<Canvas> {
         match (job.mode, remote) {
-            (JobMode::Clock, _) => Some(widgets::render_clock(now, c, &job.clock)),
             (_, Some(Remote::Weather(d, _))) => {
                 Some(widgets::render_weather(WeatherView::Data(d), c, job.page))
             }
@@ -92,7 +90,6 @@ impl Live {
     pub fn render(&mut self, job: &Job, c: &Colors) -> Option<Canvas> {
         let now = Local::now().naive_local();
         Some(match job.mode {
-            JobMode::Clock => widgets::render_clock(now, c, &job.clock),
             JobMode::Weather => return None,
             JobMode::Calendar => {
                 if job.x.calendar.trim().is_empty() {

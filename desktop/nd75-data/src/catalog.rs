@@ -217,11 +217,18 @@ pub fn build_catalog(set: LegendSet) -> Vec<CatalogGroup> {
                 ("Play/pause", 0xcd, 0),
                 ("Next track", 0xb5, 0),
                 ("Previous track", 0xb6, 0),
+                ("Fast forward", 0xb3, 0),
+                ("Rewind", 0xb4, 0),
+                ("Eject", 0xb8, 0),
                 ("Stop", 0xb7, 0),
                 ("Mute", 0xe2, 0),
                 ("Volume up", 0xe9, 0),
                 ("Volume down", 0xea, 0),
             ],
+        ),
+        cc_group(
+            "Screen brightness",
+            &[("Brightness up", 0x6f, 0), ("Brightness down", 0x70, 0)],
         ),
         cc_group(
             "Browser and apps",
