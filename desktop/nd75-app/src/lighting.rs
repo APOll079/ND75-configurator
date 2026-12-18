@@ -53,6 +53,10 @@ pub struct LightingTab {
     selection: HashSet<usize>,
     /// Read the keyboard's per-key page on the next frame.
     pub need_read: bool,
+    /// Read the keyboard's lighting on the next frame.
+    need_rgb: bool,
+    /// The user changed a control since connecting; a late read won't overwrite it.
+    touched: bool,
     /// Paint the selection with the current colour on the next frame.
     paint: bool,
 }
@@ -74,8 +78,29 @@ impl LightingTab {
             perkey: perkey.as_deref().and_then(parse_perkey).unwrap_or_default(),
             selection: HashSet::new(),
             need_read: state.mode == MODE_PER_KEY,
+            need_rgb: false,
+            touched: false,
             paint: false,
         }
+    }
+
+    /// A keyboard connected: load its lighting when the tab is shown.
+    pub fn on_connect(&mut self) {
+        self.need_rgb = true;
+        self.touched = false;
+    }
+
+    /// The keyboard's current lighting; ignored once the user has changed something.
+    pub fn on_rgb(&mut self, r: Result<RgbState, String>) {
+        let Ok(s) = r else { return }; // keep the remembered settings
+        if self.touched {
+            return;
+        }
+        if s.mode == MODE_PER_KEY {
+            self.need_read = true;
+        }
+        self.picker = PickerState::new([s.color.r, s.color.g, s.color.b]);
+        self.state = s;
     }
 
     /// The per-key colours as JSON for storage.
@@ -121,6 +146,24 @@ impl LightingTab {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, layout: &LayoutDef, legends: LegendSet, send: &dyn Fn(Cmd)) {
+        if self.need_rgb {
+            self.need_rgb = false;
+            send(Cmd::ReadRgb);
+        }
+        let before = self.state;
+        self.ui_inner(ui, layout, legends, send);
+        if self.state != before {
+            self.touched = true;
+        }
+    }
+
+    fn ui_inner(
+        &mut self,
+        ui: &mut Ui,
+        layout: &LayoutDef,
+        legends: LegendSet,
+        send: &dyn Fn(Cmd),
+    ) {
         let mut go = false;
         theme::page_header(
             ui,
@@ -697,5 +740,28 @@ mod tests {
             t.perkey.into_iter().collect::<Vec<_>>(),
             vec![(2, [1, 2, 3])]
         );
+    }
+
+    #[test]
+    fn keyboard_state_loads_until_the_user_changes_something() {
+        let mut t = LightingTab::new(None, None);
+        t.on_connect();
+        let read = RgbState {
+            mode: 6,
+            brightness: 2,
+            ..DEFAULT_RGB_STATE
+        };
+        t.on_rgb(Ok(read));
+        assert_eq!(t.state, read);
+        t.touched = true;
+        t.on_rgb(Ok(DEFAULT_RGB_STATE));
+        assert_eq!(t.state, read);
+        t.on_connect();
+        assert!(!t.touched);
+        t.on_rgb(Ok(RgbState {
+            mode: MODE_PER_KEY,
+            ..read
+        }));
+        assert!(t.need_read && t.state.mode == MODE_PER_KEY);
     }
 }

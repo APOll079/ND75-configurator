@@ -268,6 +268,13 @@ impl FakeState {
                 self.responses.push_back(ack_packet());
                 self.expect(PayloadKind::Perkey, KEYMAP_PACKET_COUNT);
             }
+            op::READ_RGB_STATE => {
+                self.responses.push_back(ack_packet());
+                let p = self.last_rgb.unwrap_or_else(|| {
+                    crate::rgb::encode_rgb_state(&crate::rgb::DEFAULT_RGB_STATE)
+                });
+                self.responses.push_back(p);
+            }
             op::WRITE_RGB_STATE => {
                 self.responses.push_back(ack_packet());
                 self.expect(PayloadKind::Rgb, 1);

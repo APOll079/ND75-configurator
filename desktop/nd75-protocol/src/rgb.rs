@@ -77,6 +77,34 @@ pub const DEFAULT_RGB_STATE: RgbState = RgbState {
     direction: 0,
 };
 
+/// Decode a READ_RGB_STATE payload (same layout as [`encode_rgb_state`]).
+/// Byte 0 = 0 or 0x80 is Per key; Static with brightness 0 is Off. `None` for
+/// a mode byte beyond the known effects.
+pub fn decode_rgb_state(p: &crate::Packet) -> Option<RgbState> {
+    let mode = match p[0] {
+        0 | 0x80 => MODE_PER_KEY,
+        n @ 1..=20 => n - 1,
+        _ => return None,
+    };
+    let brightness = p[9];
+    Some(RgbState {
+        mode: if mode == 0 && brightness == 0 {
+            MODE_OFF
+        } else {
+            mode
+        },
+        color: Color {
+            r: p[1],
+            g: p[2],
+            b: p[3],
+        },
+        rainbow: p[8] != 0,
+        brightness: brightness.clamp(1, 5),
+        speed: p[10].clamp(1, 5),
+        direction: p[11],
+    })
+}
+
 /// Payload after WRITE_RGB_STATE. `[0]` = mode + 1 (Per key = 0; Off = Static
 /// with black and brightness 0, because the firmware's LED output multiplies
 /// every colour by the brightness level and level 0 is 0), `[1..4]` RGB,
@@ -104,4 +132,59 @@ pub fn encode_rgb_state(s: &RgbState) -> crate::Packet {
     p[10] = s.speed.clamp(1, 5);
     p[11] = s.direction;
     p
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use crate::packet::empty_packet;
+
+    #[test]
+    fn decodes_the_hardware_dump() {
+        let mut p = empty_packet();
+        p[..16].copy_from_slice(&[1, 255, 255, 255, 0, 0, 0, 0, 0, 5, 5, 0, 0, 0, 0xaa, 0x55]);
+        let s = decode_rgb_state(&p).unwrap();
+        assert_eq!(s.mode, 0);
+        assert_eq!(
+            s.color,
+            Color {
+                r: 255,
+                g: 255,
+                b: 255
+            }
+        );
+        assert_eq!((s.brightness, s.speed, s.rainbow), (5, 5, false));
+    }
+
+    #[test]
+    fn round_trips_and_handles_special_modes() {
+        let s = RgbState {
+            mode: 9,
+            color: Color { r: 1, g: 2, b: 3 },
+            rainbow: true,
+            brightness: 2,
+            speed: 4,
+            direction: 3,
+        };
+        assert_eq!(decode_rgb_state(&encode_rgb_state(&s)), Some(s));
+        let off = RgbState {
+            mode: MODE_OFF,
+            ..s
+        };
+        assert_eq!(
+            decode_rgb_state(&encode_rgb_state(&off)).unwrap().mode,
+            MODE_OFF
+        );
+        let pk = RgbState {
+            mode: MODE_PER_KEY,
+            ..s
+        };
+        let d = decode_rgb_state(&encode_rgb_state(&pk)).unwrap();
+        assert_eq!((d.mode, d.brightness, d.speed), (MODE_PER_KEY, 2, 4));
+        let mut p = encode_rgb_state(&s);
+        p[0] = 0x80;
+        assert_eq!(decode_rgb_state(&p).unwrap().mode, MODE_PER_KEY);
+        p[0] = 0x55;
+        assert!(decode_rgb_state(&p).is_none());
+    }
 }
