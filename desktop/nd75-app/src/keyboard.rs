@@ -211,11 +211,19 @@ pub struct Keyboard<'a> {
     /// Per-key colours (lighting preview). Keys become non-clickable.
     pub colors: Option<&'a HashMap<usize, Color32>>,
     pub clickable: bool,
+    /// Keys that can be dragged onto each other to swap them.
+    pub swappable: Option<&'a dyn Fn(usize) -> bool>,
 }
 
 impl Keyboard<'_> {
     /// Draws the board at the available width. Returns the clicked slot.
     pub fn show(self, ui: &mut Ui) -> Option<usize> {
+        self.show_drag(ui).0
+    }
+
+    /// Like `show`, plus (dragged, dropped on) when a key was dragged onto
+    /// another swappable key.
+    pub fn show_drag(self, ui: &mut Ui) -> (Option<usize>, Option<(usize, usize)>) {
         let l = self.layout;
         let case_w = l.width as f32 * SCALE + CASE_PAD * 2.0;
         let case_h = l.height as f32 * SCALE + CASE_PAD * 2.0;
@@ -266,6 +274,10 @@ impl Keyboard<'_> {
         };
 
         let mut clicked = None;
+        let mut rects: Vec<(usize, Rect)> = Vec::new();
+        let mut drag_stopped = false;
+        let drag_id = egui::Id::new("nd75-key-drag");
+        let swappable = |slot: usize| self.swappable.is_some_and(|f| f(slot));
         for k in &l.keys {
             let legend = printed_legend(k, self.legends);
             let over = self.overrides.get(&k.slot);
@@ -280,14 +292,28 @@ impl Keyboard<'_> {
 
             let id = ui.id().with(("key", k.slot));
             let resp = if self.clickable && color.is_none() {
+                let sense = if swappable(k.slot) {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::click()
+                };
                 Some(
-                    ui.interact(geo.skirt_bounds(), id, Sense::click())
+                    ui.interact(geo.skirt_bounds(), id, sense)
                         .on_hover_cursor(egui::CursorIcon::PointingHand),
                 )
             } else {
                 None
             };
             let hovered = resp.as_ref().is_some_and(|r| r.hovered());
+            rects.push((k.slot, geo.skirt_bounds()));
+            if let Some(r) = &resp {
+                if r.drag_started() {
+                    ui.ctx().data_mut(|d| d.insert_temp(drag_id, k.slot));
+                }
+                if r.drag_stopped() {
+                    drag_stopped = true;
+                }
+            }
 
             let shown = match (over, built) {
                 (Some(o), _) => Legend {
@@ -338,6 +364,56 @@ impl Keyboard<'_> {
                 if r.on_hover_text(tip).clicked() {
                     clicked = Some(k.slot);
                 }
+            }
+        }
+
+        let mut swap = None;
+        let dragged: Option<usize> = ui.ctx().data(|d| d.get_temp(drag_id));
+        if let Some(from) = dragged {
+            let pos = ui.input(|i| i.pointer.latest_pos());
+            let over = pos.and_then(|p| {
+                rects
+                    .iter()
+                    .find(|(slot, r)| *slot != from && r.contains(p))
+                    .map(|(slot, _)| *slot)
+                    .filter(|slot| swappable(*slot))
+            });
+            if drag_stopped {
+                ui.ctx().data_mut(|d| d.remove::<usize>(drag_id));
+                swap = over.map(|to| (from, to));
+            } else if let Some(pos) = pos {
+                let rect_of = |slot: usize| rects.iter().find(|(s, _)| *s == slot).map(|(_, r)| *r);
+                if let Some(r) = rect_of(from) {
+                    p.rect_stroke(
+                        r,
+                        CornerRadius::same(5),
+                        Stroke::new(1.5_f32, SELECTED),
+                        StrokeKind::Inside,
+                    );
+                }
+                if let Some(r) = over.and_then(rect_of) {
+                    p.rect_stroke(
+                        r,
+                        CornerRadius::same(5),
+                        Stroke::new(2.5_f32, SELECTED),
+                        StrokeKind::Inside,
+                    );
+                }
+                if let Some(k) = l.keys.iter().find(|k| k.slot == from) {
+                    let name = printed_legend(k, self.legends).label;
+                    let top = ui
+                        .ctx()
+                        .layer_painter(egui::LayerId::new(egui::Order::Tooltip, drag_id));
+                    let galley = top.layout_no_wrap(name, semibold(14.0), Color32::WHITE);
+                    let r =
+                        Rect::from_min_size(pos + vec2(12.0, 8.0), galley.size() + vec2(14.0, 8.0));
+                    top.rect_filled(r, CornerRadius::same(4), SELECTED);
+                    top.galley(r.min + vec2(7.0, 4.0), galley, Color32::WHITE);
+                }
+                ui.ctx().request_repaint();
+            }
+            if drag_stopped {
+                ui.ctx().data_mut(|d| d.remove::<usize>(drag_id));
             }
         }
 
@@ -405,7 +481,7 @@ impl Keyboard<'_> {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(20));
 
-        clicked
+        (clicked, swap)
     }
 }
 
