@@ -128,6 +128,8 @@ docs/HANDOFF.md              this file
 
 Persistence (eframe storage, `$XDG_DATA_HOME/nd75/`): keys `layout`,
 `legends`, `case`, `screen-colours`, `screen` (selected mode, theme and all Screen options as JSON), `tab`, `macros`.
+Screen history (last 20 sends, with thumbnails and copies of pictures) and presets are files in
+`$XDG_DATA_HOME/nd75/history/` and `presets.json`.
 Not persisted: lighting settings, settings-tab values.
 
 ## 5. Protocol facts we rely on (and how sure we are)

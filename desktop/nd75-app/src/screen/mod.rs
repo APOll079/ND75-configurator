@@ -6,6 +6,7 @@ mod live;
 mod picture;
 mod raster;
 mod sources;
+mod store;
 mod themes;
 mod weather;
 mod widgets;
@@ -22,9 +23,11 @@ pub use live::{fetch_remote, is_remote, render_local, render_remote, Live, Remot
 use nd75_protocol::tft::{rgba_to_rgb565, SCREEN_HEIGHT, SCREEN_WIDTH};
 use picture::Picture;
 use raster::Canvas;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
+use store::{History, PictureRef, Presets, Saved};
 use themes::{colors_at, Group, Theme, DEFAULT_THEME, THEMES};
 pub use weather::Place;
 use weather::Unit;
@@ -36,6 +39,7 @@ const BEZEL: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x19);
 const BEZEL_PAD: f32 = 12.0;
 const LEFT_COL: f32 = 216.0 + 2.0 * BEZEL_PAD + 28.0;
 const MAX_TEXT: usize = 12;
+const W_BYTES: usize = SCREEN_WIDTH * SCREEN_HEIGHT * 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -466,7 +470,21 @@ pub struct ScreenTab {
     live: Live,
     live_at: Instant,
 
+    history: History,
+    presets: Presets,
+    thumbs: HashMap<u64, TextureHandle>,
+    /// What the last "Show on keyboard" or "Keep updated" sent, to be filed
+    /// in the history once the keyboard has it.
+    pending_history: Option<(String, Saved, Vec<u8>)>,
+    /// A history entry to send again, handled where the sender is at hand.
+    resend: Option<u64>,
+    preset_name: String,
+
     picture: Option<Picture>,
+    /// An edit to put on the picture being loaded.
+    pending_edit: Option<picture::Edit>,
+    pending_name: Option<String>,
+    push_after_picture: bool,
     picture_rx: Option<Receiver<Result<Picture, String>>>,
     file_rx: Option<Receiver<Option<PathBuf>>>,
     path_input: String,
@@ -491,7 +509,18 @@ pub struct ScreenTab {
 
 impl ScreenTab {
     pub fn new() -> Self {
+        Self::with_dir(store::data_dir())
+    }
+
+    /// With history and presets kept in `dir`.
+    fn with_dir(dir: PathBuf) -> Self {
         Self {
+            history: History::load(dir.join("history")),
+            presets: Presets::load(dir.join("presets.json")),
+            thumbs: HashMap::new(),
+            pending_history: None,
+            resend: None,
+            preset_name: String::new(),
             mode: Mode::Clock,
             text: "HELLO".into(),
             theme: DEFAULT_THEME,
@@ -520,6 +549,9 @@ impl ScreenTab {
             live: Live::new(),
             live_at: Instant::now(),
             picture: None,
+            pending_edit: None,
+            pending_name: None,
+            push_after_picture: false,
             picture_rx: None,
             file_rx: None,
             path_input: String::new(),
@@ -658,6 +690,7 @@ impl ScreenTab {
         if let Some(m) = v["ui_mode"].as_str().and_then(Mode::from_id) {
             self.mode = m;
         }
+        self.live = Live::new();
         self.start_fetch(ctx);
     }
 
@@ -836,9 +869,18 @@ impl ScreenTab {
                 self.frame_at = Instant::now();
                 self.dirty = true;
                 match res {
-                    Ok(p) => {
+                    Ok(mut p) => {
+                        if let Some(e) = self.pending_edit.take() {
+                            p.set_edit(e);
+                        }
+                        if let Some(n) = self.pending_name.take() {
+                            p.name = n;
+                        }
                         self.picture = Some(p);
                         self.status = Status::None;
+                        if std::mem::take(&mut self.push_after_picture) {
+                            self.push_picture(send);
+                        }
                     }
                     Err(e) => self.status = Status::Error(e),
                 }
@@ -880,10 +922,203 @@ impl ScreenTab {
         });
     }
 
+    // ---- history and presets -------------------------------------------
+
+    /// A short name for what is shown, for the history.
+    fn title(&self) -> String {
+        let detail = match self.mode {
+            Mode::Text => self.text.clone(),
+            Mode::Weather => self.location.trim().to_owned(),
+            Mode::Price => self.x.coin.trim().to_owned(),
+            Mode::Picture => self
+                .picture
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        if detail.is_empty() {
+            self.mode.name().to_owned()
+        } else {
+            detail
+        }
+    }
+
+    /// What it takes to show or select this again.
+    fn saved(&self, preset: bool) -> Saved {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&self.settings_json()).unwrap_or_default();
+        if preset {
+            v["timer_started"] = serde_json::Value::Null;
+        }
+        Saved {
+            settings: v.to_string(),
+            picture: self
+                .picture
+                .as_ref()
+                .filter(|_| self.mode == Mode::Picture)
+                .map(|p| PictureRef {
+                    path: p.path.to_string_lossy().into_owned(),
+                    name: p.name.clone(),
+                    edit: p.edit,
+                }),
+        }
+    }
+
+    /// Put saved settings back in the controls; a picture loads in the background.
+    fn apply_saved(&mut self, ctx: &Context, saved: &Saved, push: bool) {
+        self.restore(ctx, &saved.settings);
+        self.live = Live::new();
+        self.status = Status::None;
+        if let Some(p) = &saved.picture {
+            self.mode = Mode::Picture;
+            self.pending_edit = Some(p.edit);
+            self.pending_name = Some(p.name.clone());
+            self.push_after_picture = push;
+            let path = self.history.resolve(p);
+            self.load_picture(ctx, path);
+        }
+    }
+
+    fn resend_item(&mut self, ctx: &Context, id: u64, send: &dyn Fn(Cmd)) {
+        let Some(item) = self.history.items.iter().find(|i| i.id == id).cloned() else {
+            return;
+        };
+        self.apply_saved(ctx, &item.saved, true);
+        // A timer counts from now, not from when it was first sent.
+        if self.x.timer_started.is_some() {
+            self.x.timer_started = Some(live::now_unix());
+        }
+        if item.saved.picture.is_none() {
+            self.show_on_keyboard(ctx, send);
+        }
+    }
+
+    fn presets_section(&mut self, ui: &mut Ui, ctx: &Context) {
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "Presets");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.preset_name)
+                        .hint_text("Name")
+                        .char_limit(24)
+                        .desired_width(180.0),
+                );
+                let ok = !self.preset_name.trim().is_empty();
+                if theme::secondary(ui, "Save", ok).clicked() {
+                    let saved = self.saved(true);
+                    self.presets.put(&self.preset_name, saved);
+                    self.preset_name.clear();
+                }
+            });
+            let mut apply = None;
+            let mut delete = None;
+            for p in &self.presets.items {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&p.name).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::link(ui, "Delete").clicked() {
+                            delete = Some(p.name.clone());
+                        }
+                        if theme::link(ui, "Apply").clicked() {
+                            apply = Some(p.saved.clone());
+                        }
+                    });
+                });
+            }
+            if let Some(name) = delete {
+                self.presets.remove(&name);
+            }
+            if let Some(saved) = apply {
+                self.apply_saved(ctx, &saved, false);
+            }
+        });
+        ui.add_space(14.0);
+    }
+
+    fn history_section(&mut self, ui: &mut Ui, ctx: &Context) {
+        if self.history.items.is_empty() {
+            return;
+        }
+        ui.add_space(14.0);
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "History");
+            ui.add_space(4.0);
+            let mut remove = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
+                for item in &self.history.items {
+                    if !self.thumbs.contains_key(&item.id) {
+                        if let Ok(img) = image::open(self.history.thumb_file(item.id)) {
+                            let img = img.to_rgba8();
+                            let size = [img.width() as usize, img.height() as usize];
+                            let ci = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                            let t = ctx.load_texture(
+                                format!("history-{}", item.id),
+                                ci,
+                                TextureOptions::LINEAR,
+                            );
+                            self.thumbs.insert(item.id, t);
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(96.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let (rect, _) = ui.allocate_exact_size(vec2(96.0, 170.0), Sense::hover());
+                        let img = Rect::from_min_size(rect.min, vec2(96.0, 170.0));
+                        ui.painter()
+                            .rect_filled(img, CornerRadius::same(3), Color32::BLACK);
+                        if let Some(t) = self.thumbs.get(&item.id) {
+                            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                            ui.painter().image(t.id(), img, uv, Color32::WHITE);
+                        }
+                        ui.painter().rect_stroke(
+                            img,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0_f32, LINE_STRONG),
+                            StrokeKind::Inside,
+                        );
+                        let at = DateTime::from_timestamp(item.at, 0)
+                            .map(|t| t.with_timezone(&Local).format("%d %b %H:%M").to_string())
+                            .unwrap_or_default();
+                        let title: String = item.title.chars().take(14).collect();
+                        ui.label(RichText::new(title).color(TEXT).size(12.5));
+                        ui.label(RichText::new(at).color(MUTED).size(12.0));
+                        let text = |t: &str| {
+                            egui::Label::new(RichText::new(t).color(TEXT_2)).sense(Sense::click())
+                        };
+                        ui.add_space(4.0);
+                        let again = ui.add(text("Send again"));
+                        let gone = ui.add(text("Remove"));
+                        if again
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.resend = Some(item.id);
+                        }
+                        if gone
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            remove = Some(item.id);
+                        }
+                    });
+                }
+            });
+            if let Some(id) = remove {
+                self.history.remove(id);
+                self.thumbs.remove(&id);
+            }
+        });
+    }
+
     // ---- sending -------------------------------------------------------
 
     fn push_widget(&mut self, send: &dyn Fn(Cmd)) {
         let Some(canvas) = self.render() else { return };
+        self.pending_history = Some((self.title(), self.saved(false), canvas.rgba.clone()));
         self.sending = Some((0, 0));
         self.status = Status::None;
         send(Cmd::Upload {
@@ -893,13 +1128,16 @@ impl ScreenTab {
     }
 
     fn push_picture(&mut self, send: &dyn Fn(Cmd)) {
-        let Some(p) = &self.picture else { return };
-        let rgba: Vec<u8> = p.frames.iter().flatten().copied().collect();
+        let Some(p) = &mut self.picture else { return };
+        let rgba = p.all_frames();
+        let delays = p.delays.clone();
+        let first = rgba[..W_BYTES].to_vec();
+        self.pending_history = Some((self.title(), self.saved(false), first));
         self.sending = Some((0, 0));
         self.status = Status::None;
         send(Cmd::Upload {
             rgb565: rgba_to_rgb565(&rgba),
-            frame_delays: p.delays.clone(),
+            frame_delays: delays,
         });
     }
 
@@ -946,6 +1184,18 @@ impl ScreenTab {
 
     pub fn on_done(&mut self, result: Result<(), String>) {
         self.sending = None;
+        if let Some((title, saved, thumb)) = self.pending_history.take() {
+            if result.is_ok() {
+                let now = Local::now();
+                self.history.add(
+                    title,
+                    saved,
+                    &thumb,
+                    now.timestamp(),
+                    now.timestamp_millis() as u64,
+                );
+            }
+        }
         self.status = match result {
             Ok(()) => Status::Sent(Local::now()),
             Err(e) => Status::Error(e),
@@ -977,6 +1227,9 @@ impl ScreenTab {
             })
             .inner;
         self.right_height = right.rect.height();
+        if let Some(id) = self.resend.take() {
+            self.resend_item(&ctx, id, send);
+        }
         self.paint_preview(ui, left_x, top, &ctx, send);
     }
 
@@ -1003,10 +1256,10 @@ impl ScreenTab {
         }
         if self.mode == Mode::Picture {
             if let Some(p) = &self.picture {
-                if p.frames.len() > 1 {
+                if p.len() > 1 {
                     let delay = Duration::from_millis((p.delays[self.frame] as u64).max(40));
                     if now.duration_since(self.frame_at) >= delay {
-                        self.frame = (self.frame + 1) % p.frames.len();
+                        self.frame = (self.frame + 1) % p.len();
                         self.frame_at = now;
                         self.dirty = true;
                     }
@@ -1039,7 +1292,10 @@ impl ScreenTab {
         }
         self.dirty = false;
         let rgba = match self.mode {
-            Mode::Picture => self.picture.as_ref().map(|p| p.frames[self.frame].clone()),
+            Mode::Picture => {
+                let i = self.frame;
+                self.picture.as_mut().map(|p| p.frame(i).to_vec())
+            }
             _ => self.render().map(|c| c.rgba),
         };
         let rgba = rgba.unwrap_or_else(|| [0u8, 0, 0, 255].repeat(SCREEN_WIDTH * SCREEN_HEIGHT));
@@ -1130,6 +1386,7 @@ impl ScreenTab {
             }
         });
         ui.add_space(14.0);
+        self.presets_section(ui, ctx);
 
         match self.mode {
             Mode::Text => self.text_section(ui),
@@ -1145,6 +1402,7 @@ impl ScreenTab {
         if self.mode != Mode::Picture {
             self.colours_section(ui);
         }
+        self.history_section(ui, ctx);
         ui.add_space(20.0);
     }
 
@@ -1388,14 +1646,15 @@ impl ScreenTab {
                     self.pick_file(ctx);
                 }
                 if let Some(p) = &self.picture {
-                    let frames = if p.frames.len() > 1 {
-                        format!(", {} frames", p.frames.len())
+                    let frames = if p.len() > 1 {
+                        format!(", {} frames", p.len())
                     } else {
                         String::new()
                     };
                     ui.label(RichText::new(format!("{}{frames}", p.name)).color(TEXT_2));
                 }
             });
+            self.edit_controls(ui);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Or paste a path:").color(MUTED));
                 let r = ui.add(
@@ -1412,6 +1671,48 @@ impl ScreenTab {
                 }
             });
         });
+    }
+
+    /// Zoom, position, turn and tone for the loaded picture.
+    fn edit_controls(&mut self, ui: &mut Ui) {
+        let Some(p) = &mut self.picture else { return };
+        let mut e = p.edit;
+        ui.add_space(8.0);
+        let pct = |v: f32| format!("{v:+.0}");
+        theme::slider(ui, "Zoom", &mut e.zoom, 1.0..=4.0, &|v| format!("{v:.1}×"));
+        theme::slider(ui, "Left, right", &mut e.pan_x, -1.0..=1.0, &|_| {
+            String::new()
+        });
+        theme::slider(ui, "Up, down", &mut e.pan_y, -1.0..=1.0, &|_| String::new());
+        let (mut b, mut c) = (e.brightness as f32, e.contrast as f32);
+        theme::slider(ui, "Brightness", &mut b, -100.0..=100.0, &pct);
+        theme::slider(ui, "Contrast", &mut c, -100.0..=100.0, &pct);
+        (e.brightness, e.contrast) = (b.round() as i32, c.round() as i32);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(92.0, 22.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_size(vec2(92.0, 22.0));
+                    ui.label(RichText::new("Rotate").color(MUTED))
+                },
+            );
+            if theme::secondary(ui, "Left", true).clicked() {
+                e.turns = (e.turns + 3) % 4;
+            }
+            if theme::secondary(ui, "Right", true).clicked() {
+                e.turns = (e.turns + 1) % 4;
+            }
+            if theme::secondary(ui, "Reset", e != picture::Edit::default()).clicked() {
+                e = picture::Edit::default();
+            }
+        });
+        if e != p.edit {
+            p.set_edit(e);
+            self.dirty = true;
+        }
+        ui.add_space(6.0);
     }
 
     fn colours_section(&mut self, ui: &mut Ui) {
@@ -1588,6 +1889,9 @@ impl ScreenTab {
             {
                 self.keeping = job;
                 self.status = Status::None;
+                if let Some(c) = self.render() {
+                    self.pending_history = Some((self.title(), self.saved(false), c.rgba));
+                }
             }
             if running {
                 let secs = every.as_secs();
@@ -1740,7 +2044,8 @@ mod tests {
     #[test]
     fn settings_survive_a_restart() {
         let ctx = Context::default();
-        let mut a = ScreenTab::new();
+        let dir = std::env::temp_dir().join(format!("nd75-tab-{}", std::process::id()));
+        let mut a = ScreenTab::with_dir(dir.clone());
         a.mode = Mode::Timer;
         a.theme = 5;
         a.inverted = true;
@@ -1759,7 +2064,7 @@ mod tests {
         a.x.coin = "solana".into();
         a.x.timer_kind = info::TimerKind::Pomodoro;
         let json = a.settings_json();
-        let mut b = ScreenTab::new();
+        let mut b = ScreenTab::with_dir(dir.clone());
         b.restore(&ctx, &json);
         assert!(b.mode == Mode::Timer);
         assert_eq!((b.theme, b.inverted, b.use_custom), (5, true, true));
@@ -1777,6 +2082,72 @@ mod tests {
         }
         b.restore(&ctx, "not json");
         assert!(b.mode == Mode::Load);
+    }
+
+    #[test]
+    fn sends_are_filed_and_can_be_sent_again() {
+        let ctx = Context::default();
+        let dir = std::env::temp_dir().join(format!("nd75-tab-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = ScreenTab::with_dir(dir.clone());
+        let sent = std::cell::RefCell::new(0);
+        let send = |c: Cmd| {
+            if matches!(c, Cmd::Upload { .. }) {
+                *sent.borrow_mut() += 1;
+            }
+        };
+        a.mode = Mode::Text;
+        a.text = "HELLO".into();
+        a.push_widget(&send);
+        // Nothing is filed until the keyboard has it.
+        assert!(a.history.items.is_empty());
+        a.on_done(Err("busy".into()));
+        assert!(a.history.items.is_empty());
+        a.push_widget(&send);
+        a.on_done(Ok(()));
+        a.mode = Mode::Clock;
+        a.text = "OTHER".into();
+        a.push_widget(&send);
+        a.on_done(Ok(()));
+        assert_eq!(a.history.items.len(), 2);
+        assert_eq!(a.history.items[1].title, "HELLO");
+        assert_eq!(*sent.borrow(), 3);
+        // Sending the first again restores its settings and uploads.
+        let id = a.history.items[1].id;
+        a.resend_item(&ctx, id, &send);
+        assert!(a.mode == Mode::Text);
+        assert_eq!(a.text, "HELLO");
+        assert_eq!(*sent.borrow(), 4);
+        // A fresh start sees the same history.
+        let b = ScreenTab::with_dir(dir.clone());
+        assert_eq!(b.history.items.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presets_fill_the_controls() {
+        let ctx = Context::default();
+        let dir = std::env::temp_dir().join(format!("nd75-tab-pre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = ScreenTab::with_dir(dir.clone());
+        a.mode = Mode::Timer;
+        a.theme = 4;
+        a.x.timer_minutes = 50;
+        a.x.timer_started = Some(5);
+        let saved = a.saved(true);
+        a.presets.put("Focus", saved);
+        a.mode = Mode::Clock;
+        a.theme = 0;
+        a.x.timer_minutes = 25;
+        let preset = a.presets.items[0].saved.clone();
+        a.apply_saved(&ctx, &preset, false);
+        assert!(a.mode == Mode::Timer);
+        assert_eq!((a.theme, a.x.timer_minutes), (4, 50));
+        // A preset never carries a running timer.
+        assert_eq!(a.x.timer_started, None);
+        let b = ScreenTab::with_dir(dir.clone());
+        assert_eq!(b.presets.items[0].name, "Focus");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
