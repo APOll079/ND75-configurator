@@ -2,12 +2,13 @@
 use crate::commands::{op, read_keymap_op, write_keymap_op, KEYMAP_PACKET_COUNT};
 use crate::keymap::Layer9;
 use crate::packet::{
-    apply_terminator, begin_tx_packet, begin_tx_rgb_packet, command_packet_param, end_packet,
+    apply_terminator, begin_tx_packet, begin_tx_rgb_packet, command_packet, command_packet_param, end_packet,
     end_packet_param, is_ack,
 };
 use crate::rgb::{encode_rgb_state, RgbState};
+use crate::settings_page::{debounce_preset, with_debounce};
 use crate::tft::{chunk_image, tft_begin_packet};
-use crate::{Error, Layer, Result, Transport};
+use crate::{Error, Layer, Packet, Result, Transport};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -51,6 +52,71 @@ impl Nd75Device {
             version,
             raw: payload.to_vec(),
         })
+    }
+
+    /// Battery bucket 0..=5 (`04 F6`, the ACK's `[4]`). `None` if the keyboard
+    /// didn't ACK. Sends nothing else: no begin, no END.
+    pub fn battery_level(&mut self) -> Result<Option<u8>> {
+        self.control
+            .send_feature(&command_packet(op::READ_BATTERY))?;
+        ms(STEP_MS);
+        let r = self.control.receive_feature()?;
+        Ok((is_ack(&r) && r[4] <= 5).then_some(r[4]))
+    }
+
+    /// The 64-byte settings page: `04 18`, `04 16` `[8]=1`, ACK, one packet, `04 02`.
+    pub fn read_settings_page(&mut self) -> Result<Packet> {
+        self.begin_transaction()?;
+        ms(STEP_MS);
+        self.control
+            .send_feature(&command_packet_param(op::READ_SETTINGS, 1))?;
+        ms(LONG_MS / 2);
+        if !is_ack(&self.control.receive_feature()?) {
+            let _ = self.end_transaction();
+            return Err(Error::NoAck("the settings read"));
+        }
+        ms(KEYMAP_PACKET_MS);
+        let page = self.control.receive_feature()?;
+        self.end_transaction()?;
+        Ok(page)
+    }
+
+    /// `04 18`, `04 17` `[8]=1`, ACK, the page, `04 02`. The keyboard erases the
+    /// page when it ACKs, so only call this with a page from `with_debounce`.
+    pub fn write_settings_page(&mut self, page: &Packet) -> Result<()> {
+        self.begin_transaction()?;
+        ms(STEP_MS);
+        self.control
+            .send_feature(&command_packet_param(op::WRITE_SETTINGS, 1))?;
+        ms(STEP_MS);
+        if !is_ack(&self.control.receive_feature()?) {
+            let _ = self.end_transaction();
+            return Err(Error::NoAck("the settings write"));
+        }
+        ms(STEP_MS);
+        self.control.send_feature(page)?;
+        ms(LONG_MS);
+        self.end_transaction()
+    }
+
+    /// Read the key debounce preset (1..=5).
+    pub fn debounce(&mut self) -> Result<u8> {
+        Ok(debounce_preset(&self.read_settings_page()?))
+    }
+
+    /// Read, change only the debounce byte, write, read again and compare.
+    /// Returns the preset read back.
+    pub fn set_debounce(&mut self, preset: u8) -> Result<u8> {
+        let current = self.read_settings_page()?;
+        let target = with_debounce(&current, preset)?;
+        self.write_settings_page(&target)?;
+        let after = self.read_settings_page()?;
+        if after != target {
+            return Err(Error::Unexpected(
+                "the keyboard's settings differ from what was written".into(),
+            ));
+        }
+        Ok(debounce_preset(&after))
     }
 
     pub fn read_keymap_raw(&mut self, layer: Layer) -> Result<Layer9> {

@@ -12,6 +12,7 @@
 //! real keyboard).
 use crate::commands::{op, KEYMAP_PACKET_COUNT, MAX_KEY_SLOTS};
 use crate::keymap::Layer9;
+use crate::settings_page::factory_settings_page;
 use crate::packet::{ack_packet, apply_terminator, empty_packet};
 use crate::{Layer, Packet, Result, Transport};
 use std::collections::VecDeque;
@@ -40,6 +41,11 @@ pub struct FakeState {
     pub screen_chunks: Vec<Vec<u8>>,
     /// Firmware version bytes: `[8]` = minor, `[9]` = major (12 -> "V12").
     pub version: u8,
+    /// Battery bucket answered to 0xF6.
+    pub battery: u8,
+    /// The 1-packet settings page (0x16/0x17).
+    pub settings: Packet,
+    pub settings_writes: usize,
     responses: VecDeque<Packet>,
     screen_inputs: VecDeque<Vec<u8>>,
     payload: Option<Payload>,
@@ -51,6 +57,7 @@ enum PayloadKind {
     Rgb,
     Config,
     Macros,
+    Settings,
 }
 
 struct Payload {
@@ -187,6 +194,9 @@ impl FakeState {
             macros: Vec::new(),
             screen_chunks: Vec::new(),
             version: 12,
+            battery: 4,
+            settings: factory_settings_page(),
+            settings_writes: 0,
             responses: VecDeque::new(),
             screen_inputs: VecDeque::new(),
             payload: None,
@@ -251,6 +261,19 @@ impl FakeState {
                 self.responses.push_back(ack_packet());
                 self.expect(PayloadKind::Config, 1);
             }
+            op::READ_BATTERY => {
+                let mut p = ack_packet();
+                p[4] = self.battery;
+                self.responses.push_back(p);
+            }
+            op::READ_SETTINGS => {
+                self.responses.push_back(ack_packet());
+                self.responses.push_back(self.settings);
+            }
+            op::WRITE_SETTINGS => {
+                self.responses.push_back(ack_packet());
+                self.expect(PayloadKind::Settings, 1);
+            }
             op::WRITE_MACROS => {
                 self.responses.push_back(ack_packet());
                 self.expect(PayloadKind::Macros, data[8] as usize);
@@ -294,6 +317,10 @@ impl FakeState {
             PayloadKind::Rgb => self.last_rgb = pl.packets.first().copied(),
             PayloadKind::Config => self.configs.extend(pl.packets),
             PayloadKind::Macros => self.macros = pl.packets,
+            PayloadKind::Settings => {
+                self.settings = pl.packets[0];
+                self.settings_writes += 1;
+            }
         }
     }
 }
