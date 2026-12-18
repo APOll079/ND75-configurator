@@ -6,14 +6,15 @@ use crate::theme::{self, medium, semibold, MUTED, TEXT_2};
 use crate::worker::{Change, Cmd, Source, Written};
 use eframe::egui::{self, Align2, RichText, ScrollArea, Ui, Vec2};
 use nd75_data::catalog::{
-    build_catalog, with_modifiers, CatalogEntry, CatalogGroup, COMBO_MODIFIERS,
+    build_catalog, entry_matches, with_modifiers, CatalogEntry, CatalogGroup, COMBO_MODIFIERS,
 };
 use nd75_data::fn_defaults::{fn_default, is_fn_locked};
 use nd75_data::labels::{binding_label, is_unbound};
 use nd75_data::layout::{LayoutDef, PhysicalKey, FN_SLOT};
 use nd75_data::legends::{printed_legend, LegendSet};
 use nd75_protocol::keymap::{
-    changed_slots, decode_keymap, encode_binding, raw_layer_problems, read_slot_bytes, Layer9,
+    changed_slots, decode_keymap, encode_binding, patch_slot, raw_layer_problems, read_slot_bytes,
+    Layer9,
 };
 use nd75_protocol::macros::RunMode;
 use nd75_protocol::{KeyBinding, KeyPage, Layer};
@@ -82,6 +83,11 @@ enum Pending {
     Reset {
         patches: Vec<(usize, [u8; 4], [u8; 4])>,
     },
+    /// Two keys trade places: (slot, now, new) for each.
+    Swap {
+        layer: Layer,
+        patches: Vec<(usize, [u8; 4], [u8; 4])>,
+    },
     /// Write a saved config, one layer at a time (base first, then Fn).
     Load {
         file: String,
@@ -89,13 +95,18 @@ enum Pending {
         target: Box<Layer9>,
         changed: usize,
         next: Option<(Box<Layer9>, usize)>,
+        /// Keys an import left as they are, with the reason.
+        skipped: Vec<String>,
+        official: bool,
     },
 }
 
 impl Pending {
     fn layer(&self) -> Layer {
         match self {
-            Self::Change { layer, .. } | Self::Undo { layer, .. } => *layer,
+            Self::Change { layer, .. } | Self::Undo { layer, .. } | Self::Swap { layer, .. } => {
+                *layer
+            }
             Self::Reset { .. } => Layer::Base,
             Self::Load { layer, .. } => *layer,
         }
@@ -104,7 +115,7 @@ impl Pending {
         match self {
             Self::Change { slot, .. } => Some(*slot),
             Self::Undo { slot, .. } => *slot,
-            Self::Reset { .. } | Self::Load { .. } => None,
+            Self::Reset { .. } | Self::Swap { .. } | Self::Load { .. } => None,
         }
     }
 }
@@ -141,6 +152,8 @@ pub struct KeymapTab {
     file_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     /// Send the pending Load's next layer without asking again.
     load_next: bool,
+    /// The file being picked is an official profile, not one of our configs.
+    official_next: bool,
 }
 
 pub fn layer_name(l: Layer) -> &'static str {
@@ -190,6 +203,7 @@ impl KeymapTab {
             config_note: None,
             file_rx: None,
             load_next: false,
+            official_next: false,
         }
     }
 
@@ -240,12 +254,15 @@ impl KeymapTab {
                 self.undo = match &p {
                     Pending::Change { layer, slot, .. } => Some((*layer, Some(*slot), w.before)),
                     Pending::Reset { .. } => Some((Layer::Base, None, w.before)),
+                    Pending::Swap { layer, .. } => Some((*layer, None, w.before)),
                     Pending::Undo { .. } | Pending::Load { .. } => None,
                 };
                 if mismatch.is_empty() {
                     if let Pending::Load {
                         file,
                         next: Some((target, changed)),
+                        skipped,
+                        official,
                         ..
                     } = &p
                     {
@@ -255,6 +272,8 @@ impl KeymapTab {
                             target: target.clone(),
                             changed: *changed,
                             next: None,
+                            skipped: skipped.clone(),
+                            official: *official,
                         });
                         self.load_next = true;
                         return;
@@ -282,6 +301,12 @@ impl KeymapTab {
                             "{} layer restored to how it was before the last change. Checked by reading it back.",
                             layer_name(*layer)
                         ),
+                        Pending::Swap { layer, patches } => format!(
+                            "{} layer: {} and {} swapped. Checked by reading it back.",
+                            layer_name(*layer),
+                            self.key_name(layout, legends, patches[0].0),
+                            self.key_name(layout, legends, patches[1].0)
+                        ),
                         Pending::Reset { patches } => format!(
                             "Base layer reset: {} key{} back to stock. Checked by reading it back.",
                             patches.len(),
@@ -295,6 +320,50 @@ impl KeymapTab {
                 self.pending = None;
             }
         }
+    }
+
+    fn key_name(&self, layout: &LayoutDef, legends: LegendSet, slot: usize) -> String {
+        layout
+            .keys
+            .iter()
+            .find(|k| k.slot == slot)
+            .map(|k| printed_legend(k, legends).label)
+            .unwrap_or_else(|| format!("slot {slot}"))
+    }
+
+    /// A key was dragged onto another: ask before swapping them.
+    fn start_swap(&mut self, layout: &LayoutDef, a: usize, b: usize) {
+        if self.busy() || self.pending.is_some() {
+            return;
+        }
+        let ReadState::Ok(r) = &self.read else {
+            return;
+        };
+        self.selected = None;
+        self.picker = None;
+        self.config_note = None;
+        if !raw_layer_problems(r.raw(self.layer)).is_empty() {
+            self.write = WriteStatus::Error("Swapping is off: the layer read looks wrong.".into());
+            return;
+        }
+        match swap_patches(layout, self.layer, r.raw(self.layer), a, b) {
+            Some(patches) => {
+                self.write = WriteStatus::Idle;
+                self.pending = Some(Pending::Swap {
+                    layer: self.layer,
+                    patches,
+                });
+            }
+            None => {
+                self.write = WriteStatus::Ok("Those two keys already do the same thing.".into());
+                self.undo = None;
+            }
+        }
+    }
+
+    /// Whether a key may be dragged: not Fn, and not locked on the Fn layer.
+    fn can_swap(layer: Layer, slot: usize) -> bool {
+        slot != FN_SLOT && !(layer == Layer::Fn && is_fn_locked(slot))
     }
 
     fn open_picker(&mut self, slot: usize) {
@@ -342,7 +411,8 @@ impl KeymapTab {
         }
     }
 
-    fn pick_config(&mut self, ctx: &egui::Context) {
+    fn pick_config(&mut self, ctx: &egui::Context, official: bool) {
+        self.official_next = official;
         let (tx, rx) = std::sync::mpsc::channel();
         self.file_rx = Some(rx);
         let ctx = ctx.clone();
@@ -357,48 +427,79 @@ impl KeymapTab {
     }
 
     /// A file was picked: check it and ask before writing.
-    fn start_load(&mut self, path: &std::path::Path) {
-        let ReadState::Ok(r) = &self.read else {
-            return;
-        };
+    fn start_load(&mut self, path: &std::path::Path, layout: &LayoutDef) {
         let file = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.write = WriteStatus::Idle;
         self.config_note = None;
-        match crate::config_file::load(path) {
-            Err(e) => self.config_note = Some((false, format!("Couldn't load {file}: {e}"))),
-            Ok((base, fn_layer)) => {
-                let nb = changed_slots(&r.raw_base, &base).len();
-                let nf = changed_slots(&r.raw_fn, &fn_layer).len();
-                let fn_part = (nf > 0).then(|| (Box::new(fn_layer), nf));
-                self.picker = None;
-                self.pending = match (nb, fn_part) {
-                    (0, None) => {
-                        self.config_note = Some((
-                            true,
-                            format!("{file} matches the keyboard. Nothing to load."),
-                        ));
-                        None
-                    }
-                    (0, Some((target, changed))) => Some(Pending::Load {
-                        file,
-                        layer: Layer::Fn,
-                        target,
-                        changed,
-                        next: None,
-                    }),
-                    (_, next) => Some(Pending::Load {
-                        file,
-                        layer: Layer::Base,
-                        target: Box::new(base),
-                        changed: nb,
-                        next,
-                    }),
-                };
-            }
+        if !matches!(self.read, ReadState::Ok(_)) {
+            return;
         }
+        let official = std::mem::take(&mut self.official_next);
+        let loaded = if official {
+            crate::config_file::load_official(path)
+        } else {
+            crate::config_file::load(path)
+        };
+        match loaded {
+            Err(e) => self.config_note = Some((false, format!("Couldn't load {file}: {e}"))),
+            Ok((base, fn_layer)) if official => {
+                let ReadState::Ok(r) = &self.read else {
+                    return;
+                };
+                let (base, mut skipped) = official_target(layout, Layer::Base, &r.raw_base, &base);
+                let (fn_layer, more) = official_target(layout, Layer::Fn, &r.raw_fn, &fn_layer);
+                skipped.extend(more);
+                self.begin_load(file, base, fn_layer, skipped, true);
+            }
+            Ok((base, fn_layer)) => self.begin_load(file, base, fn_layer, Vec::new(), false),
+        }
+    }
+
+    fn begin_load(
+        &mut self,
+        file: String,
+        base: Layer9,
+        fn_layer: Layer9,
+        skipped: Vec<String>,
+        official: bool,
+    ) {
+        let ReadState::Ok(r) = &self.read else {
+            return;
+        };
+        let nb = changed_slots(&r.raw_base, &base).len();
+        let nf = changed_slots(&r.raw_fn, &fn_layer).len();
+        let fn_part = (nf > 0).then(|| (Box::new(fn_layer), nf));
+        self.picker = None;
+        self.pending = match (nb, fn_part) {
+            (0, None) => {
+                self.config_note = Some((
+                    true,
+                    format!("{file} matches the keyboard. Nothing to load."),
+                ));
+                None
+            }
+            (0, Some((target, changed))) => Some(Pending::Load {
+                file,
+                layer: Layer::Fn,
+                target,
+                changed,
+                next: None,
+                skipped,
+                official,
+            }),
+            (_, next) => Some(Pending::Load {
+                file,
+                layer: Layer::Base,
+                target: Box::new(base),
+                changed: nb,
+                next,
+                skipped,
+                official,
+            }),
+        };
     }
 
     fn save_config(&mut self) {
@@ -416,11 +517,14 @@ impl KeymapTab {
         let mut do_save = false;
         let mut do_reset = false;
         let mut do_load = false;
+        let mut do_official = false;
         if let Some(rx) = &self.file_rx {
             if let Ok(path) = rx.try_recv() {
                 self.file_rx = None;
                 if let Some(path) = path {
-                    self.start_load(&path);
+                    self.start_load(&path, layout);
+                } else {
+                    self.official_next = false;
                 }
             }
         }
@@ -441,7 +545,7 @@ impl KeymapTab {
         theme::page_header(
             ui,
             "Keymap",
-            "Click a key to change what it does. Each change is shown byte by byte before it's written.",
+            "Click a key to change it. Drag one onto another to swap.",
             |ui| {
                 if ok && theme::secondary(ui, "Reset base layer", !self.busy()).clicked() {
                     do_reset = true;
@@ -452,10 +556,24 @@ impl KeymapTab {
                 {
                     do_load = true;
                 }
+                if ok
+                    && theme::secondary(
+                        ui,
+                        "Import official profile",
+                        !self.busy() && self.file_rx.is_none(),
+                    )
+                    .clicked()
+                {
+                    do_official = true;
+                }
                 if ok && theme::secondary(ui, "Save config", true).clicked() {
                     do_save = true;
                 }
-                let label = if ok { "Read again" } else { "Read from keyboard" };
+                let label = if ok {
+                    "Read again"
+                } else {
+                    "Read from keyboard"
+                };
                 if theme::secondary(ui, label, !self.busy()).clicked() {
                     do_read = true;
                 }
@@ -470,8 +588,8 @@ impl KeymapTab {
         if do_reset {
             self.start_reset(layout);
         }
-        if do_load {
-            self.pick_config(ui.ctx());
+        if do_load || do_official {
+            self.pick_config(ui.ctx(), do_official);
         }
         ui.add_space(14.0);
 
@@ -556,7 +674,11 @@ impl KeymapTab {
             }
         }
 
-        let clicked = Keyboard {
+        let layer_now = self.layer;
+        let can_swap = move |slot: usize| Self::can_swap(layer_now, slot);
+        let swappable = (ok && !self.busy() && self.pending.is_none() && self.picker.is_none())
+            .then_some(&can_swap as &dyn Fn(usize) -> bool);
+        let (clicked, swapped) = Keyboard {
             layout,
             legends,
             selected: self.selected,
@@ -565,10 +687,14 @@ impl KeymapTab {
             fn_layer: self.layer == Layer::Fn,
             colors: None,
             clickable: true,
+            swappable,
         }
-        .show(ui);
+        .show_drag(ui);
         if let Some(slot) = clicked {
             self.open_key(slot, send);
+        }
+        if let Some((a, b)) = swapped {
+            self.start_swap(layout, a, b);
         }
 
         ui.add_space(8.0);
@@ -815,16 +941,37 @@ impl KeymapTab {
                 ui.add_space(4.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut pk.search)
-                        .hint_text("Search, e.g. F13, volume, ö")
+                        .hint_text("Search: esc, vol, play, F13")
                         .desired_width(f32::INFINITY),
                 );
+                // Ask until it sticks: the first frame of a modal can lose it.
                 if pk.focus {
-                    r.request_focus();
-                    pk.focus = false;
+                    if r.has_focus() {
+                        pk.focus = false;
+                    } else {
+                        r.request_focus();
+                        ui.ctx().request_repaint();
+                    }
                 }
                 ui.add_space(8.0);
-                let q = pk.search.trim().to_lowercase();
                 let mods = pk.mods;
+                let shown: Vec<(&CatalogGroup, Vec<&CatalogEntry>)> = groups
+                    .into_iter()
+                    .map(|g| {
+                        let es = g
+                            .entries
+                            .iter()
+                            .filter(|e| mods == 0 || e.combinable)
+                            .filter(|e| entry_matches(e, &pk.search))
+                            .collect::<Vec<_>>();
+                        (g, es)
+                    })
+                    .filter(|(_, es)| !es.is_empty())
+                    .collect();
+                let total: usize = shown.iter().map(|(_, es)| es.len()).sum();
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && total == 1 {
+                    picked = Some(with_modifiers(shown[0].1[0], mods));
+                }
                 let mod_prefix: String = COMBO_MODIFIERS
                     .iter()
                     .filter(|(_, b)| mods & b != 0)
@@ -833,22 +980,7 @@ impl KeymapTab {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let mut any = false;
-                        for g in groups {
-                            let entries: Vec<_> = g
-                                .entries
-                                .iter()
-                                .filter(|e| mods == 0 || e.combinable)
-                                .filter(|e| {
-                                    q.is_empty()
-                                        || e.label.to_lowercase().contains(&q)
-                                        || e.id.to_lowercase().contains(&q)
-                                })
-                                .collect();
-                            if entries.is_empty() {
-                                continue;
-                            }
-                            any = true;
+                        for (g, entries) in shown {
                             ui.add_space(6.0);
                             ui.label(RichText::new(g.name).font(medium(14.0)).color(MUTED));
                             if let Some(n) = g.note {
@@ -877,7 +1009,7 @@ impl KeymapTab {
                                 }
                             });
                         }
-                        if !any {
+                        if total == 0 {
                             ui.label(RichText::new("Nothing matches.").color(MUTED));
                         }
                     });
@@ -934,6 +1066,8 @@ impl KeymapTab {
                     Pending::Change { .. } => "Change this key?",
                     Pending::Undo { .. } => "Undo the last change?",
                     Pending::Reset { .. } => "Reset the base layer?",
+                    Pending::Swap { .. } => "Swap these keys?",
+                    Pending::Load { official: true, .. } => "Import this profile?",
                     Pending::Load { .. } => "Load this config?",
                 };
                 ui.label(RichText::new(title).font(semibold(20.0)));
@@ -951,7 +1085,7 @@ impl KeymapTab {
                     );
                 }
                 ui.add_space(12.0);
-                if let Pending::Load { file, layer, changed, next, .. } = &p {
+                if let Pending::Load { file, layer, changed, next, skipped, .. } = &p {
                     ui.label(RichText::new(file).color(TEXT_2));
                     ui.add_space(6.0);
                     let keys = |n: usize| format!("{n} key{}", if n == 1 { "" } else { "s" });
@@ -965,18 +1099,35 @@ impl KeymapTab {
                     for l in lines {
                         ui.label(l);
                     }
+                    if !skipped.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Left as they are:").color(MUTED));
+                        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                            for t in skipped {
+                                ui.label(RichText::new(t).size(13.5));
+                            }
+                        });
+                    }
                     ui.add_space(4.0);
                     ui.label(RichText::new("There's no Undo for a load. Save the current config first if you might want it back.").color(MUTED).size(13.5));
-                } else if let Pending::Reset { patches } = &p {
-                    ui.label(
-                        RichText::new(format!(
+                } else if let Some(patches) = match &p {
+                    Pending::Reset { patches } | Pending::Swap { patches, .. } => Some(patches),
+                    _ => None,
+                } {
+                    let text = if matches!(p, Pending::Swap { .. }) {
+                        format!(
+                            "These two keys trade places on the {} layer.",
+                            layer_name(p.layer()).to_lowercase()
+                        )
+                    } else {
+                        format!(
                             "{} key{} on the base layer {} back to stock. The Fn layer isn't touched.",
                             patches.len(),
                             if patches.len() == 1 { "" } else { "s" },
                             if patches.len() == 1 { "goes" } else { "go" }
-                        ))
-                        .color(TEXT_2),
-                    );
+                        )
+                    };
+                    ui.label(RichText::new(text).color(TEXT_2));
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                         egui::Grid::new("reset-grid").num_columns(3).spacing([20.0, 5.0]).show(ui, |ui| {
@@ -1075,7 +1226,7 @@ impl KeymapTab {
                 },
                 Pending::Undo { before, .. } => Change::Restore(before),
                 Pending::Load { target, .. } => Change::Restore(target),
-                Pending::Reset { patches } => {
+                Pending::Reset { patches } | Pending::Swap { patches, .. } => {
                     Change::Slots(patches.into_iter().map(|(s, _, new)| (s, new)).collect())
                 }
             };
@@ -1096,6 +1247,100 @@ fn default_bytes(b: &KeyBinding) -> [u8; 4] {
         return [0x02, 1 << (b.usage_low - 0xe0), 0, 0];
     }
     encode_binding(b)
+}
+
+/// (slot, bytes now, bytes after).
+type Patch = (usize, [u8; 4], [u8; 4]);
+
+/// Merge one layer of an official profile into what the keyboard has now.
+/// Only keys on this board that can be changed are taken, and only when
+/// their bytes are a kind this app knows (empty, keyboard, consumer, mouse
+/// button or wheel, macro). Everything else stays as it is on the keyboard.
+/// Returns the new layer and a line for each key left alone.
+fn official_target(
+    layout: &LayoutDef,
+    layer: Layer,
+    now: &Layer9,
+    profile: &Layer9,
+) -> (Layer9, Vec<String>) {
+    let lname = layer_name(layer);
+    let mut out = *now;
+    let mut skipped = Vec::new();
+    let mut taken = std::collections::HashSet::new();
+    for k in &layout.keys {
+        if !KeymapTab::can_swap(layer, k.slot) {
+            continue;
+        }
+        taken.insert(k.slot);
+        let b = read_slot_bytes(profile, k.slot);
+        let known = match b[0] {
+            0 => b == [0; 4],
+            1 => b[1] == 1 || b[1] == nd75_protocol::keycodes::MOUSE_WHEEL,
+            2 | 3 | 6 => true,
+            _ => false,
+        };
+        if known {
+            out = patch_slot(&out, k.slot, b);
+        } else {
+            skipped.push(format!(
+                "{lname}: {} ({}), kind {:02X} unknown",
+                k.label,
+                hex(b),
+                b[0]
+            ));
+        }
+    }
+    // Entries for keys this board doesn't have, or that can't be changed.
+    let other = (0..143)
+        .filter(|s| !taken.contains(s))
+        .filter(|s| read_slot_bytes(profile, *s) != read_slot_bytes(now, *s))
+        .filter(|s| read_slot_bytes(profile, *s) != [0; 4])
+        .count();
+    if other > 0 {
+        skipped.push(format!(
+            "{lname}: {other} entr{} for keys that can't be changed here",
+            if other == 1 { "y" } else { "ies" }
+        ));
+    }
+    (out, skipped)
+}
+
+/// What a swap writes: [(slot, now, new); 2]. On the base layer an empty slot
+/// (firmware default) counts as the key's stock binding, and a key that ends
+/// up with its own stock binding goes back to 00 00 00 00 like the official
+/// tool stores it. None when both keys already do the same thing.
+fn swap_patches(
+    layout: &LayoutDef,
+    layer: Layer,
+    raw: &Layer9,
+    a: usize,
+    b: usize,
+) -> Option<Vec<Patch>> {
+    let key = |slot| layout.keys.iter().find(|k| k.slot == slot);
+    let (ka, kb) = (key(a)?, key(b)?);
+    if a == b || a == FN_SLOT || b == FN_SLOT {
+        return None;
+    }
+    let (now_a, now_b) = (read_slot_bytes(raw, a), read_slot_bytes(raw, b));
+    let effective = |k: &PhysicalKey, now: [u8; 4]| {
+        if layer == Layer::Base && now == [0; 4] {
+            default_bytes(&k.default_base)
+        } else {
+            now
+        }
+    };
+    let (ea, eb) = (effective(ka, now_a), effective(kb, now_b));
+    if ea == eb {
+        return None;
+    }
+    let settle = |k: &PhysicalKey, bytes: [u8; 4]| {
+        if layer == Layer::Base && bytes == default_bytes(&k.default_base) {
+            [0; 4]
+        } else {
+            bytes
+        }
+    };
+    Some(vec![(a, now_a, settle(ka, eb)), (b, now_b, settle(kb, ea))])
 }
 
 /// Base-layer keys that differ from stock: (slot, now, stock). The Fn key is
@@ -1123,6 +1368,123 @@ mod tests {
 
     fn slot_of(l: &LayoutDef, label: &str) -> usize {
         l.keys.iter().find(|k| k.label == label).unwrap().slot
+    }
+
+    #[test]
+    fn official_import_takes_known_keys_and_lists_the_rest() {
+        let l = layout(Variant::Iso);
+        let (a, b, c) = (slot_of(&l, "A"), slot_of(&l, "B"), slot_of(&l, "C"));
+        let now = default_base_layer();
+        let mut prof = default_base_layer();
+        prof = patch_slot(&prof, a, [2, 0, 0x68, 0]); // F13
+        prof = patch_slot(&prof, b, [9, 1, 2, 3]); // a kind we don't know
+        prof = patch_slot(&prof, c, [1, 3, 0xff, 0]); // scroll up
+        prof = patch_slot(&prof, FN_SLOT, [2, 0, 0x04, 0]); // never taken
+        let (out, skipped) = official_target(&l, Layer::Base, &now, &prof);
+        assert_eq!(read_slot_bytes(&out, a), [2, 0, 0x68, 0]);
+        assert_eq!(read_slot_bytes(&out, c), [1, 3, 0xff, 0]);
+        assert_eq!(read_slot_bytes(&out, b), read_slot_bytes(&now, b));
+        assert_eq!(
+            read_slot_bytes(&out, FN_SLOT),
+            read_slot_bytes(&now, FN_SLOT)
+        );
+        assert_eq!(changed_slots(&now, &out), vec![a.min(c), a.max(c)]);
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(skipped[0].contains("B (09 01 02 03)"));
+        assert!(skipped[1].contains("1 entry"));
+    }
+
+    #[test]
+    fn official_import_of_the_keyboards_own_layers_changes_nothing() {
+        use nd75_protocol::fake::default_fn_layer;
+        for v in [Variant::Ansi, Variant::Iso] {
+            let l = layout(v);
+            let (b, f) = (default_base_layer(), default_fn_layer());
+            let (ob, sb) = official_target(&l, Layer::Base, &b, &b);
+            let (of, sf) = official_target(&l, Layer::Fn, &f, &f);
+            assert_eq!((ob, of), (b, f));
+            assert!(sb.is_empty() && sf.is_empty());
+        }
+    }
+
+    #[test]
+    fn official_import_leaves_locked_fn_keys_alone() {
+        use nd75_protocol::fake::default_fn_layer;
+        let l = layout(Variant::Iso);
+        let locked = l.keys.iter().find(|k| is_fn_locked(k.slot)).unwrap().slot;
+        let now = default_fn_layer();
+        let prof = patch_slot(&now, locked, [2, 0, 0x68, 0]);
+        let (out, skipped) = official_target(&l, Layer::Fn, &now, &prof);
+        assert_eq!(out, now);
+        assert_eq!(skipped.len(), 1);
+    }
+
+    fn apply(raw: &Layer9, patches: &[(usize, [u8; 4], [u8; 4])]) -> Layer9 {
+        patches
+            .iter()
+            .fold(*raw, |acc, (s, _, new)| patch_slot(&acc, *s, *new))
+    }
+
+    #[test]
+    fn swap_trades_two_slots_and_touches_nothing_else() {
+        for v in [Variant::Ansi, Variant::Iso] {
+            let l = layout(v);
+            let (a, b) = (slot_of(&l, "A"), slot_of(&l, "B"));
+            let raw = default_base_layer();
+            let (na, nb) = (read_slot_bytes(&raw, a), read_slot_bytes(&raw, b));
+            let p = swap_patches(&l, Layer::Base, &raw, a, b).unwrap();
+            assert_eq!(p.iter().map(|x| x.0).collect::<Vec<_>>(), vec![a, b]);
+            let after = apply(&raw, &p);
+            assert_eq!(read_slot_bytes(&after, a), nb);
+            assert_eq!(read_slot_bytes(&after, b), na);
+            assert_eq!(changed_slots(&raw, &after), vec![a.min(b), a.max(b)]);
+            // Swapping again puts both back to stock, stored as empty.
+            let p2 = swap_patches(&l, Layer::Base, &after, a, b).unwrap();
+            assert!(p2.iter().all(|x| x.2 == [0; 4]));
+        }
+    }
+
+    #[test]
+    fn swap_treats_empty_slots_as_stock_and_settles_back_to_empty() {
+        let l = layout(Variant::Iso);
+        let (a, b) = (slot_of(&l, "A"), slot_of(&l, "B"));
+        let raw = patch_slot(&patch_slot(&default_base_layer(), a, [0; 4]), b, [0; 4]);
+        let p = swap_patches(&l, Layer::Base, &raw, a, b).unwrap();
+        assert_eq!(p[0].2, [2, 0, 0x05, 0]); // A now sends B
+        assert_eq!(p[1].2, [2, 0, 0x04, 0]);
+        // A empty, B remapped to A's stock: the swap leaves A as B was and B empty.
+        let raw = patch_slot(
+            &patch_slot(&default_base_layer(), a, [0; 4]),
+            b,
+            [2, 0, 0x04, 0],
+        );
+        assert!(swap_patches(&l, Layer::Base, &raw, a, b).is_none());
+        let raw = patch_slot(&default_base_layer(), b, [2, 0, 0x68, 0]);
+        let p = swap_patches(&l, Layer::Base, &raw, a, b).unwrap();
+        assert_eq!(p[0].2, [2, 0, 0x68, 0]);
+        assert_eq!(p[1].2, [2, 0, 0x04, 0]);
+    }
+
+    #[test]
+    fn swap_on_the_fn_layer_swaps_raw_bytes() {
+        let l = layout(Variant::Ansi);
+        let (a, b) = (slot_of(&l, "A"), slot_of(&l, "B"));
+        let raw = patch_slot(&nd75_protocol::fake::default_fn_layer(), a, [3, 0xe9, 0, 0]);
+        let p = swap_patches(&l, Layer::Fn, &raw, a, b).unwrap();
+        let after = apply(&raw, &p);
+        assert_eq!(read_slot_bytes(&after, b), [3, 0xe9, 0, 0]);
+        assert_eq!(read_slot_bytes(&after, a), read_slot_bytes(&raw, b));
+    }
+
+    #[test]
+    fn swap_refuses_fn_same_and_unknown_slots() {
+        let l = layout(Variant::Iso);
+        let a = slot_of(&l, "A");
+        let raw = default_base_layer();
+        assert!(swap_patches(&l, Layer::Base, &raw, a, FN_SLOT).is_none());
+        assert!(swap_patches(&l, Layer::Base, &raw, a, a).is_none());
+        assert!(swap_patches(&l, Layer::Base, &raw, a, 143).is_none());
+        assert!(!KeymapTab::can_swap(Layer::Base, FN_SLOT));
     }
 
     #[test]

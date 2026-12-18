@@ -117,6 +117,7 @@ impl LightingTab {
             fn_layer: false,
             colors: colors.as_ref(),
             clickable: false,
+            swappable: None,
         }
         .show(ui);
         ui.add_space(16.0);
