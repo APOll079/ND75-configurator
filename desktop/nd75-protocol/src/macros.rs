@@ -17,6 +17,9 @@ use crate::Packet;
 /// Where macro data starts, after the offset table.
 const DATA_START: usize = 400;
 const MIN_PACKETS: usize = 7;
+/// Most packets in one write, terminator included. The firmware stores packet
+/// n at 0xA000 + 64n; a 49th would land on the Fn keymap page (0xAC00).
+pub const MAX_PACKETS: usize = 48;
 /// The official recorder stops at 60 steps.
 pub const MAX_STEPS: usize = 60;
 /// Room in the offset table.
@@ -110,6 +113,8 @@ pub enum MacroError {
     TooManyMacros,
     /// Macro index; counts events after long delays are split.
     TooManySteps(usize),
+    /// All macros together don't fit the keyboard's macro memory.
+    TooMuchData,
 }
 
 impl std::fmt::Display for MacroError {
@@ -119,6 +124,7 @@ impl std::fmt::Display for MacroError {
             MacroError::TooManySteps(i) => {
                 write!(f, "macro {} has more than {MAX_STEPS} steps", i + 1)
             }
+            MacroError::TooMuchData => write!(f, "the macros don't fit; remove some steps"),
         }
     }
 }
@@ -137,6 +143,9 @@ pub fn encode_macros(macros: &[Vec<MacroStep>]) -> Result<Vec<Packet>, MacroErro
         .collect();
     let data_len: usize = macros.iter().map(|m| 8 + 8 * m.len()).sum();
     let packets = (DATA_START + data_len).div_ceil(64).max(MIN_PACKETS);
+    if packets + 1 > MAX_PACKETS {
+        return Err(MacroError::TooMuchData);
+    }
     let mut bytes = vec![0u8; packets * 64];
 
     let mut offset = DATA_START;
@@ -318,5 +327,27 @@ mod tests {
         );
         assert!(encode_macros(&vec![vec![]; MAX_MACROS + 1]).is_err());
         assert_eq!(encode_macros(&[]).unwrap().len(), MIN_PACKETS + 1);
+    }
+
+    #[test]
+    fn never_more_than_48_packets() {
+        let full: Vec<MacroStep> = (0..MAX_STEPS)
+            .map(|i| MacroStep {
+                usage: 0x04,
+                down: i % 2 == 0,
+                delay: 1,
+            })
+            .collect();
+        let mut list = Vec::new();
+        loop {
+            list.push(full.clone());
+            match encode_macros(&list) {
+                Ok(p) => assert!(p.len() <= MAX_PACKETS),
+                Err(e) => {
+                    assert_eq!(e, MacroError::TooMuchData);
+                    break;
+                }
+            }
+        }
     }
 }
