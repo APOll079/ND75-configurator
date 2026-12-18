@@ -54,6 +54,7 @@ struct App {
     settings: settings::SettingsTab,
     screen: screen::ScreenTab,
     want_fake: bool,
+    battery: Option<u8>,
 }
 
 const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x00, 0x8b, 0x77);
@@ -119,6 +120,7 @@ impl App {
             settings: settings::SettingsTab::new(),
             screen,
             want_fake,
+            battery: None,
         }
     }
 
@@ -127,11 +129,15 @@ impl App {
             match e {
                 Event::Connected { firmware, fake } => {
                     self.conn = Conn::Connected { firmware, fake };
+                    self.battery = None;
                     self.keymap = keymap::KeymapTab::new();
                     self.screen.forget_kept();
                 }
                 Event::ConnectFailed(m) => self.conn = Conn::Failed(m),
+                Event::Battery(b) => self.battery = b,
+                Event::Debounce { wrote, result } => self.settings.on_debounce(wrote, result),
                 Event::Disconnected => {
+                    self.battery = None;
                     self.conn = Conn::Disconnected;
                     self.screen.forget_kept();
                 }
@@ -183,6 +189,13 @@ impl App {
                     format!("Connected by USB \u{b7} firmware {firmware}")
                 };
                 ui.label(RichText::new(t).color(dim).size(13.5));
+                if let Some(b) = self.battery {
+                    ui.label(
+                        RichText::new(format!("Battery {b}/5"))
+                            .color(dim)
+                            .size(13.5),
+                    );
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let r = ui
