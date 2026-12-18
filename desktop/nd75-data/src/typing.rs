@@ -72,13 +72,30 @@ fn usages(set: LegendSet) -> Vec<u8> {
     v
 }
 
-/// AltGr characters that aren't printed on the caps.
+/// AltGr characters that aren't printed on the caps (positions from the
+/// Linux xkb layouts).
 fn extras(set: LegendSet) -> &'static [(char, u8)] {
     match set {
         LegendSet::German => &[('@', 0x14), ('€', 0x08)],
-        LegendSet::French => &[('€', 0x08)],
+        LegendSet::French | LegendSet::Norwegian | LegendSet::Danish | LegendSet::Finnish => {
+            &[('€', 0x08)]
+        }
         _ => &[],
     }
+}
+
+/// Printed AltGr legends that Linux types differently (xkb gives ½ or ‰ on
+/// AltGr+5 and | on AltGr+`), so text never uses them.
+fn printed_only(set: LegendSet, usage: u8, c: char) -> bool {
+    matches!(
+        (set, usage, c),
+        (LegendSet::Uk, 0x35, '¦')
+            | (
+                LegendSet::Norwegian | LegendSet::Danish | LegendSet::Finnish,
+                0x22,
+                '€'
+            )
+    )
 }
 
 fn table(set: LegendSet) -> HashMap<char, Press> {
@@ -137,7 +154,9 @@ fn table(set: LegendSet) -> HashMap<char, Press> {
     }
     for (u, _, _, a) in &keys {
         if let Some(c) = a {
-            add(*c, *u, false, true);
+            if !printed_only(set, *u, *c) {
+                add(*c, *u, false, true);
+            }
         }
     }
     for (c, u) in extras(set) {
@@ -329,5 +348,16 @@ mod tests {
                 assert!(t.skipped.is_empty(), "{set:?} {:?}", t.skipped);
             }
         }
+    }
+
+    #[test]
+    fn euro_uses_altgr_e_where_linux_has_it_there() {
+        for set in [LegendSet::Norwegian, LegendSet::Danish, LegendSet::Finnish] {
+            let t = text_to_steps("€", set);
+            assert!(t.skipped.is_empty(), "{set:?}");
+            assert!(seq(&t).contains(&(0x08, true)), "{set:?}");
+            assert!(!seq(&t).contains(&(0x22, true)), "{set:?}");
+        }
+        assert!(text_to_steps("¦", LegendSet::Uk).skipped.contains(&'¦'));
     }
 }
