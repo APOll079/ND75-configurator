@@ -8,7 +8,7 @@ session) picks this up next. Read this first, then `README.md` and
 
 ## 1. What this is
 
-A native Linux desktop app (Rust, egui) that configures the **Chilkey ND75**
+A native desktop app (Rust, egui; Linux first, builds on Windows and macOS too, see §6) that configures the **Chilkey ND75**
 keyboard over USB, replacing Chilkey's web configurator
 (nd75.chilkey.com / nd75.ndnhkey.com). Supports both the **ISO** and **ANSI**
 boards; the owner has the **ISO** board with **Swedish** legends and uses
@@ -136,12 +136,14 @@ desktop/
     udev_install.rs          one-click udev rule install via pkexec
     theme.rs                 colours, fonts (IBM Plex), buttons, panels
     background.rs            `nd75 --background` helper (screen updates
-                             after the window closes)
+                             after the window closes); unix + Windows
+    paths.rs                 data_dir()/state_dir() via `directories`
     screen/mod.rs            Screen tab, Job, custom colours
     screen/{widgets,raster,themes,weather,picture}.rs
     screen/info.rs, live.rs  system/other widget screens and their refresh
-    screen/sources.rs        /proc, /sys, hwmon, playerctl, hyprctl, .ics,
-                             Maildir, CoinGecko readers
+    screen/sources.rs        /proc, /sys, hwmon (Linux) or `sysinfo` (other
+                             OSes), playerctl, hyprctl, .ics, Maildir,
+                             CoinGecko readers
     screen/store.rs          history (last 20 sends) and presets
 docs/ND75_PROTOCOL_SPEC.md   protocol reference (updated with our findings)
 docs/FIRMWARE_NOTES.md       what the firmware itself does, per opcode
@@ -150,7 +152,8 @@ docs/HANDOFF.md              this file
 .github/workflows/release.yml   tag v* -> build + tarball -> GitHub Release
 ```
 
-Persistence (eframe storage, `$XDG_DATA_HOME/nd75/`): keys `layout`,
+Persistence (eframe storage; `paths::data_dir()` = `$XDG_DATA_HOME/nd75/` on
+Linux, the OS's own app-data folder on Windows/macOS): keys `layout`,
 `legends`, `case`, `screen-colours`, `screen` (selected mode, theme and all Screen options as JSON), `tab`, `macros`.
 Screen history (last 20 sends, with thumbnails and copies of pictures) and presets are files in
 `$XDG_DATA_HOME/nd75/history/` and `presets.json`.
@@ -206,10 +209,13 @@ keyboard.
   field, so typing doesn't trigger a fetch per keystroke. No job exists until
   a lookup succeeded.
 - **Background helper** (`nd75 --background`): started in `on_exit` when a
-  job exists (not in fake mode). State in `$XDG_STATE_HOME/nd75/`
-  (`background.json` job, `background.pid`). Detached with `setsid`. The app
-  on start calls `stop_running()` (checks `/proc/<pid>/cmdline`, SIGTERM,
-  waits ≤3 s), then `resume(job)`, then `clear_job()`. Helper exits when the
+  job exists (not in fake mode). State in `paths::state_dir()`
+  (`$XDG_STATE_HOME/nd75/` on Linux; `background.json` job, `background.pid`).
+  Unix: detached with `setsid`; `stop_running()` checks `/proc/<pid>/cmdline`
+  (Linux only), signal 0, SIGTERM, waits ≤3 s. Windows: spawned with
+  `DETACHED_PROCESS|CREATE_NO_WINDOW`, liveness via `OpenProcess`, stopped
+  with `taskkill /F` (compiles clean, **never run on Windows**). The app
+  on start calls `stop_running()`, then `resume(job)`, then `clear_job()`. Helper exits when the
   job file disappears; single instance via pid file. Retries USB every 20 s.
   Works on the owner's Hyprland setup.
 - Only one process can drive the keyboard at a time: the app or the helper.
@@ -274,14 +280,21 @@ keyboard.
    multi-select with Shift/Ctrl) weren't observed in testing, only coded.
 6. playerctl, hyprctl, hwmon and the CoinGecko price were never seen live
    (parsers tested on samples).
-7. Lighting tab doesn't read the current effect (0x12) from the keyboard;
-   per-key colours are read (0x22) when entering Per key mode.
-8. Release packaging (`.github/workflows/release.yml`, tag `v*`) was dry-run
-   locally and produces a correct tarball, but no tag has been pushed yet,
-   so no GitHub Release exists.
-9. Bluetooth / 2.4 GHz: USB only. The radio is a separate module; no HID
+7. The Lighting tab reads the keyboard's current state (0x12) on connect and
+   when first shown, unless a control was already changed (fake only; the
+   real-board read matched the dump). Per-key colours are read (0x22) when
+   entering Per key mode.
+8. Release packaging (`.github/workflows/release.yml`, tag `v*`) builds a
+   Linux x86_64 tarball only. Windows/macOS binaries are not published.
+9. Windows/macOS: Ubuntu and Windows CI (fmt/clippy/test) pass; the macOS CI
+   job (non-blocking in `ci.yml`) has never run because GitHub never gave it
+   a runner. Nothing has been run on real Windows/macOS hardware. On those
+   OSes now-playing and the Hyprland workspace widget show "Linux only";
+   CPU/RAM/temps/network use `sysinfo`; the connect screen shows an OS hint
+   instead of the udev rule.
+10. Bluetooth / 2.4 GHz: USB only. The radio is a separate module; no HID
    command switches mode or reports connection state.
-10. Per-key lighting, macro readback (0x14), Screen text options/scrolling,
+11. Per-key lighting, macro readback (0x14), Screen text options/scrolling,
     and animated themes sent as real frames are all new and tested against
     `FakeNd75` only. Per-key's ISO "#" key LED slot (67) is now confirmed
     against the firmware's own ROM table and the ISO layout (see
@@ -320,7 +333,6 @@ offers.
 
 ### Needs protocol work
 
-- Read current lighting state (0x12) when the Lighting tab opens.
 - Settings page 0x16/0x17 `[1]` and other bits still unclear.
 - Fn-layer functions as assignable actions; Power/Sleep/Wake keys.
 - Other ND75 firmware versions and variants.
@@ -331,7 +343,7 @@ offers.
 
 ### No protocol work needed
 
-Keymap: batch remaps; presets (Caps as Esc/Ctrl, Mac, gaming); diff against
+Keymap: batch remaps; diff against
 a saved config; config library; auto-backup before writes; highlight
 changes; Fn cheat sheet; keyboard navigation.
 
@@ -339,12 +351,13 @@ Lighting: schedules (dim at night, off when idle); Per-key Shift/Ctrl-click
 multi-select hasn't been exercised outside unit tests (Xvfb drops
 modifiers on xdotool clicks).
 
-Macros: import/export; bulk delay edit; duplicate; show which keys use a
+Macros: import/export; bulk delay edit; show which keys use a
 macro.
 
 Screen: stocks (needs a keyless source).
 
-App: profiles; per-app profiles via Hyprland IPC; tray/Waybar module; start
-helper at login; `nd75` CLI; auto-reconnect; dark mode; packaging (AUR,
-Flatpak); diagnostics log; Swedish UI; update checker; guided hardware test
-mode; Windows/macOS support.
+App: profiles; tray/Waybar module; start helper at login; auto-reconnect;
+dark mode; packaging (AUR, Flatpak); diagnostics log; update checker; guided
+hardware test mode; support bundle (dump + logs); reset-to-factory button;
+several timestamped auto-backups; toast when background sends keep failing;
+`--self-check` flag; Windows/macOS release binaries.
