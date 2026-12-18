@@ -171,6 +171,7 @@ impl App {
                     what: "screen",
                     result,
                 } => self.screen.on_done(result),
+                Event::MacrosRead(r) => self.macros.on_read(r),
                 Event::Done {
                     what: "macros",
                     result,

@@ -289,6 +289,14 @@ impl FakeState {
                 self.responses.push_back(ack_packet());
                 self.expect(PayloadKind::Settings, 1);
             }
+            op::READ_MACROS => {
+                self.responses.push_back(ack_packet());
+                let n = (data[8] as usize).min(crate::macros::MAX_PACKETS);
+                for i in 0..n {
+                    self.responses
+                        .push_back(self.macros.get(i).copied().unwrap_or_else(empty_packet));
+                }
+            }
             op::WRITE_MACROS => {
                 self.responses.push_back(ack_packet());
                 self.expect(PayloadKind::Macros, data[8] as usize);

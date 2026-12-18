@@ -267,6 +267,29 @@ impl Nd75Device {
         self.end_transaction()
     }
 
+    /// The raw macro memory: `04 18`, `04 14` `[8]=48`, ACK, 48 packets, `04 02`.
+    /// Read-only. Feed the result to [`crate::macros::decode_macros`].
+    pub fn read_macros(&mut self) -> Result<Vec<crate::Packet>> {
+        self.begin_transaction()?;
+        ms(STEP_MS);
+        self.control.send_feature(&command_packet_param(
+            op::READ_MACROS,
+            crate::macros::MAX_PACKETS as u8,
+        ))?;
+        ms(LONG_MS / 2);
+        if !is_ack(&self.control.receive_feature()?) {
+            let _ = self.end_transaction();
+            return Err(Error::NoAck("the macro read"));
+        }
+        let mut out = Vec::with_capacity(crate::macros::MAX_PACKETS);
+        for _ in 0..crate::macros::MAX_PACKETS {
+            ms(KEYMAP_PACKET_MS);
+            out.push(self.control.receive_feature()?);
+        }
+        self.end_transaction()?;
+        Ok(out)
+    }
+
     /// One WRITE_CONFIG payload from `config::*_payload`. The AA 55 terminator is
     /// applied to a copy before sending.
     pub fn write_config(&mut self, payload: &crate::Packet) -> Result<()> {
