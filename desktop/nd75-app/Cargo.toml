@@ -15,8 +15,11 @@ nd75-data = { path = "../nd75-data" }
 eframe = { version = "0.33", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "persistence"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde_json = "1"
-libc = "0.2"
 ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+directories = "6.0.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

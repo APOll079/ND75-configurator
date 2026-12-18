@@ -3,8 +3,14 @@
 //! the app is opened again (which stops it and takes over) or the job file
 //! is removed.
 //!
-//! Files, in `$XDG_STATE_HOME/nd75` (or `~/.local/state/nd75`):
-//! `background.json` (what to show) and `background.pid`.
+//! Files, in the app's state directory (see `paths.rs`): `background.json`
+//! (what to show) and `background.pid`.
+//!
+//! The detach/stop machinery below (`spawn`, `running_pid`, `stop_running`)
+//! is POSIX-only (`setsid`, signal 0 to probe, `SIGTERM` to stop); on
+//! Windows `spawn` returns an error and the rest are no-ops, so the app
+//! still runs, it just can't keep the screen updated after its window
+//! closes there yet.
 
 use crate::screen::{self, Job};
 use nd75_protocol::tft::rgba_to_rgb565;
@@ -13,11 +19,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn dir() -> PathBuf {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| ".".into());
-    state.join("nd75")
+    crate::paths::state_dir()
 }
 
 fn job_path() -> PathBuf {
@@ -43,6 +45,7 @@ pub fn clear_job() {
 }
 
 /// Start `nd75 --background`, detached from this process and its terminal.
+#[cfg(unix)]
 pub fn spawn() -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
@@ -63,19 +66,46 @@ pub fn spawn() -> std::io::Result<()> {
     Ok(())
 }
 
-/// The running helper's pid, if the pid file points at one.
+#[cfg(not(unix))]
+pub fn spawn() -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "the background screen-update helper isn't available on this OS yet",
+    ))
+}
+
+/// The running helper's pid, if the pid file points at one that is still
+/// alive. On Linux this also checks the process's command line; elsewhere
+/// (no `/proc`) it trusts the pid file once the process itself is alive.
+#[cfg(unix)]
 fn running_pid() -> Option<i32> {
     let pid: i32 = std::fs::read_to_string(pid_path())
         .ok()?
         .trim()
         .parse()
         .ok()?;
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-    (args.iter().any(|a| *a == b"--background") && pid != std::process::id() as i32).then_some(pid)
+    if pid == std::process::id() as i32 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+        if !args.iter().any(|a| *a == b"--background") {
+            return None;
+        }
+    }
+    // SAFETY: signal 0 only probes whether `pid` exists and is ours to
+    // signal; nothing is actually sent to it.
+    (unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
+}
+
+#[cfg(not(unix))]
+fn running_pid() -> Option<i32> {
+    None
 }
 
 /// Stop a running helper so the app can use the keyboard. Waits up to 3 s.
+#[cfg(unix)]
 pub fn stop_running() -> bool {
     let Some(pid) = running_pid() else {
         return false;
@@ -85,11 +115,17 @@ pub fn stop_running() -> bool {
         libc::kill(pid, libc::SIGTERM);
     }
     let until = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < until && std::path::Path::new(&format!("/proc/{pid}")).exists() {
+    // SAFETY: signal 0, see `running_pid`.
+    while Instant::now() < until && unsafe { libc::kill(pid, 0) } == 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = std::fs::remove_file(pid_path());
     true
+}
+
+#[cfg(not(unix))]
+pub fn stop_running() -> bool {
+    false
 }
 
 /// Main loop of `nd75 --background`.
