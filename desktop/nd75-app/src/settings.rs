@@ -151,7 +151,7 @@ impl SettingsTab {
             row(ui, "Key labels", "Which characters to print on the keys. Only changes the drawing; your computer's keyboard layout decides what is typed.", |ui| {
             theme::segmented(ui, "", legends, &[(LegendSet::Swedish, "Swedish"), (LegendSet::Us, "US")]);
         });
-            row(ui, "Case colour", "The ND75's four case colours. Chilkey doesn't publish exact values, so these are matched from product photos.", |ui| {
+            row(ui, "Case colour", "The ND75's four case colours, taken from Chilkey's product photos. Only changes the drawing.", |ui| {
                 theme::segmented(ui, "", case, &CaseColor::ALL);
             });
         });

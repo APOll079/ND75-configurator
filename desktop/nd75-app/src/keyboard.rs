@@ -27,8 +27,8 @@ const BUILT_IN: Color32 = Color32::from_rgb(0xc4, 0x1a, 0x1a);
 const BUILT_IN_ON_DARK: Color32 = Color32::from_rgb(0xff, 0x8a, 0x80);
 const SELECTED: Color32 = Color32::from_rgb(0xea, 0x58, 0x0c);
 
-/// The ND75's case colours (the standard model, not the LP). Chilkey
-/// doesn't publish values, so these are matched by eye from product photos.
+/// The ND75's case colours (the standard model, not the LP), sampled from
+/// Chilkey's product renders.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum CaseColor {
     PureWhite,
@@ -65,16 +65,18 @@ impl CaseColor {
 
     fn fill(self) -> Color32 {
         match self {
-            CaseColor::PureWhite => Color32::from_rgb(0xe9, 0xe7, 0xe2),
-            CaseColor::JetBlack => Color32::from_rgb(0x2a, 0x29, 0x26),
-            CaseColor::MountainBlue => Color32::from_rgb(0x93, 0xab, 0xc6),
-            CaseColor::ElegantPurple => Color32::from_rgb(0xb2, 0xa2, 0xcf),
+            CaseColor::PureWhite => Color32::from_rgb(0xd8, 0xd8, 0xd6),
+            CaseColor::JetBlack => Color32::from_rgb(0x1a, 0x1a, 0x1a),
+            CaseColor::MountainBlue => Color32::from_rgb(0x08, 0x74, 0x8f),
+            CaseColor::ElegantPurple => Color32::from_rgb(0xa7, 0x7e, 0xa9),
         }
     }
 
     fn edge(self) -> Stroke {
         match self {
-            CaseColor::JetBlack => Stroke::new(1.0_f32, Color32::from_white_alpha(14)),
+            CaseColor::JetBlack | CaseColor::MountainBlue => {
+                Stroke::new(1.0_f32, Color32::from_white_alpha(18))
+            }
             _ => Stroke::new(1.0_f32, Color32::from_black_alpha(40)),
         }
     }
