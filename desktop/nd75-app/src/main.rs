@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod background;
 mod config_file;
 mod keyboard;
 mod keymap;
@@ -83,6 +84,15 @@ impl App {
             _ => Tab::Keymap,
         };
         let want_fake = std::env::var_os("ND75_FAKE").is_some_and(|v| v != "0");
+        // The background helper holds the keyboard while the window is
+        // closed; stop it and carry on with what it was showing.
+        let mut screen = screen::ScreenTab::new();
+        if !want_fake && background::stop_running() {
+            if let Some(job) = background::load_job() {
+                screen.resume(&cc.egui_ctx, &job);
+            }
+        }
+        background::clear_job();
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.send(Cmd::Connect { fake: want_fake });
         Self {
@@ -97,7 +107,7 @@ impl App {
             lighting: lighting::LightingTab::new(),
             macros: macros::MacrosTab::new(get(macros::STORAGE_KEY)),
             settings: settings::SettingsTab::new(),
-            screen: screen::ScreenTab::new(),
+            screen,
             want_fake,
         }
     }
@@ -369,6 +379,18 @@ impl eframe::App for App {
             });
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.want_fake {
+            return;
+        }
+        if let Some(job) = self.screen.background_job() {
+            self.worker.send(Cmd::Disconnect);
+            if background::save_job(&job).is_ok() {
+                let _ = background::spawn();
+            }
+        }
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(
             K_VARIANT,
@@ -403,6 +425,10 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--background") {
+        background::run();
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ND75")

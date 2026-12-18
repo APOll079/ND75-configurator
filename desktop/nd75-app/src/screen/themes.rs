@@ -30,7 +30,6 @@ impl Group {
 }
 
 pub struct Theme {
-    #[allow(dead_code)]
     pub id: &'static str,
     pub name: &'static str,
     pub group: Group,

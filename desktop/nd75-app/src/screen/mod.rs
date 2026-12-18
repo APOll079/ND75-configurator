@@ -21,8 +21,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use themes::{colors_at, Group, Theme, DEFAULT_THEME, THEMES};
-use weather::{Place, Unit};
-use widgets::{WeatherData, WeatherView};
+use weather::Unit;
+pub use weather::Place;
+pub use widgets::WeatherData;
+use widgets::WeatherView;
 
 const PREVIEW_SCALE: f32 = 1.6;
 const BEZEL: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x19);
@@ -70,6 +72,68 @@ enum Status {
     None,
     Sent(DateTime<Local>),
     Error(String),
+}
+
+/// What the background helper keeps on the screen after the window closes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JobMode {
+    Clock,
+    Weather,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub mode: JobMode,
+    theme: &'static str,
+    inverted: bool,
+    location: String,
+    unit: Unit,
+}
+
+impl Job {
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "mode": match self.mode { JobMode::Clock => "clock", JobMode::Weather => "weather" },
+            "theme": self.theme,
+            "inverted": self.inverted,
+            "location": self.location,
+            "unit": match self.unit { Unit::C => "C", Unit::F => "F" },
+        })
+        .to_string()
+    }
+
+    pub fn from_json(s: &str) -> Option<Job> {
+        let v: serde_json::Value = serde_json::from_str(s).ok()?;
+        let theme = THEMES.iter().find(|t| Some(t.id) == v["theme"].as_str())?.id;
+        Some(Job {
+            mode: match v["mode"].as_str()? {
+                "clock" => JobMode::Clock,
+                "weather" => JobMode::Weather,
+                _ => return None,
+            },
+            theme,
+            inverted: v["inverted"].as_bool().unwrap_or(false),
+            location: v["location"].as_str().unwrap_or("").to_owned(),
+            unit: if v["unit"].as_str() == Some("F") { Unit::F } else { Unit::C },
+        })
+    }
+
+    fn colors(&self) -> themes::Colors {
+        let t = THEMES.iter().find(|t| t.id == self.theme).unwrap_or(&THEMES[DEFAULT_THEME]);
+        colors_at(t, self.inverted, 0.0)
+    }
+}
+
+pub fn render_job_clock(job: &Job) -> Canvas {
+    widgets::render_clock(Local::now().naive_local(), &job.colors())
+}
+
+pub fn render_job_weather(job: &Job, data: &WeatherData) -> Canvas {
+    widgets::render_weather(WeatherView::Data(data), &job.colors())
+}
+
+pub fn fetch_weather(job: &Job, known: Option<Place>) -> Result<(WeatherData, Place), String> {
+    weather::fetch(job.location.trim(), job.unit, known)
 }
 
 pub struct ScreenTab {
@@ -140,6 +204,45 @@ impl ScreenTab {
             shown_minute: u32::MAX,
             right_height: 0.0,
         }
+    }
+
+    /// The job to hand to the background helper when the window closes:
+    /// only while "Keep it up to date" is on for the clock or weather.
+    pub fn background_job(&self) -> Option<Job> {
+        if !self.keep_up {
+            return None;
+        }
+        let mode = match self.mode {
+            Mode::Clock => JobMode::Clock,
+            Mode::Weather if !self.location.trim().is_empty() => JobMode::Weather,
+            _ => return None,
+        };
+        Some(Job {
+            mode,
+            theme: self.theme().id,
+            inverted: self.inverted,
+            location: self.location.clone(),
+            unit: self.unit,
+        })
+    }
+
+    /// Carry on where the background helper was, with "Keep it up to date" on.
+    pub fn resume(&mut self, ctx: &Context, job: &Job) {
+        self.theme = THEMES.iter().position(|t| t.id == job.theme).unwrap_or(DEFAULT_THEME);
+        self.inverted = job.inverted;
+        self.location = job.location.clone();
+        self.unit = job.unit;
+        self.mode = match job.mode {
+            JobMode::Clock => Mode::Clock,
+            JobMode::Weather => Mode::Weather,
+        };
+        self.keep_up = true;
+        self.dirty = true;
+        if self.mode == Mode::Weather {
+            self.start_weather(ctx, false);
+        }
+        // Send soon after connecting, then on the usual schedule.
+        self.next_push = Some(Instant::now() + Duration::from_secs(2));
     }
 
     fn theme(&self) -> &'static Theme {
@@ -750,7 +853,7 @@ impl ScreenTab {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(format!(
-                    "The keyboard can\u{2019}t update the {} by itself. With this ticked, this app sends a new one every {every}, as long as it stays open.",
+                    "The keyboard can\u{2019}t update the {} by itself. With this ticked, this app sends a new one every {every}. After you close the window, a small helper without a window keeps doing it until you open the app again.",
                     self.mode.name().to_lowercase()
                 ))
                 .color(MUTED),
@@ -780,7 +883,7 @@ impl ScreenTab {
                     theme::note(
                         ui,
                         true,
-                        &format!("On the keyboard, updated every {when} while this app is open."),
+                        &format!("On the keyboard, updated every {when}, also after you close the window."),
                     )
                 }
                 Status::Sent(at) => theme::note(
