@@ -81,6 +81,15 @@ impl CaseColor {
         }
     }
 
+    /// Outline for the key left of Z, which has no slot: dark on the light
+    /// cases, light on the dark ones, so it reads on all four.
+    fn dash(self) -> Color32 {
+        match self {
+            CaseColor::JetBlack | CaseColor::MountainBlue => Color32::from_rgb(0xc4, 0xc9, 0xd0),
+            _ => Color32::from_rgb(0x4a, 0x4f, 0x57),
+        }
+    }
+
     /// Remember the choice for every board drawn in this window.
     pub fn store(self, ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("nd75-case"), self));
@@ -314,7 +323,7 @@ impl Keyboard<'_> {
                     color,
                     hovered,
                     selected: self.selected == Some(k.slot),
-                    dashed: false,
+                    dashed: None,
                     text,
                 },
                 &shown,
@@ -345,7 +354,7 @@ impl Keyboard<'_> {
                     color: None,
                     hovered: false,
                     selected: false,
-                    dashed: true,
+                    dashed: Some(case_color.dash()),
                     text: palette(Kind::Alpha).text,
                 },
                 &legend,
@@ -470,14 +479,21 @@ struct CapStyle {
     color: Option<Color32>,
     hovered: bool,
     selected: bool,
-    dashed: bool,
+    /// Outline colour for a key without a slot.
+    dashed: Option<Color32>,
     text: Color32,
 }
 
 fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Legend) {
     let s = geo.s;
     let pal = palette(kind);
-    let fade = |c: Color32| if st.dashed { c.gamma_multiply(0.6) } else { c };
+    let fade = |c: Color32| {
+        if st.dashed.is_some() {
+            c.gamma_multiply(0.6)
+        } else {
+            c
+        }
+    };
     // A per-key colour is the backlight: it glows around the cap and tints
     // the translucent skirt; the alpha is the brightness.
     let light = st
@@ -508,7 +524,7 @@ fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Leg
             p.rect_filled(
                 r.translate(vec2(0.0, 1.5 * s)),
                 r_skirt,
-                Color32::from_black_alpha(if st.dashed { 40 } else { 110 }),
+                Color32::from_black_alpha(if st.dashed.is_some() { 40 } else { 110 }),
             );
         }
     }
@@ -532,9 +548,8 @@ fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Leg
             Color32::from_white_alpha(if kind == Kind::Accent { 8 } else { 40 }),
         );
     }
-    if st.dashed {
+    if let Some(c) = st.dashed {
         let b = geo.skirt_bounds();
-        let c = Color32::from_rgb(0x9a, 0xa1, 0xab);
         let pts = [
             b.left_top(),
             b.right_top(),
@@ -544,7 +559,7 @@ fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Leg
         ];
         p.extend(Shape::dashed_line(
             &pts,
-            Stroke::new(1.2 * s, c),
+            Stroke::new(1.6 * s, c),
             4.0 * s,
             3.0 * s,
         ));

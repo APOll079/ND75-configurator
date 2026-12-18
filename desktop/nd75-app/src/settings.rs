@@ -19,6 +19,8 @@ pub struct SettingsTab {
     sleep1: u8,
     sleep2: u8,
     win_locked: bool,
+    /// What was last sent, for the result text.
+    win_sent: bool,
     /// Result per action ("clock", "os", ...).
     pub results: HashMap<&'static str, Result<(), String>>,
 }
@@ -31,6 +33,7 @@ impl SettingsTab {
             sleep1: 5,
             sleep2: 30,
             win_locked: false,
+            win_sent: false,
             results: HashMap::new(),
         }
     }
@@ -113,19 +116,23 @@ impl SettingsTab {
         });
 
             row(ui, "Windows key", "Same as Fn+Win.", |ui| {
-                if ui
-                    .checkbox(&mut self.win_locked, "Windows key off")
-                    .changed()
-                {
+                theme::segmented(
+                    ui,
+                    "",
+                    &mut self.win_locked,
+                    &[(false, "On"), (true, "Off")],
+                );
+                if theme::secondary(ui, "Apply", true).clicked() {
+                    self.win_sent = self.win_locked;
                     config("win", win_lock_payload(self.win_locked), &mut self.results);
                 }
                 self.result(
                     ui,
                     "win",
-                    if self.win_locked {
-                        "The Windows key is off."
+                    if self.win_sent {
+                        "Applied. The Windows key is off."
                     } else {
-                        "The Windows key is on."
+                        "Applied. The Windows key is on."
                     },
                 );
             });

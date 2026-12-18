@@ -491,6 +491,41 @@ impl KeymapTab {
             });
         });
         ui.add_space(6.0);
+        // Messages go above the board, where they're seen without scrolling.
+        if let ReadState::Error(e) = &self.read {
+            theme::note(ui, false, &format!("Couldn't read the keymap: {e}"));
+        }
+        if let Some((ok, t)) = &self.config_note {
+            theme::note(ui, *ok, t);
+        }
+        if self.pending.is_none() {
+            let mut undo_clicked = false;
+            match &self.write {
+                WriteStatus::Ok(m) | WriteStatus::Error(m) => {
+                    let good = matches!(self.write, WriteStatus::Ok(_));
+                    ui.horizontal_wrapped(|ui| {
+                        theme::note(ui, good, m);
+                        if self.undo.is_some() && theme::secondary(ui, "Undo", true).clicked() {
+                            undo_clicked = true;
+                        }
+                    });
+                }
+                _ => {}
+            }
+            if undo_clicked {
+                if let Some((layer, slot, before)) = self.undo.clone() {
+                    self.write = WriteStatus::Idle;
+                    self.config_note = None;
+                    self.pending = Some(Pending::Undo {
+                        layer,
+                        slot,
+                        before,
+                    });
+                }
+            }
+        }
+
+        ui.add_space(4.0);
 
         // Labels from the keyboard: an empty slot keeps its printed legend.
         let mut overrides = HashMap::new();
@@ -537,39 +572,6 @@ impl KeymapTab {
         }
 
         ui.add_space(8.0);
-        if let ReadState::Error(e) = &self.read {
-            theme::note(ui, false, &format!("Couldn't read the keymap: {e}"));
-        }
-        if let Some((ok, t)) = &self.config_note {
-            theme::note(ui, *ok, t);
-        }
-        if self.pending.is_none() {
-            let mut undo_clicked = false;
-            match &self.write {
-                WriteStatus::Ok(m) | WriteStatus::Error(m) => {
-                    let good = matches!(self.write, WriteStatus::Ok(_));
-                    ui.horizontal_wrapped(|ui| {
-                        theme::note(ui, good, m);
-                        if self.undo.is_some() && theme::secondary(ui, "Undo", true).clicked() {
-                            undo_clicked = true;
-                        }
-                    });
-                }
-                _ => {}
-            }
-            if undo_clicked {
-                if let Some((layer, slot, before)) = self.undo.clone() {
-                    self.write = WriteStatus::Idle;
-                    self.config_note = None;
-                    self.pending = Some(Pending::Undo {
-                        layer,
-                        slot,
-                        before,
-                    });
-                }
-            }
-        }
-
         if let (Some(slot), None, None) = (self.selected, &self.pending, &self.picker) {
             if !matches!(self.read, ReadState::Reading) {
                 if let Some(k) = layout.keys.iter().find(|k| k.slot == slot) {

@@ -180,6 +180,8 @@ pub struct ScreenTab {
     dirty: bool,
     shown_minute: u32,
     right_height: f32,
+    /// Height of the send block under the preview, from the last frame.
+    send_height: f32,
 }
 
 impl ScreenTab {
@@ -213,6 +215,7 @@ impl ScreenTab {
             dirty: true,
             shown_minute: u32::MAX,
             right_height: 0.0,
+            send_height: 0.0,
         }
     }
 
@@ -492,11 +495,11 @@ impl ScreenTab {
         let right = ui
             .horizontal_top(|ui| {
                 ui.add_space(LEFT_COL);
-                ui.vertical(|ui| self.controls(ui, &ctx, send)).response
+                ui.vertical(|ui| self.controls(ui, &ctx)).response
             })
             .inner;
         self.right_height = right.rect.height();
-        self.paint_preview(ui, left_x, top);
+        self.paint_preview(ui, left_x, top, &ctx, send);
     }
 
     fn handle_drops(&mut self, ctx: &Context) {
@@ -563,19 +566,26 @@ impl ScreenTab {
         }
     }
 
-    /// The keyboard's screen in a dark bezel. It follows the page while the
-    /// controls beside it scroll.
-    fn paint_preview(&self, ui: &mut Ui, x: f32, col_top: f32) {
+    /// The keyboard's screen in a dark bezel with the Show on keyboard button
+    /// under it. Both follow the page while the controls beside them scroll.
+    fn paint_preview(
+        &mut self,
+        ui: &mut Ui,
+        x: f32,
+        col_top: f32,
+        ctx: &Context,
+        send: &dyn Fn(Cmd),
+    ) {
         let screen = vec2(SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32) * PREVIEW_SCALE;
         let bezel = screen + Vec2Ext::pad(BEZEL_PAD);
         let caption_w = bezel.x;
         let caption = ui.painter().layout(
-            "Preview. Nothing changes on the keyboard until you press Show on keyboard.".into(),
+            "Preview. The keyboard only changes when you press the button below.".into(),
             FontId::proportional(13.0),
             MUTED,
             caption_w,
         );
-        let total_h = bezel.y + 8.0 + caption.size().y;
+        let total_h = bezel.y + 8.0 + caption.size().y + 18.0 + self.send_height;
         let room = (self.right_height - total_h).max(0.0);
         let view_top = ui.clip_rect().min.y + 6.0;
         let y = (view_top - col_top).clamp(0.0, room) + col_top;
@@ -602,10 +612,20 @@ impl ScreenTab {
                 Color32::from_white_alpha(130),
             );
         }
+        let caption_h = caption.size().y;
         p.galley(pos2(x, outer.bottom() + 8.0), caption, MUTED);
+
+        let send_top = outer.bottom() + 8.0 + caption_h + 18.0;
+        let area = Rect::from_min_size(pos2(x, send_top), vec2(caption_w, 10_000.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        child.set_width(caption_w);
+        self.send_section(&mut child, ctx, send);
+        let used = child.min_rect();
+        self.send_height = used.height();
+        ui.expand_to_include_rect(used);
     }
 
-    fn controls(&mut self, ui: &mut Ui, ctx: &Context, send: &dyn Fn(Cmd)) {
+    fn controls(&mut self, ui: &mut Ui, ctx: &Context) {
         theme::panel(ui, |ui| {
             theme::heading(ui, "What to show");
             ui.add_space(4.0);
@@ -628,8 +648,6 @@ impl ScreenTab {
         if self.mode != Mode::Picture {
             self.colours_section(ui);
         }
-        ui.add_space(14.0);
-        self.send_section(ui, ctx, send);
         ui.add_space(20.0);
     }
 
@@ -833,30 +851,27 @@ impl ScreenTab {
     }
 
     fn send_section(&mut self, ui: &mut Ui, ctx: &Context, send: &dyn Fn(Cmd)) {
-        theme::rule(ui);
-        ui.add_space(12.0);
         let can = match self.mode {
             Mode::Picture => self.picture.is_some(),
             Mode::Weather => !self.location.trim().is_empty(),
             _ => true,
         };
         let interval = self.mode.interval();
-        ui.horizontal(|ui| {
-            if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
+        if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
+            self.show_on_keyboard(ctx, send);
+        }
+        ui.add_space(6.0);
+        if interval.is_some()
+            && ui
+                .checkbox(&mut self.keep_up, "Keep it up to date")
+                .changed()
+        {
+            if self.keep_up {
                 self.show_on_keyboard(ctx, send);
+            } else {
+                self.next_push = None;
             }
-            if interval.is_some()
-                && ui
-                    .checkbox(&mut self.keep_up, "Keep it up to date")
-                    .changed()
-            {
-                if self.keep_up {
-                    self.show_on_keyboard(ctx, send);
-                } else {
-                    self.next_push = None;
-                }
-            }
-        });
+        }
         if let Some(d) = interval {
             let every = if d.as_secs() == 60 {
                 "minute".to_owned()
@@ -866,7 +881,7 @@ impl ScreenTab {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(format!(
-                    "The keyboard can\u{2019}t update the {} by itself. With this ticked, this app sends a new one every {every}. After you close the window, a small helper without a window keeps doing it until you open the app again.",
+                    "Sends the {} again every {every}, also after you close the window.",
                     self.mode.name().to_lowercase()
                 ))
                 .color(MUTED),

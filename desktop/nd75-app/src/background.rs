@@ -102,9 +102,8 @@ pub fn run() {
 
     let mut dev: Option<Nd75Device> = None;
     let mut weather: Option<(screen::WeatherData, screen::Place, Instant)> = None;
-    loop {
-        let Some(job) = load_job() else { break };
-
+    // Stops once the app removes the job file.
+    while let Some(job) = load_job() {
         if dev.is_none() {
             dev = nd75_protocol::hid::open_nd75()
                 .ok()
