@@ -27,6 +27,12 @@ fn as_official(layer: &Layer9) -> serde_json::Value {
 /// One layer from the official layout: 9 packets, each an array of 64 bytes
 /// or an object {"0": b, "1": b, ...}.
 fn from_official(v: &serde_json::Value) -> Result<Layer9, String> {
+    layer_from_json(v, false)
+}
+
+/// `terminator`: put the AA 55 end marker back first. The official tool does
+/// the same when it loads a profile (its `keysShow2`), so exports don't need it.
+fn layer_from_json(v: &serde_json::Value, terminator: bool) -> Result<Layer9, String> {
     let packets = v.as_array().ok_or("a layer isn't a list of packets")?;
     if packets.len() != 9 {
         return Err(format!("a layer has {} packets, not 9", packets.len()));
@@ -48,11 +54,37 @@ fn from_official(v: &serde_json::Value) -> Result<Layer9, String> {
                 ))? as u8;
         }
     }
+    if terminator {
+        out[8][62] = 0xaa;
+        out[8][63] = 0x55;
+    }
     let problems = raw_layer_problems(&out);
     if !problems.is_empty() {
         return Err(problems.join("; "));
     }
     Ok(out)
+}
+
+/// (base, Fn) from a profile exported by the official configurator: the
+/// browser's `JSON.stringify` of `{id, text, keyboardJson, keyboardJson1,
+/// rowList0, rowList1}`. The two layers are the key bytes in wire order (each
+/// `Uint8Array` becomes `{"0": b, ...}`); the rowLists only feed its own
+/// drawing, so they're ignored.
+pub fn load_official(path: &Path) -> Result<(Layer9, Layer9), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse_official(&text)
+}
+
+fn parse_official(text: &str) -> Result<(Layer9, Layer9), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "this isn't a JSON file".to_string())?;
+    if !v.is_object() || v.get("keyboardJson").is_none() || v.get("keyboardJson1").is_none() {
+        return Err("not an official profile (no keyboardJson / keyboardJson1)".into());
+    }
+    let base = layer_from_json(&v["keyboardJson"], true).map_err(|e| format!("base layer: {e}"))?;
+    let fn_layer =
+        layer_from_json(&v["keyboardJson1"], true).map_err(|e| format!("Fn layer: {e}"))?;
+    Ok((base, fn_layer))
 }
 
 /// `~/Documents/ND75 configs` (or `~/ND75 configs` without Documents).
@@ -139,6 +171,48 @@ mod tests {
         })
         .to_string();
         assert_eq!(parse(&text).unwrap().0, b);
+    }
+
+    /// Built the way the official app's export does it (bundle, `G()`):
+    /// `JSON.stringify(profile)` where each layer is 9 `Uint8Array(64)`, which
+    /// JSON turns into `{"0":..,"63":..}`. The rowLists are the UI's lists of
+    /// rows of `{page, pageNumber, key, ...}`; one stand-in row is enough.
+    fn official_profile(base: &Layer9, fn_layer: &Layer9) -> String {
+        serde_json::json!({
+            "id": 1,
+            "text": "1",
+            "keyboardJson": as_official(base),
+            "keyboardJson1": as_official(fn_layer),
+            "rowList0": [[{"page": 0, "pageNumber": 1, "key": "Esc"}]],
+            "rowList1": [[{"page": 0, "pageNumber": 1, "key": ""}]],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn official_profile_imports() {
+        let (mut b, f) = (default_base_layer(), default_fn_layer());
+        b[2][0..4].copy_from_slice(&[2, 0, 0x68, 0]);
+        let (ib, i_f) = parse_official(&official_profile(&b, &f)).unwrap();
+        assert_eq!((ib, i_f), (b, f));
+    }
+
+    #[test]
+    fn official_profile_without_terminator_still_imports() {
+        let mut b = default_base_layer();
+        b[8][62] = 0;
+        b[8][63] = 0;
+        let f = default_fn_layer();
+        let (ib, _) = parse_official(&official_profile(&b, &f)).unwrap();
+        assert_eq!(ib[8][62..], [0xaa, 0x55]);
+    }
+
+    #[test]
+    fn official_profile_rejects_other_files() {
+        assert!(parse_official("[]").is_err());
+        assert!(parse_official(r#"{"keyboardJson": []}"#).is_err());
+        let one = serde_json::json!({"keyboardJson": [[0]], "keyboardJson1": [[0]]});
+        assert!(parse_official(&one.to_string()).is_err());
     }
 
     #[test]

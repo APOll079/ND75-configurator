@@ -271,6 +271,60 @@ pub fn build_catalog(set: LegendSet) -> Vec<CatalogGroup> {
     ]
 }
 
+/// Other names people type for an entry, matched by catalog id.
+const ALIASES: &[(&str, &str)] = &[
+    ("esc", "escape"),
+    ("enter", "return"),
+    ("bksp", "backspace bksp"),
+    ("del", "delete"),
+    ("ins", "insert"),
+    ("caps", "capslock capital"),
+    ("pgup", "pageup pgup"),
+    ("pgdn", "pagedown pgdn"),
+    ("prtsc", "prtscn printscreen prtscr sysrq"),
+    ("scrlk", "scrolllock"),
+    ("pause", "break"),
+    ("menu", "context apps"),
+    ("up", "arrow"),
+    ("down", "arrow"),
+    ("left", "arrow"),
+    ("right", "arrow"),
+    ("mod1", "control left ctrl lctrl"),
+    ("mod2", "left shift lshift"),
+    ("mod4", "left alt lalt"),
+    ("mod8", "windows super meta cmd left win lwin"),
+    ("mod16", "rctrl control"),
+    ("mod32", "rshift"),
+    ("mod64", "alt gr ralt"),
+    ("mod128", "rwin windows super"),
+    ("cc-Play/pause", "playpause"),
+    ("cc-Next track", "skip"),
+    ("cc-Previous track", "prev back"),
+    ("cc-Volume up", "vol louder"),
+    ("cc-Volume down", "vol quieter"),
+    ("cc-Mute", "silence"),
+    ("cc-Search", "find"),
+    ("cc-Calculator", "calc"),
+    ("empty", "none unbound clear"),
+];
+
+/// Does `query` find this entry? Case-insensitive; every word has to match
+/// the label, the id or an alias ("esc", "vol", "play", "return").
+pub fn entry_matches(e: &CatalogEntry, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let alias = ALIASES
+        .iter()
+        .filter(|(id, _)| *id == e.id)
+        .map(|(_, a)| *a)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let hay = format!("{} {} {alias}", e.label, e.id).to_lowercase();
+    q.split_whitespace().all(|w| hay.contains(w))
+}
+
 /// Apply combo modifiers to a plain keyboard binding.
 pub fn with_modifiers(entry: &CatalogEntry, modifiers: u8) -> KeyBinding {
     if !entry.combinable || modifiers == 0 {
@@ -279,5 +333,44 @@ pub fn with_modifiers(entry: &CatalogEntry, modifiers: u8) -> KeyBinding {
     KeyBinding {
         modifiers,
         ..KeyBinding::key(entry.binding.usage_low)
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use crate::legends::LegendSet;
+
+    fn find(q: &str) -> Vec<String> {
+        build_catalog(LegendSet::default())
+            .iter()
+            .flat_map(|g| g.entries.iter())
+            .filter(|e| entry_matches(e, q))
+            .map(|e| e.label.clone())
+            .collect()
+    }
+
+    #[test]
+    fn labels_ids_and_case() {
+        assert_eq!(find("ESC"), vec!["Esc"]);
+        assert!(find("vol").contains(&"Volume up".to_string()));
+        assert!(find("PLAY").contains(&"Play/pause".to_string()));
+        assert_eq!(find("f13"), vec!["F13"]);
+        assert_eq!(
+            find("").len(),
+            build_catalog(LegendSet::default())
+                .iter()
+                .map(|g| g.entries.len())
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn aliases_and_words() {
+        assert!(find("return").contains(&"Enter".to_string()));
+        assert!(find("backspace").contains(&"Backspace".to_string()));
+        assert!(find("windows").contains(&"Win".to_string()));
+        assert_eq!(find("volume down"), vec!["Volume down"]);
+        assert!(find("zzzz").is_empty());
     }
 }

@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+
+      - name: Build
+        run: cargo build --manifest-path desktop/Cargo.toml --release -p nd75-app
+
+      - name: Package
+        run: |
+          set -e
+          version="${GITHUB_REF_NAME#v}"
+          dir="nd75-${version}-linux-x86_64"
+          mkdir -p "$dir"
+          cp desktop/target/release/nd75 "$dir/"
+          cp desktop/70-nd75.rules "$dir/"
+          cp desktop/nd75.desktop "$dir/"
+          cp README.md "$dir/"
+          tar czf "${dir}.tar.gz" "$dir"
+          echo "ASSET=${dir}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ASSET }}
+          generate_release_notes: true

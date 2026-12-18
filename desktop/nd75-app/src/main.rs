@@ -16,7 +16,10 @@ mod macros;
 mod screen;
 mod settings;
 mod theme;
+mod udev_install;
 mod worker;
+
+use std::sync::mpsc::Receiver;
 
 use eframe::egui::{self, RichText, Sense, Stroke, Vec2};
 use nd75_data::layout::{layout, LayoutDef, Variant};
@@ -40,6 +43,13 @@ enum Conn {
     Disconnected,
 }
 
+enum Install {
+    Idle,
+    Running,
+    Done,
+    Failed(String),
+}
+
 struct App {
     worker: Worker,
     conn: Conn,
@@ -55,6 +65,8 @@ struct App {
     screen: screen::ScreenTab,
     want_fake: bool,
     battery: Option<u8>,
+    install: Install,
+    install_rx: Option<Receiver<Result<(), String>>>,
 }
 
 const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x00, 0x8b, 0x77);
@@ -121,6 +133,8 @@ impl App {
             screen,
             want_fake,
             battery: None,
+            install: Install::Idle,
+            install_rx: None,
         }
     }
 
@@ -315,17 +329,49 @@ impl App {
                 for t in [
                     "Bluetooth and 2.4 GHz don't work for this; it needs the cable and USB mode (Fn+T).",
                     "Close the official configurator or a browser tab using the keyboard.",
-                    "On Linux, your user needs access to the keyboard. Add this udev rule, then unplug and replug:",
                 ] {
                     ui.label(RichText::new(t).color(TEXT_2));
                 }
-                let rule = "KERNEL==\"hidraw*\", ATTRS{idVendor}==\"36b5\", ATTRS{idProduct}==\"2ba7\", MODE=\"0660\", TAG+=\"uaccess\"";
+                let rule_installed = udev_install::rule_installed();
+                ui.label(
+                    RichText::new(if rule_installed {
+                        "On Linux, your user needs access to the keyboard. The udev rule below is already installed; unplug and replug the keyboard."
+                    } else {
+                        "On Linux, your user needs access to the keyboard. Add this udev rule, then unplug and replug:"
+                    })
+                    .color(TEXT_2),
+                );
+                let rule = udev_install::RULE_LINE;
                 ui.add_space(4.0);
                 theme::card_frame().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
                     ui.label(RichText::new(rule).monospace().size(12.5));
                 });
+                if !rule_installed && udev_install::pkexec_available() {
+                    ui.add_space(6.0);
+                    let busy = matches!(self.install, Install::Running);
+                    if theme::primary(ui, if busy { "Installing…" } else { "Install rule (asks for your password)" }, !busy).clicked() {
+                        self.install = Install::Running;
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.install_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(udev_install::install());
+                        });
+                    }
+                    match &self.install {
+                        Install::Done => {
+                            ui.add_space(4.0);
+                            theme::note(ui, true, "Installed. Unplug and replug the keyboard.");
+                        }
+                        Install::Failed(m) => {
+                            ui.add_space(4.0);
+                            theme::note(ui, false, m);
+                        }
+                        Install::Idle | Install::Running => {}
+                    }
+                    ui.add_space(2.0);
+                }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Save it as /etc/udev/rules.d/70-nd75.rules, then run sudo udevadm control --reload.").color(MUTED).size(13.5));
+                    ui.label(RichText::new("Or save it yourself as /etc/udev/rules.d/70-nd75.rules, then run sudo udevadm control --reload.").color(MUTED).size(13.5));
                     if theme::link(ui, "Copy rule").clicked() {
                         ui.ctx().copy_text(rule.to_owned());
                     }
@@ -354,6 +400,17 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
+        if let Some(rx) = &self.install_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.install = match result {
+                    Ok(()) => Install::Done,
+                    Err(m) => Install::Failed(m),
+                };
+                self.install_rx = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
         self.case.store(ctx);
         let connected = matches!(self.conn, Conn::Connected { .. });
         if connected {

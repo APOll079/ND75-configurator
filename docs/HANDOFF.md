@@ -167,7 +167,8 @@ keyboard.
 | Config 0x28 | Time sync: `[1]=01 [2]=5A`, then year-2000, month, day, hour, minute, second as plain numbers. Fixed 2026-12-18 to match the bundle; **untested on hardware** | Bundle + firmware |
 | Sleep / Win/Mac / Win lock | Sent as 0x28 `[3]`=0x10/0x20/0x30. The firmware ACKs and **ignores** these (only the clock is parsed). The owner reported "works"; unconfirmed which part. Real settings page is 0x16/0x17 | Firmware (high) |
 | Per-key RGB | 0x22/0x23, 9 packets, `[slot,R,G,B]` per slot; used when RGB state byte0 = 0x00/0x80 | Firmware (medium) |
-| Battery | `04 F6` ACK reply `[4]` = 0..5 bucket | Firmware (medium) |
+| Battery | `04 F6` ACK reply `[4]` = 0..5 bucket; shown in the header, read every 60 s by the worker | Firmware (medium) |
+| Debounce | Settings page 0x16/0x17 `[8]`, read-modify-write with read-back check (`settings_page.rs`) | Firmware + dump |
 | TFT | 135×240 RGB565, 4096-byte chunks on the screen interface, 256-byte header in chunk 0, frame delays per frame, max 60 frames | Upstream (worked in their web app) |
 | Fn+T/Q/W/E/R | USB / BT1-3 / 2.4 GHz (hold 3 s to pair) | Manual |
 | ISO key left of Z | **Has no slot** in the official data; firmware sends KEY_102ND. Drawn dashed, not remappable | Bundle + layout JSON |
@@ -247,7 +248,9 @@ keyboard.
    that (clock fix, lighting favourites/preview, label sets, typed and long
    macros, all new Screen features) is tested against `FakeNd75` only.
    ANSI has only been tested against `FakeNd75`.
-2. Sleep timers / Win-Mac / Win lock rows probably do nothing (see §5).
+2. Sleep timers / Win-Mac / Win lock rows do nothing on firmware V1.01
+   (checked by hand, see FIRMWARE_NOTES.md). Kept until the owner decides.
+   Lighting "Off" relies on an empty per-key map.
 3. Long macro delays (> 2.55 s) are split into repeated events; unconfirmed
    on hardware.
 4. Lighting brightness/speed ranges assumed 0–6 (manual: six levels).
@@ -289,7 +292,8 @@ offers.
 - Per-key RGB editor (0x22/0x23; layout known, untested).
 - Read macros back (0x14).
 - Read current lighting state (0x12) when the Lighting tab opens.
-- Settings page 0x16/0x17: sleep preset `[6]`, debounce `[8]`, other bits unclear.
+- Settings page 0x16/0x17: sleep preset `[6]`; `[1]` and other bits unclear
+  (debounce `[8]` is in Settings).
 - Fn-layer functions as assignable actions; Power/Sleep/Wake keys.
 - Other ND75 firmware versions and variants.
 - Exact behaviour of run modes and repeat counts.

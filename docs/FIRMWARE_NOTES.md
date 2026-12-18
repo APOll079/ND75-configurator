@@ -134,5 +134,10 @@ All five reads ACKed and returned the expected packet counts.
 * `0x05`: `40 30 00 00 b5 36 a7 2b 00 01 ff ff`, rest 0, as predicted (`[8]=00 [9]=01`).
 * `0x12`: `01 ff ff ff 00 00 00 00 00 05 05 00 00 00 aa 55` = Static, white, no rainbow, brightness 5, speed 5. Reading the lighting state works.
 * `0x14`: 48 packets, all zero (no macros stored).
-* `0x16`: `00 01 00 00 00 00 02 00 02 …` with `aa 55` at 62/63. `[6]=2` and `[8]=2` match the factory defaults found in the code; `[1]=01` is set (meaning not known yet).
+* `0x16`: `00 01 00 00 00 00 02 00 02 …` with `aa 55` at 62/63. `[6]=2` and `[8]=2` match the factory defaults found in the code; `[1]=01` is set (meaning not known yet). The owner's keyboard is in Windows mode with no key locks, so `[1]` is neither of those.
 * `0x22`: 9 packets, all zero (no per-key colours stored).
+
+## Checked again by hand (main session)
+
+* 0x28 data handler `0x39dc`: acts only when byte `[2]` (`0x200012ec+0x16`) is `0x5A`; then copies `[3..8]` into the clock. The only code that reads byte `[3]` of the feature buffer is this handler. So the app's sleep (`[3]=0x10`), Win/Mac (`0x20`) and Win lock (`0x30`) packets do nothing on this firmware. The official tool never sends them; the format came from upstream.
+* RGB "Off": the app sends an all-zero state packet (byte0 = 0), which the firmware accepts as the per-key map mode (`0x3b9c`). With an empty 0x9C00 map that is dark. If per-key colours are ever written, "Off" would show them instead.

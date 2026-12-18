@@ -2,8 +2,8 @@
 use crate::commands::{op, read_keymap_op, write_keymap_op, KEYMAP_PACKET_COUNT};
 use crate::keymap::Layer9;
 use crate::packet::{
-    apply_terminator, begin_tx_packet, begin_tx_rgb_packet, command_packet, command_packet_param, end_packet,
-    end_packet_param, is_ack,
+    apply_terminator, begin_tx_packet, begin_tx_rgb_packet, command_packet, command_packet_param,
+    end_packet, end_packet_param, is_ack,
 };
 use crate::rgb::{encode_rgb_state, RgbState};
 use crate::settings_page::{debounce_preset, with_debounce};
