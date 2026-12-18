@@ -7,7 +7,7 @@ A Linux app for configuring the Chilkey ND75 (ISO and ANSI) over USB.
 | Keymap | Remap keys on the base and Fn layers, undo, reset the base layer, save and load configs |
 | Lighting | 19 effects, single colour or rainbow, brightness, speed, direction |
 | Macros | Record, edit and assign macros |
-| Screen | Show a clock, text, weather or pictures/gifs on the keyboard's screen |
+| Screen | Show a clock, text, weather or picture/gif on the keyboard's screen |
 | Settings | Clock, Windows/Mac mode, sleep timers, Windows key lock, layout, key labels, case colour |
 
 ## Install
