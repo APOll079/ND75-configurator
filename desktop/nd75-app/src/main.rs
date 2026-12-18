@@ -6,9 +6,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod background;
+mod colour_picker;
 mod config_file;
 mod keyboard;
 mod keymap;
+mod light_preview;
 mod lighting;
 mod macros;
 mod screen;
@@ -108,7 +110,7 @@ impl App {
             case: keyboard::CaseColor::from_key(&get(K_CASE).unwrap_or_default()),
             layout: layout(variant),
             keymap: keymap::KeymapTab::new(),
-            lighting: lighting::LightingTab::new(),
+            lighting: lighting::LightingTab::new(get(lighting::STORAGE_KEY)),
             macros: macros::MacrosTab::new(get(macros::STORAGE_KEY)),
             settings: settings::SettingsTab::new(),
             screen,
@@ -425,6 +427,7 @@ impl eframe::App for App {
         storage.set_string(K_LEGENDS, self.legends.key().into());
         storage.set_string(K_CASE, self.case.key().into());
         storage.set_string(macros::STORAGE_KEY, self.macros.to_json());
+        storage.set_string(lighting::STORAGE_KEY, self.lighting.to_json());
         storage.set_string(
             K_TAB,
             match self.tab {

@@ -8,7 +8,7 @@ pub enum SystemMode {
     Mac,
 }
 
-/// Local time fields; `bcd` picks the BCD encoding instead of plain bytes.
+/// Local time fields for `time_sync_payload`.
 pub struct ClockTime {
     pub year: u16,
     pub month: u8,
@@ -19,38 +19,21 @@ pub struct ClockTime {
     pub weekday: u8,
 }
 
-/// Two decimal digits in one byte: 47 -> 0x47. Mirrors the TS `toBCD`
-/// (`parseInt(n.toString().padStart(2, '0'), 16) & 0xff`), so values over 99
-/// wrap the same way.
-fn to_bcd(n: u32) -> u8 {
-    let v = u32::from_str_radix(&format!("{n:02}"), 16).unwrap_or(0);
-    (v & 0xff) as u8
-}
-
-/// Time sync payload: `[3]` year-2000, `[4]` month (1-12), `[5]` day, `[6]` hour,
-/// `[7]` minute, `[8]` second, `[10]` weekday (Sunday = 0), AA 55 at 62/63.
-///
-/// The TS has only the BCD encoding (what the official bundle sends), where
-/// `timeSyncPayloadBCD` is an alias for `timeSyncPayload`. `bcd = true`
-/// matches it byte for byte. `bcd = false` is a Rust-only variant that writes
-/// each field as a plain number (minute 47 -> 0x2f); git history shows no such
-/// encoder ever existed in the TS.
-pub fn time_sync_payload(t: &ClockTime, bcd: bool) -> Packet {
-    let enc = |n: u32| -> u8 {
-        if bcd {
-            to_bcd(n)
-        } else {
-            n.min(255) as u8
-        }
-    };
+/// Time sync payload, as the official configurator builds it: `[1]=0x01`,
+/// `[2]=0x5A`, then plain numbers: `[3]` year-2000, `[4]` month (1-12),
+/// `[5]` day, `[6]` hour, `[7]` minute, `[8]` second, `[10]` weekday
+/// (Sunday = 0), AA 55 at 62/63.
+pub fn time_sync_payload(t: &ClockTime) -> Packet {
     let mut p = empty_packet();
-    p[3] = enc(u32::from(t.year.saturating_sub(2000)));
-    p[4] = enc(t.month.into());
-    p[5] = enc(t.day.into());
-    p[6] = enc(t.hour.into());
-    p[7] = enc(t.minute.into());
-    p[8] = enc(t.second.into());
-    p[10] = enc(t.weekday.into());
+    p[1] = 0x01;
+    p[2] = 0x5a;
+    p[3] = t.year.saturating_sub(2000).min(255) as u8;
+    p[4] = t.month;
+    p[5] = t.day;
+    p[6] = t.hour;
+    p[7] = t.minute;
+    p[8] = t.second;
+    p[10] = t.weekday;
     apply_terminator(&mut p);
     p
 }
