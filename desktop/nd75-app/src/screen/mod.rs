@@ -7,6 +7,7 @@ mod themes;
 mod weather;
 mod widgets;
 
+use crate::colour_picker::{self, colour_button, hex, PickerState};
 use crate::theme::{self, LINE_STRONG, MUTED, TEXT, TEXT_2};
 use crate::worker::Cmd;
 use chrono::{DateTime, Local, Timelike};
@@ -1018,47 +1019,21 @@ impl ScreenTab {
 
     /// The open colour: picker on the left, hex and Done on the right.
     fn picker(&mut self, ui: &mut Ui, i: usize) {
-        ui.horizontal_top(|ui| {
-            let changed = ui
-                .vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    let a = sv_square(ui, &mut self.hsv);
-                    let b = hue_bar(ui, &mut self.hsv);
-                    a || b
-                })
-                .inner;
-            if changed {
-                let c = self.hsv.to_srgb();
-                *self.custom_slot(i) = c;
-                self.hex = hex(c);
-                self.dirty = true;
-            }
-            ui.add_space(16.0);
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Hex").color(MUTED));
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.hex)
-                        .font(egui::TextStyle::Monospace)
-                        .char_limit(7)
-                        .desired_width(90.0),
-                );
-                if r.changed() {
-                    let t = self.hex.trim().trim_start_matches('#');
-                    if t.len() == 6 {
-                        if let Ok(v) = u32::from_str_radix(t, 16) {
-                            let c = themes::rgb(v);
-                            *self.custom_slot(i) = c;
-                            self.hsv = egui::ecolor::Hsva::from_srgb(c);
-                            self.dirty = true;
-                        }
-                    }
-                }
-                ui.add_space(10.0);
-                if theme::secondary(ui, "Done", true).clicked() {
-                    self.picking = None;
-                }
-            });
-        });
+        let mut c = *self.custom_slot(i);
+        let mut st = PickerState {
+            hex: std::mem::take(&mut self.hex),
+            hsv: self.hsv,
+        };
+        let (changed, done) = colour_picker::picker(ui, &mut st, &mut c);
+        self.hex = st.hex;
+        self.hsv = st.hsv;
+        if changed {
+            *self.custom_slot(i) = c;
+            self.dirty = true;
+        }
+        if done {
+            self.picking = None;
+        }
     }
 
     /// One colour choice: "12:34" in the theme's colours, with its name.
@@ -1174,155 +1149,6 @@ impl ScreenTab {
             }
         }
     }
-}
-
-const PICK_W: f32 = 240.0;
-
-/// Saturation left to right, brightness top to bottom.
-fn sv_square(ui: &mut Ui, hsv: &mut egui::ecolor::Hsva) -> bool {
-    use egui::epaint::{Mesh, Vertex, WHITE_UV};
-    let (rect, r) = ui.allocate_exact_size(vec2(PICK_W, 150.0), Sense::click_and_drag());
-    let mut changed = false;
-    if let Some(p) = r.interact_pointer_pos() {
-        hsv.s = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        hsv.v = 1.0 - ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-        hsv.a = 1.0;
-        changed = true;
-    }
-    const N: u32 = 24;
-    let mut mesh = Mesh::default();
-    for y in 0..=N {
-        for x in 0..=N {
-            let (fx, fy) = (x as f32 / N as f32, y as f32 / N as f32);
-            let c: Color32 = egui::ecolor::Hsva::new(hsv.h, fx, 1.0 - fy, 1.0).into();
-            mesh.vertices.push(Vertex {
-                pos: pos2(
-                    rect.left() + fx * rect.width(),
-                    rect.top() + fy * rect.height(),
-                ),
-                uv: WHITE_UV,
-                color: c,
-            });
-            if x < N && y < N {
-                let i = y * (N + 1) + x;
-                mesh.add_triangle(i, i + 1, i + N + 1);
-                mesh.add_triangle(i + 1, i + N + 2, i + N + 1);
-            }
-        }
-    }
-    let p = ui.painter();
-    p.add(mesh);
-    p.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(1.0_f32, LINE_STRONG),
-        StrokeKind::Outside,
-    );
-    let at = pos2(
-        rect.left() + hsv.s * rect.width(),
-        rect.top() + (1.0 - hsv.v) * rect.height(),
-    );
-    p.circle_stroke(at, 6.0, Stroke::new(2.0_f32, Color32::WHITE));
-    p.circle_stroke(
-        at,
-        7.5,
-        Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
-    );
-    changed
-}
-
-/// The hue, left to right.
-fn hue_bar(ui: &mut Ui, hsv: &mut egui::ecolor::Hsva) -> bool {
-    use egui::epaint::{Mesh, Vertex, WHITE_UV};
-    let (rect, r) = ui.allocate_exact_size(vec2(PICK_W, 14.0), Sense::click_and_drag());
-    let mut changed = false;
-    if let Some(p) = r.interact_pointer_pos() {
-        hsv.h = ((p.x - rect.left()) / rect.width()).clamp(0.0, 0.999);
-        changed = true;
-    }
-    const N: u32 = 36;
-    let mut mesh = Mesh::default();
-    for x in 0..=N {
-        let f = x as f32 / N as f32;
-        let c: Color32 = egui::ecolor::Hsva::new(f, 1.0, 1.0, 1.0).into();
-        let px = rect.left() + f * rect.width();
-        for y in [rect.top(), rect.bottom()] {
-            mesh.vertices.push(Vertex {
-                pos: pos2(px, y),
-                uv: WHITE_UV,
-                color: c,
-            });
-        }
-        if x < N {
-            let i = x * 2;
-            mesh.add_triangle(i, i + 1, i + 2);
-            mesh.add_triangle(i + 1, i + 3, i + 2);
-        }
-    }
-    let p = ui.painter();
-    p.add(mesh);
-    p.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(1.0_f32, LINE_STRONG),
-        StrokeKind::Outside,
-    );
-    let x = rect.left() + hsv.h * rect.width();
-    let mark = Rect::from_center_size(pos2(x, rect.center().y), vec2(5.0, rect.height() + 6.0));
-    p.rect_filled(mark, CornerRadius::same(2), Color32::WHITE);
-    p.rect_stroke(
-        mark,
-        CornerRadius::same(2),
-        Stroke::new(1.0_f32, TEXT),
-        StrokeKind::Outside,
-    );
-    changed
-}
-
-fn hex(c: [u8; 3]) -> String {
-    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
-}
-
-/// A bordered button: colour chip, name, hex code.
-fn colour_button(ui: &mut Ui, label: &str, c: [u8; 3], open: bool) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(vec2(220.0, 34.0), Sense::click());
-    let p = ui.painter();
-    let stroke = if open {
-        Stroke::new(1.5_f32, TEXT)
-    } else if r.hovered() {
-        Stroke::new(1.0_f32, MUTED)
-    } else {
-        Stroke::new(1.0_f32, LINE_STRONG)
-    };
-    p.rect_filled(rect, CornerRadius::same(4), theme::SURFACE);
-    p.rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
-    let chip = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(18.0, 18.0));
-    p.rect_filled(
-        chip,
-        CornerRadius::same(3),
-        Color32::from_rgb(c[0], c[1], c[2]),
-    );
-    p.rect_stroke(
-        chip,
-        CornerRadius::same(3),
-        Stroke::new(1.0_f32, Color32::from_black_alpha(40)),
-        StrokeKind::Inside,
-    );
-    p.text(
-        pos2(chip.right() + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(14.0),
-        TEXT,
-    );
-    p.text(
-        pos2(rect.right() - 10.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        hex(c),
-        FontId::monospace(13.0),
-        TEXT_2,
-    );
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 struct Vec2Ext;

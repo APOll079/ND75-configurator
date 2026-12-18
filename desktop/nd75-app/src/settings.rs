@@ -14,7 +14,6 @@ use nd75_protocol::config::{
 use std::collections::HashMap;
 
 pub struct SettingsTab {
-    bcd: bool,
     os: SystemMode,
     sleep1: u8,
     sleep2: u8,
@@ -28,7 +27,6 @@ pub struct SettingsTab {
 impl SettingsTab {
     pub fn new() -> Self {
         Self {
-            bcd: false,
             os: SystemMode::Windows,
             sleep1: 5,
             sleep2: 30,
@@ -63,23 +61,27 @@ impl SettingsTab {
         };
 
         theme::panel(ui, |ui| {
-            row(ui, "Clock", "Sets the clock on the keyboard's screen to your computer's time. The format the keyboard expects isn't documented and this hasn't been confirmed to work; if the clock doesn't change, try the other encoding.", |ui| {
-            theme::segmented(ui, "Encoding", &mut self.bcd, &[(false, "Byte"), (true, "BCD")]);
-            if theme::primary(ui, "Set the clock", true).clicked() {
-                let n = chrono::Local::now();
-                let t = ClockTime {
-                    year: n.year() as u16,
-                    month: n.month() as u8,
-                    day: n.day() as u8,
-                    hour: n.hour() as u8,
-                    minute: n.minute() as u8,
-                    second: n.second() as u8,
-                    weekday: n.weekday().num_days_from_sunday() as u8,
-                };
-                config("clock", time_sync_payload(&t, self.bcd), &mut self.results);
-            }
-            self.result(ui, "clock", "Sent. Check the keyboard's screen.");
-        });
+            row(
+                ui,
+                "Clock",
+                "Sets the keyboard's clock to your computer's time.",
+                |ui| {
+                    if theme::primary(ui, "Set the clock", true).clicked() {
+                        let n = chrono::Local::now();
+                        let t = ClockTime {
+                            year: n.year() as u16,
+                            month: n.month() as u8,
+                            day: n.day() as u8,
+                            hour: n.hour() as u8,
+                            minute: n.minute() as u8,
+                            second: n.second() as u8,
+                            weekday: n.weekday().num_days_from_sunday() as u8,
+                        };
+                        config("clock", time_sync_payload(&t), &mut self.results);
+                    }
+                    self.result(ui, "clock", "Sent. Check the keyboard's screen.");
+                },
+            );
 
             row(
                 ui,

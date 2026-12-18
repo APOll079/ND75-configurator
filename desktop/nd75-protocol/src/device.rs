@@ -70,6 +70,26 @@ impl Nd75Device {
         Ok(packets)
     }
 
+    /// Read-only probe: `04 18`, then `04 <opcode>` with `[8] = packets`, then
+    /// `packets` replies, then `04 02`. Only for read opcodes found in the
+    /// firmware (0x05, 0x10, 0x12, 0x14, 0x16, 0x22, 0x26). Returns the
+    /// acknowledgement followed by the packets.
+    pub fn read_raw(&mut self, opcode: u8, packets: u8) -> Result<Vec<crate::Packet>> {
+        self.begin_transaction()?;
+        self.control
+            .send_feature(&command_packet_param(opcode, packets))?;
+        ms(LONG_MS / 2);
+        let mut out = vec![self.control.receive_feature()?];
+        if is_ack(&out[0]) {
+            for _ in 0..packets {
+                ms(KEYMAP_PACKET_MS);
+                out.push(self.control.receive_feature()?);
+            }
+        }
+        self.end_transaction()?;
+        Ok(out)
+    }
+
     /// Sends the 9 packets exactly as given (END has `[8]=1`).
     pub fn write_keymap_raw(&mut self, layer: Layer, packets: &Layer9) -> Result<()> {
         self.begin_transaction()?;
