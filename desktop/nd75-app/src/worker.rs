@@ -4,12 +4,15 @@
 //! Nothing here flashes firmware. Keymap writes only happen through
 //! [`Cmd::Write`], which the UI sends after the user confirms the exact bytes.
 
+use crate::screen::{self, Job, JobMode, Place, WeatherData};
 use eframe::egui;
 use nd75_protocol::keymap::{changed_slots, patch_slot, raw_layer_problems, Layer9};
 use nd75_protocol::rgb::RgbState;
+use nd75_protocol::tft::rgba_to_rgb565;
 use nd75_protocol::{Layer, Nd75Device, Packet};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub enum Change {
     /// Set one slot to these 4 bytes, keeping every other byte.
@@ -51,6 +54,8 @@ pub enum Cmd {
     },
     /// Replace every macro on the keyboard (macros::encode_macros output).
     WriteMacros(Vec<Packet>),
+    /// Keep the clock or weather on the screen up to date (None stops).
+    Keep(Option<Job>),
 }
 
 pub struct Written {
@@ -110,14 +115,35 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
         ctx.request_repaint();
     };
 
-    for cmd in rx {
+    let mut keep = Keeper::default();
+    loop {
+        let cmd = match keep.wait() {
+            None => match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            },
+            Some(d) => match rx.recv_timeout(d) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
+        if let Some(cmd) = cmd {
+            handle(cmd, &mut dev, &mut keep, &emit);
+        }
+        keep.run(dev.as_mut(), &emit);
+    }
+}
+
+fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn Fn(Event)) {
+    {
         match cmd {
             Cmd::Connect { fake } => {
-                dev = None;
+                *dev = None;
                 match open(fake) {
                     Ok(mut d) => match d.firmware_version() {
                         Ok(info) => {
-                            dev = Some(d);
+                            *dev = Some(d);
                             emit(Event::Connected {
                                 firmware: info.version,
                                 fake,
@@ -128,14 +154,16 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                     Err(e) => emit(Event::ConnectFailed(e)),
                 }
             }
+            Cmd::Keep(job) => keep.set(job),
             Cmd::Disconnect => {
-                dev = None;
+                *dev = None;
+                keep.set(None);
                 emit(Event::Disconnected);
             }
             Cmd::ReadBoth => {
                 let Some(d) = dev.as_mut() else {
                     emit(Event::Read(Err("Not connected".into())));
-                    continue;
+                    return;
                 };
                 let r = (|| {
                     let base = d.read_keymap_raw(Layer::Base)?;
@@ -152,7 +180,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
             } => {
                 let Some(d) = dev.as_mut() else {
                     emit(Event::Wrote(source, Err("Not connected".into())));
-                    continue;
+                    return;
                 };
                 let r = write(d, layer, &expect, change, &|step| {
                     emit(Event::Step(source, step))
@@ -204,6 +232,115 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                 });
             }
         }
+    }
+}
+
+type Fetched = Result<(WeatherData, Place), String>;
+
+/// "Keep it up to date", run here rather than in the window so it keeps
+/// going when the window isn't drawn (hidden on another workspace).
+#[derive(Default)]
+struct Keeper {
+    job: Option<Job>,
+    due: Option<Instant>,
+    weather: Option<(WeatherData, Place, Instant)>,
+    fetching: Option<Receiver<Fetched>>,
+}
+
+impl Keeper {
+    fn set(&mut self, job: Option<Job>) {
+        if job == self.job {
+            return;
+        }
+        let same = matches!((&job, &self.job), (Some(a), Some(b)) if a.same_weather(b));
+        if !same {
+            self.weather = None;
+            self.fetching = None;
+        }
+        self.due = job.as_ref().map(|_| Instant::now());
+        self.job = job;
+    }
+
+    /// How long to wait for a command before running again; None = no job.
+    fn wait(&self) -> Option<Duration> {
+        self.job.as_ref()?;
+        if self.fetching.is_some() {
+            return Some(Duration::from_millis(300));
+        }
+        Some(self.due?.saturating_duration_since(Instant::now()))
+    }
+
+    fn run(&mut self, dev: Option<&mut Nd75Device>, emit: &dyn Fn(Event)) {
+        let Some(job) = self.job.clone() else { return };
+        if let Some(rx) = &self.fetching {
+            match rx.try_recv() {
+                Ok(Ok((d, p))) => {
+                    self.fetching = None;
+                    self.weather = Some((d, p, Instant::now()));
+                }
+                Ok(Err(e)) => {
+                    self.fetching = None;
+                    self.due = Some(Instant::now() + Duration::from_secs(60));
+                    emit(Event::Done {
+                        what: "screen",
+                        result: Err(e),
+                    });
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.fetching = None,
+            }
+        }
+        if self.due.is_none_or(|d| Instant::now() < d) {
+            return;
+        }
+        let canvas = match job.mode {
+            JobMode::Clock => screen::render_job_clock(&job),
+            JobMode::Weather => {
+                let fresh = self
+                    .weather
+                    .as_ref()
+                    .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(14 * 60));
+                match fresh {
+                    Some((d, _, _)) => screen::render_job_weather(&job, d),
+                    None => {
+                        let known = self.weather.as_ref().map(|(_, p, _)| p.clone());
+                        let (tx, rx) = channel();
+                        let j = job.clone();
+                        thread::spawn(move || {
+                            let _ = tx.send(screen::fetch_weather(&j, known));
+                        });
+                        self.fetching = Some(rx);
+                        return;
+                    }
+                }
+            }
+        };
+        let result = match dev {
+            Some(d) => d
+                .upload_image(&rgba_to_rgb565(&canvas.rgba), &[0], &mut |sent, total| {
+                    emit(Event::UploadProgress(sent, total))
+                })
+                .map_err(|e| e.to_string()),
+            None => Err("Not connected".into()),
+        };
+        let ok = result.is_ok();
+        emit(Event::Done {
+            what: "screen",
+            result,
+        });
+        // Clock: just after the next minute starts. Weather: every 15
+        // minutes. Sooner after a failure.
+        let wait = match (job.mode, ok) {
+            (_, false) => Duration::from_secs(20),
+            (JobMode::Clock, true) => {
+                use chrono::Timelike;
+                let s = chrono::Local::now().second() as u64;
+                Duration::from_secs(61 - s.min(59))
+            }
+            (JobMode::Weather, true) => Duration::from_secs(15 * 60),
+        };
+        self.due = Some(Instant::now() + wait);
     }
 }
 

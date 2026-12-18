@@ -253,3 +253,39 @@ pub fn colors_at(theme: &Theme, inverted: bool, phase: f32) -> Colors {
         base
     }
 }
+
+/// "#rrggbb,#rrggbb,#rrggbb" (background, text, accent).
+pub fn to_hex(c: Colors) -> String {
+    let h = |x: Rgb| format!("#{:02x}{:02x}{:02x}", x[0], x[1], x[2]);
+    format!("{},{},{}", h(c.bg), h(c.fg), h(c.accent))
+}
+
+pub fn from_hex(s: &str) -> Option<Colors> {
+    let mut it = s.split(',').map(|p| {
+        let p = p.trim().strip_prefix('#')?;
+        (p.len() == 6).then(|| u32::from_str_radix(p, 16).ok().map(rgb))?
+    });
+    let c = Colors {
+        bg: it.next()??,
+        fg: it.next()??,
+        accent: it.next()??,
+    };
+    it.next().is_none().then_some(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_round_trip() {
+        let c = Colors {
+            bg: [1, 2, 3],
+            fg: [0xff, 0x80, 0],
+            accent: [0x12, 0x34, 0x56],
+        };
+        assert_eq!(from_hex(&to_hex(c)), Some(c));
+        assert_eq!(from_hex("#000000,#ffffff"), None);
+        assert_eq!(from_hex("nonsense"), None);
+    }
+}

@@ -46,7 +46,7 @@ impl Mode {
             Mode::Clock => "Clock",
             Mode::Text => "Text",
             Mode::Weather => "Weather",
-            Mode::Picture => "Picture",
+            Mode::Picture => "Image or GIF",
         }
     }
     /// Seconds between refreshes while "Keep it up to date" is on.
@@ -85,6 +85,8 @@ pub enum JobMode {
 pub struct Job {
     pub mode: JobMode,
     theme: &'static str,
+    /// Your own colours, used instead of the theme when set.
+    custom: Option<themes::Colors>,
     inverted: bool,
     location: String,
     unit: Unit,
@@ -95,6 +97,7 @@ impl Job {
         serde_json::json!({
             "mode": match self.mode { JobMode::Clock => "clock", JobMode::Weather => "weather" },
             "theme": self.theme,
+            "custom": self.custom.map(themes::to_hex),
             "inverted": self.inverted,
             "location": self.location,
             "unit": match self.unit { Unit::C => "C", Unit::F => "F" },
@@ -115,6 +118,7 @@ impl Job {
                 _ => return None,
             },
             theme,
+            custom: v["custom"].as_str().and_then(themes::from_hex),
             inverted: v["inverted"].as_bool().unwrap_or(false),
             location: v["location"].as_str().unwrap_or("").to_owned(),
             unit: if v["unit"].as_str() == Some("F") {
@@ -125,12 +129,21 @@ impl Job {
         })
     }
 
+    /// Same place and unit, so weather already fetched still applies.
+    pub fn same_weather(&self, other: &Job) -> bool {
+        self.location == other.location && self.unit == other.unit
+    }
+
     fn colors(&self) -> themes::Colors {
         let t = THEMES
             .iter()
             .find(|t| t.id == self.theme)
             .unwrap_or(&THEMES[DEFAULT_THEME]);
-        colors_at(t, self.inverted, 0.0)
+        match self.custom {
+            Some(c) if self.inverted => themes::invert(c),
+            Some(c) => c,
+            None => colors_at(t, self.inverted, 0.0),
+        }
     }
 }
 
@@ -150,6 +163,9 @@ pub struct ScreenTab {
     mode: Mode,
     text: String,
     theme: usize,
+    /// Your own colours; `use_custom` picks them over the theme.
+    custom: themes::Colors,
+    use_custom: bool,
     inverted: bool,
     phase: f32,
     last_phase: Instant,
@@ -170,8 +186,10 @@ pub struct ScreenTab {
     frame: usize,
     frame_at: Instant,
 
-    keep_up: bool,
-    next_push: Option<Instant>,
+    /// What "Keep updated" is sending, fixed when it was started.
+    keeping: Option<Job>,
+    /// The job last handed to the USB thread for "Keep it up to date".
+    kept: Option<Job>,
     /// (sent, total) while an upload is running.
     sending: Option<(usize, usize)>,
     status: Status,
@@ -180,6 +198,8 @@ pub struct ScreenTab {
     dirty: bool,
     shown_minute: u32,
     right_height: f32,
+    /// Height of the send block under the preview, from the last frame.
+    send_height: f32,
 }
 
 impl ScreenTab {
@@ -188,6 +208,8 @@ impl ScreenTab {
             mode: Mode::Clock,
             text: "HELLO".into(),
             theme: DEFAULT_THEME,
+            custom: THEMES[DEFAULT_THEME].colors,
+            use_custom: false,
             inverted: false,
             phase: 0.0,
             last_phase: Instant::now(),
@@ -205,33 +227,55 @@ impl ScreenTab {
             path_input: String::new(),
             frame: 0,
             frame_at: Instant::now(),
-            keep_up: false,
-            next_push: None,
+            keeping: None,
+            kept: None,
             sending: None,
             status: Status::None,
             tex: None,
             dirty: true,
             shown_minute: u32::MAX,
             right_height: 0.0,
+            send_height: 0.0,
         }
     }
 
-    /// The job to hand to the background helper when the window closes:
-    /// only while "Keep it up to date" is on for the clock or weather.
+    /// What is being kept up to date, for the USB thread and for the
+    /// background helper when the window closes.
     pub fn background_job(&self) -> Option<Job> {
-        if !self.keep_up {
-            return None;
-        }
+        self.keeping.clone()
+    }
+
+    /// One line for the top bar while updates run, e.g. "Clock on the
+    /// keyboard, updated every minute".
+    pub fn keeping_label(&self) -> Option<&'static str> {
+        Some(match self.keeping.as_ref()?.mode {
+            JobMode::Clock => "Updating the clock on the keyboard",
+            JobMode::Weather => "Updating the weather on the keyboard",
+        })
+    }
+
+    pub fn stop_keeping(&mut self) {
+        self.keeping = None;
+    }
+
+    /// The current clock or weather settings as a job.
+    fn current_job(&self) -> Option<Job> {
         let mode = match self.mode {
             Mode::Clock => JobMode::Clock,
-            Mode::Weather if !self.location.trim().is_empty() => JobMode::Weather,
+            Mode::Weather => JobMode::Weather,
             _ => return None,
+        };
+        // Weather follows the place last looked up, not each key typed.
+        let location = match mode {
+            JobMode::Weather => self.place.as_ref()?.query.clone(),
+            JobMode::Clock => String::new(),
         };
         Some(Job {
             mode,
             theme: self.theme().id,
+            custom: self.use_custom.then_some(self.custom),
             inverted: self.inverted,
-            location: self.location.clone(),
+            location,
             unit: self.unit,
         })
     }
@@ -243,19 +287,21 @@ impl ScreenTab {
             .position(|t| t.id == job.theme)
             .unwrap_or(DEFAULT_THEME);
         self.inverted = job.inverted;
+        if let Some(c) = job.custom {
+            self.custom = c;
+            self.use_custom = true;
+        }
         self.location = job.location.clone();
         self.unit = job.unit;
         self.mode = match job.mode {
             JobMode::Clock => Mode::Clock,
             JobMode::Weather => Mode::Weather,
         };
-        self.keep_up = true;
+        self.keeping = Some(job.clone());
         self.dirty = true;
         if self.mode == Mode::Weather {
             self.start_weather(ctx, false);
         }
-        // Send soon after connecting, then on the usual schedule.
-        self.next_push = Some(Instant::now() + Duration::from_secs(2));
     }
 
     fn theme(&self) -> &'static Theme {
@@ -263,12 +309,36 @@ impl ScreenTab {
     }
 
     fn animated(&self) -> bool {
-        self.theme().animate.is_some() && self.mode != Mode::Picture
+        !self.use_custom && self.theme().animate.is_some() && self.mode != Mode::Picture
+    }
+
+    /// The colours to draw with now.
+    fn colors(&self) -> themes::Colors {
+        if self.use_custom {
+            if self.inverted {
+                themes::invert(self.custom)
+            } else {
+                self.custom
+            }
+        } else {
+            colors_at(self.theme(), self.inverted, self.phase)
+        }
+    }
+
+    /// Your own colours as "#rrggbb,#rrggbb,#rrggbb", for saving.
+    pub fn custom_colours(&self) -> String {
+        themes::to_hex(self.custom)
+    }
+
+    pub fn set_custom_colours(&mut self, s: &str) {
+        if let Some(c) = themes::from_hex(s) {
+            self.custom = c;
+        }
     }
 
     /// Draw the current widget screen (not for pictures).
     fn render(&self) -> Option<Canvas> {
-        let c = colors_at(self.theme(), self.inverted, self.phase);
+        let c = self.colors();
         Some(match self.mode {
             Mode::Clock => widgets::render_clock(Local::now().naive_local(), &c),
             Mode::Text => widgets::render_text(&self.text, &c),
@@ -289,8 +359,6 @@ impl ScreenTab {
             return;
         }
         self.mode = mode;
-        self.keep_up = false;
-        self.next_push = None;
         self.status = Status::None;
         self.dirty = true;
         if mode == Mode::Weather {
@@ -343,7 +411,6 @@ impl ScreenTab {
                         self.weather = WeatherState::Err(e.clone());
                         if push {
                             self.status = Status::Error(e);
-                            self.next_push = self.mode.interval().map(|d| Instant::now() + d);
                         }
                     }
                 }
@@ -428,6 +495,8 @@ impl ScreenTab {
 
     /// "Show on keyboard" for the current mode.
     fn show_on_keyboard(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
+        // Showing something once replaces what was being kept up to date.
+        self.keeping = None;
         match self.mode {
             Mode::Picture => self.push_picture(send),
             Mode::Weather => {
@@ -444,18 +513,20 @@ impl ScreenTab {
         self.sending.is_some() || self.push_after_weather
     }
 
-    /// Called every frame, on every tab (for "Keep it up to date").
+    /// Called every frame, on every tab. The updates themselves run on the
+    /// USB thread, so they carry on when the window isn't being drawn.
     pub fn tick(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
         self.poll(ctx, send);
-        if self.keep_up {
-            ctx.request_repaint_after(Duration::from_secs(1));
-            if let (Some(due), false) = (self.next_push, self.busy()) {
-                if Instant::now() >= due {
-                    self.next_push = None;
-                    self.show_on_keyboard(ctx, send);
-                }
-            }
+        let want = self.background_job();
+        if want != self.kept {
+            send(Cmd::Keep(want.clone()));
+            self.kept = want;
         }
+    }
+
+    /// After connecting or disconnecting, hand the job over again.
+    pub fn forget_kept(&mut self) {
+        self.kept = None;
     }
 
     pub fn on_progress(&mut self, sent: usize, total: usize) {
@@ -464,7 +535,6 @@ impl ScreenTab {
 
     pub fn on_done(&mut self, result: Result<(), String>) {
         self.sending = None;
-        self.next_push = self.mode.interval().map(|d| Instant::now() + d);
         self.status = match result {
             Ok(()) => Status::Sent(Local::now()),
             Err(e) => Status::Error(e),
@@ -492,18 +562,17 @@ impl ScreenTab {
         let right = ui
             .horizontal_top(|ui| {
                 ui.add_space(LEFT_COL);
-                ui.vertical(|ui| self.controls(ui, &ctx, send)).response
+                ui.vertical(|ui| self.controls(ui, &ctx)).response
             })
             .inner;
         self.right_height = right.rect.height();
-        self.paint_preview(ui, left_x, top);
+        self.paint_preview(ui, left_x, top, &ctx, send);
     }
 
     fn handle_drops(&mut self, ctx: &Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if let Some(path) = dropped.into_iter().find_map(|f| f.path) {
             self.mode = Mode::Picture;
-            self.keep_up = false;
             self.load_picture(ctx, path);
         }
     }
@@ -563,19 +632,26 @@ impl ScreenTab {
         }
     }
 
-    /// The keyboard's screen in a dark bezel. It follows the page while the
-    /// controls beside it scroll.
-    fn paint_preview(&self, ui: &mut Ui, x: f32, col_top: f32) {
+    /// The keyboard's screen in a dark bezel with the Show on keyboard button
+    /// under it. Both follow the page while the controls beside them scroll.
+    fn paint_preview(
+        &mut self,
+        ui: &mut Ui,
+        x: f32,
+        col_top: f32,
+        ctx: &Context,
+        send: &dyn Fn(Cmd),
+    ) {
         let screen = vec2(SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32) * PREVIEW_SCALE;
         let bezel = screen + Vec2Ext::pad(BEZEL_PAD);
         let caption_w = bezel.x;
         let caption = ui.painter().layout(
-            "Preview. Nothing changes on the keyboard until you press Show on keyboard.".into(),
+            "Preview. The keyboard only changes when you press the button below.".into(),
             FontId::proportional(13.0),
             MUTED,
             caption_w,
         );
-        let total_h = bezel.y + 8.0 + caption.size().y;
+        let total_h = bezel.y + 8.0 + caption.size().y + 18.0 + self.send_height;
         let room = (self.right_height - total_h).max(0.0);
         let view_top = ui.clip_rect().min.y + 6.0;
         let y = (view_top - col_top).clamp(0.0, room) + col_top;
@@ -592,7 +668,7 @@ impl ScreenTab {
             let msg = if self.picture_rx.is_some() {
                 "Reading the picture…"
             } else {
-                "Choose a picture to see it here"
+                "Choose an image or GIF"
             };
             p.text(
                 inner.center(),
@@ -602,10 +678,20 @@ impl ScreenTab {
                 Color32::from_white_alpha(130),
             );
         }
+        let caption_h = caption.size().y;
         p.galley(pos2(x, outer.bottom() + 8.0), caption, MUTED);
+
+        let send_top = outer.bottom() + 8.0 + caption_h + 18.0;
+        let area = Rect::from_min_size(pos2(x, send_top), vec2(caption_w, 10_000.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        child.set_width(caption_w);
+        self.send_section(&mut child, ctx, send);
+        let used = child.min_rect();
+        self.send_height = used.height();
+        ui.expand_to_include_rect(used);
     }
 
-    fn controls(&mut self, ui: &mut Ui, ctx: &Context, send: &dyn Fn(Cmd)) {
+    fn controls(&mut self, ui: &mut Ui, ctx: &Context) {
         theme::panel(ui, |ui| {
             theme::heading(ui, "What to show");
             ui.add_space(4.0);
@@ -628,8 +714,6 @@ impl ScreenTab {
         if self.mode != Mode::Picture {
             self.colours_section(ui);
         }
-        ui.add_space(14.0);
-        self.send_section(ui, ctx, send);
         ui.add_space(20.0);
     }
 
@@ -702,10 +786,10 @@ impl ScreenTab {
 
     fn picture_section(&mut self, ui: &mut Ui, ctx: &Context) {
         theme::panel(ui, |ui| {
-            theme::heading(ui, "Picture");
+            theme::heading(ui, "Image or GIF");
             ui.label(
                 RichText::new(format!(
-                    "Any image is cropped to fill the screen. Animated GIFs play on the keyboard (the first {} frames).",
+                    "Cropped to fill the screen. GIFs play up to {} frames.",
                     picture::MAX_FRAMES
                 ))
                 .color(MUTED),
@@ -714,9 +798,9 @@ impl ScreenTab {
             let loading = self.picture_rx.is_some();
             ui.horizontal(|ui| {
                 let label = if self.picture.is_some() {
-                    "Choose another…"
+                    "Choose another file…"
                 } else {
-                    "Choose a picture…"
+                    "Choose a file…"
                 };
                 if theme::secondary(ui, label, !loading && self.file_rx.is_none()).clicked() {
                     self.pick_file(ctx);
@@ -731,10 +815,10 @@ impl ScreenTab {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Or a file path:").color(MUTED));
+                ui.label(RichText::new("Or paste a path:").color(MUTED));
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.path_input)
-                        .hint_text("press Enter to load, or drop a file here")
+                        .hint_text("then press Enter, or drop a file on the window")
                         .desired_width(320.0),
                 );
                 if r.lost_focus()
@@ -761,14 +845,48 @@ impl ScreenTab {
                     }
                 });
             });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Your own").color(MUTED));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                let own = Theme {
+                    id: "custom",
+                    name: "Custom",
+                    group: Group::Classic,
+                    colors: self.custom,
+                    animate: None,
+                };
+                if self.swatch(ui, &own, self.use_custom) && !self.use_custom {
+                    // Start from the colours picked so far.
+                    self.custom = colors_at(self.theme(), false, self.phase);
+                    self.use_custom = true;
+                    self.dirty = true;
+                }
+                if self.use_custom {
+                    ui.add_space(8.0);
+                    for (label, c) in [
+                        ("Background", &mut self.custom.bg),
+                        ("Text", &mut self.custom.fg),
+                        ("Accent", &mut self.custom.accent),
+                    ] {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(label).color(TEXT_2).size(13.0));
+                            if egui::color_picker::color_edit_button_srgb(ui, c).changed() {
+                                self.dirty = true;
+                            }
+                        });
+                    }
+                }
+            });
             for group in Group::ALL {
                 ui.add_space(6.0);
                 ui.label(RichText::new(group.name()).color(MUTED));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                     for (i, t) in THEMES.iter().enumerate().filter(|(_, t)| t.group == group) {
-                        if self.swatch(ui, t, i == self.theme) {
+                        if self.swatch(ui, t, !self.use_custom && i == self.theme) {
                             self.theme = i;
+                            self.use_custom = false;
                             self.dirty = true;
                         }
                     }
@@ -833,47 +951,44 @@ impl ScreenTab {
     }
 
     fn send_section(&mut self, ui: &mut Ui, ctx: &Context, send: &dyn Fn(Cmd)) {
-        theme::rule(ui);
-        ui.add_space(12.0);
         let can = match self.mode {
             Mode::Picture => self.picture.is_some(),
             Mode::Weather => !self.location.trim().is_empty(),
             _ => true,
         };
-        let interval = self.mode.interval();
-        ui.horizontal(|ui| {
-            if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
-                self.show_on_keyboard(ctx, send);
-            }
-            if interval.is_some()
-                && ui
-                    .checkbox(&mut self.keep_up, "Keep it up to date")
-                    .changed()
-            {
-                if self.keep_up {
-                    self.show_on_keyboard(ctx, send);
-                } else {
-                    self.next_push = None;
-                }
-            }
-        });
-        if let Some(d) = interval {
-            let every = if d.as_secs() == 60 {
-                "minute".to_owned()
-            } else {
-                format!("{} minutes", d.as_secs() / 60)
-            };
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(format!(
-                    "The keyboard can\u{2019}t update the {} by itself. With this ticked, this app sends a new one every {every}. After you close the window, a small helper without a window keeps doing it until you open the app again.",
-                    self.mode.name().to_lowercase()
-                ))
-                .color(MUTED),
-            );
+        if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
+            self.show_on_keyboard(ctx, send);
         }
-        ui.add_space(6.0);
-        let every = interval.map(|d| d.as_secs() / 60);
+        if let Some(every) = self.mode.interval() {
+            ui.add_space(6.0);
+            let job = self.current_job();
+            let running = job.is_some() && job == self.keeping;
+            if !running
+                && theme::secondary(ui, "Keep updated", job.is_some() && !self.busy()).clicked()
+            {
+                self.keeping = job;
+                self.status = Status::None;
+            }
+            if running {
+                let every = match every.as_secs() / 60 {
+                    1 => "minute".to_owned(),
+                    n => format!("{n} minutes"),
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Updates every {every}, also with the window closed."
+                    ))
+                    .color(MUTED),
+                );
+            }
+        }
+        if self.keeping.is_some() {
+            ui.add_space(6.0);
+            if theme::secondary(ui, "Stop updating", true).clicked() {
+                self.keeping = None;
+            }
+        }
+        ui.add_space(8.0);
         if let Some((sent, total)) = self.sending {
             let pct = (sent * 100)
                 .checked_div(total)
@@ -886,24 +1001,9 @@ impl ScreenTab {
         } else {
             match &self.status {
                 Status::Error(e) => theme::note(ui, false, e),
-                Status::Sent(at) if self.keep_up && every.is_some() => {
-                    let e = every.unwrap_or(1);
-                    let when = if e == 1 {
-                        "minute".to_owned()
-                    } else {
-                        format!("{e} minutes")
-                    };
-                    theme::note(
-                        ui,
-                        true,
-                        &format!("On the keyboard, updated every {when}, also after you close the window."),
-                    )
+                Status::Sent(at) => {
+                    theme::note(ui, true, &format!("Sent at {}.", at.format("%H:%M")))
                 }
-                Status::Sent(at) => theme::note(
-                    ui,
-                    true,
-                    &format!("On the keyboard since {}.", at.format("%H:%M")),
-                ),
                 Status::None => {}
             }
         }

@@ -62,6 +62,7 @@ const HEADER_DIM: egui::Color32 = egui::Color32::from_rgb(0xdc, 0xf2, 0xee);
 const K_VARIANT: &str = "layout";
 const K_LEGENDS: &str = "legends";
 const K_CASE: &str = "case";
+const K_SCREEN_COLOURS: &str = "screen-colours";
 const K_TAB: &str = "tab";
 
 impl App {
@@ -87,6 +88,9 @@ impl App {
         // The background helper holds the keyboard while the window is
         // closed; stop it and carry on with what it was showing.
         let mut screen = screen::ScreenTab::new();
+        if let Some(c) = get(K_SCREEN_COLOURS) {
+            screen.set_custom_colours(&c);
+        }
         if !want_fake && background::stop_running() {
             if let Some(job) = background::load_job() {
                 screen.resume(&cc.egui_ctx, &job);
@@ -118,9 +122,13 @@ impl App {
                 Event::Connected { firmware, fake } => {
                     self.conn = Conn::Connected { firmware, fake };
                     self.keymap = keymap::KeymapTab::new();
+                    self.screen.forget_kept();
                 }
                 Event::ConnectFailed(m) => self.conn = Conn::Failed(m),
-                Event::Disconnected => self.conn = Conn::Disconnected,
+                Event::Disconnected => {
+                    self.conn = Conn::Disconnected;
+                    self.screen.forget_kept();
+                }
                 Event::Read(r) => self.keymap.on_read(r),
                 Event::Step(worker::Source::Keymap, s) => self.keymap.on_step(s),
                 Event::Wrote(worker::Source::Keymap, r) => {
@@ -187,6 +195,26 @@ impl App {
                 if r.clicked() {
                     self.worker.send(Cmd::Disconnect);
                 }
+                if let Some(label) = self.screen.keeping_label() {
+                    ui.add_space(14.0);
+                    let stop = ui
+                        .add(
+                            egui::Label::new(RichText::new("Stop").color(light).size(13.5))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if stop.hovered() {
+                        ui.painter().hline(
+                            stop.rect.x_range(),
+                            stop.rect.bottom(),
+                            Stroke::new(1.0_f32, light),
+                        );
+                    }
+                    if stop.clicked() {
+                        self.screen.stop_keeping();
+                    }
+                    ui.label(RichText::new(label).color(dim).size(13.5));
+                }
             });
         });
         ui.add_space(10.0);
@@ -252,17 +280,10 @@ impl App {
                 }
                 ui.add_space(14.0);
                 let busy = matches!(self.conn, Conn::Connecting);
-                ui.horizontal(|ui| {
-                    if theme::primary(ui, if busy { "Connecting…" } else { "Connect" }, !busy).clicked() {
-                        self.conn = Conn::Connecting;
-                        self.worker.send(Cmd::Connect { fake: self.want_fake });
-                    }
-                    if !self.want_fake && theme::link(ui, "Try without a keyboard").on_hover_text("Uses a pretend ND75 so you can look around. Nothing is sent anywhere.").clicked() {
-                        self.want_fake = true;
-                        self.conn = Conn::Connecting;
-                        self.worker.send(Cmd::Connect { fake: true });
-                    }
-                });
+                if theme::primary(ui, if busy { "Connecting…" } else { "Connect" }, !busy).clicked() {
+                    self.conn = Conn::Connecting;
+                    self.worker.send(Cmd::Connect { fake: self.want_fake });
+                }
                 if let Conn::Failed(m) = &self.conn {
                     ui.add_space(8.0);
                     theme::note(ui, false, m);
@@ -392,6 +413,7 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(K_SCREEN_COLOURS, self.screen.custom_colours());
         storage.set_string(
             K_VARIANT,
             match self.variant {
