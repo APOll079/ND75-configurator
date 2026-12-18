@@ -1,0 +1,176 @@
+//! Settings tab. Port of `SettingsView.tsx` (without screen language).
+
+use crate::keyboard::CaseColor;
+use crate::theme::{self, medium, MUTED, TEXT_2};
+use crate::worker::Cmd;
+use chrono::{Datelike, Timelike};
+use eframe::egui::{self, RichText, Ui};
+use nd75_data::layout::Variant;
+use nd75_data::legends::LegendSet;
+use nd75_protocol::config::{
+    sleep_timer_payload, system_mode_payload, time_sync_payload, win_lock_payload, ClockTime,
+    SystemMode,
+};
+use std::collections::HashMap;
+
+pub struct SettingsTab {
+    bcd: bool,
+    os: SystemMode,
+    sleep1: u8,
+    sleep2: u8,
+    win_locked: bool,
+    /// Result per action ("clock", "os", ...).
+    pub results: HashMap<&'static str, Result<(), String>>,
+}
+
+impl SettingsTab {
+    pub fn new() -> Self {
+        Self {
+            bcd: false,
+            os: SystemMode::Windows,
+            sleep1: 5,
+            sleep2: 30,
+            win_locked: false,
+            results: HashMap::new(),
+        }
+    }
+
+    fn result(&self, ui: &mut Ui, what: &str, ok_text: &str) {
+        match self.results.get(what) {
+            Some(Ok(())) => theme::note(ui, true, ok_text),
+            Some(Err(e)) => theme::note(ui, false, e),
+            None => {}
+        }
+    }
+
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        variant: &mut Variant,
+        legends: &mut LegendSet,
+        case: &mut CaseColor,
+        send: &dyn Fn(Cmd),
+    ) {
+        theme::page_header(ui, "Keyboard settings", "", |_| {});
+        ui.add_space(10.0);
+
+        let config = |what: &'static str, payload, results: &mut HashMap<_, _>| {
+            results.remove(what);
+            send(Cmd::Config { what, payload });
+        };
+
+        theme::panel(ui, |ui| {
+            row(ui, "Clock", "Sets the clock on the keyboard's screen to your computer's time. The format the keyboard expects isn't documented and this hasn't been confirmed to work; if the clock doesn't change, try the other encoding.", |ui| {
+            theme::segmented(ui, "Encoding", &mut self.bcd, &[(false, "Byte"), (true, "BCD")]);
+            if theme::primary(ui, "Set the clock", true).clicked() {
+                let n = chrono::Local::now();
+                let t = ClockTime {
+                    year: n.year() as u16,
+                    month: n.month() as u8,
+                    day: n.day() as u8,
+                    hour: n.hour() as u8,
+                    minute: n.minute() as u8,
+                    second: n.second() as u8,
+                    weekday: n.weekday().num_days_from_sunday() as u8,
+                };
+                config("clock", time_sync_payload(&t, self.bcd), &mut self.results);
+            }
+            self.result(ui, "clock", "Sent. Check the keyboard's screen.");
+        });
+
+            row(
+                ui,
+                "Operating system",
+                "Same as Fn+A (Windows) and Fn+S (Mac) on the keyboard.",
+                |ui| {
+                    let mut mac = self.os == SystemMode::Mac;
+                    theme::segmented(ui, "", &mut mac, &[(false, "Windows"), (true, "Mac")]);
+                    self.os = if mac {
+                        SystemMode::Mac
+                    } else {
+                        SystemMode::Windows
+                    };
+                    if theme::secondary(ui, "Apply", true).clicked() {
+                        config("os", system_mode_payload(self.os), &mut self.results);
+                    }
+                    self.result(ui, "os", "Applied.");
+                },
+            );
+
+            row(ui, "Sleep timers", "After the first time the backlight turns off. After the second, Bluetooth disconnects and the keyboard goes into deep standby. Defaults: 5 and 30 minutes.", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Backlight off after").color(TEXT_2));
+                ui.add(egui::DragValue::new(&mut self.sleep1).range(1..=60).suffix(" min"));
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Standby after").color(TEXT_2));
+                ui.add(egui::DragValue::new(&mut self.sleep2).range(1..=240).suffix(" min"));
+            });
+            if theme::secondary(ui, "Apply", true).clicked() {
+                config("sleep", sleep_timer_payload(self.sleep1, self.sleep2), &mut self.results);
+            }
+            self.result(ui, "sleep", "Applied.");
+        });
+
+            row(ui, "Windows key", "Same as Fn+Win.", |ui| {
+                if ui
+                    .checkbox(&mut self.win_locked, "Windows key off")
+                    .changed()
+                {
+                    config("win", win_lock_payload(self.win_locked), &mut self.results);
+                }
+                self.result(
+                    ui,
+                    "win",
+                    if self.win_locked {
+                        "The Windows key is off."
+                    } else {
+                        "The Windows key is on."
+                    },
+                );
+            });
+        });
+
+        ui.add_space(22.0);
+        ui.label(RichText::new("Appearance").font(theme::semibold(18.0)));
+        ui.add_space(8.0);
+        theme::panel(ui, |ui| {
+            row(
+                ui,
+                "Layout",
+                "Which board to draw. ISO has the tall Enter and the extra key left of Z.",
+                |ui| {
+                    theme::segmented(
+                        ui,
+                        "",
+                        variant,
+                        &[(Variant::Iso, "ISO"), (Variant::Ansi, "ANSI")],
+                    );
+                },
+            );
+            row(ui, "Key labels", "Which characters to print on the keys. Only changes the drawing; your computer's keyboard layout decides what is typed.", |ui| {
+            theme::segmented(ui, "", legends, &[(LegendSet::Swedish, "Swedish"), (LegendSet::Us, "US")]);
+        });
+            row(ui, "Case colour", "The ND75's four case colours, taken from Chilkey's product photos. Only changes the drawing.", |ui| {
+                theme::segmented(ui, "", case, &CaseColor::ALL);
+            });
+        });
+    }
+}
+
+/// Title and explanation on the left, controls on the right.
+fn row(ui: &mut Ui, title: &str, body: &str, controls: impl FnOnce(&mut Ui)) {
+    // A line between rows; none above the first row of a panel.
+    if ui.cursor().top() - ui.min_rect().top() > 1.0 {
+        ui.add_space(14.0);
+        theme::rule(ui);
+        ui.add_space(14.0);
+    }
+    ui.columns(2, |c| {
+        c[0].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.label(RichText::new(title).font(medium(16.0)));
+            ui.label(RichText::new(body).color(MUTED).size(14.0));
+        });
+        c[1].with_layout(egui::Layout::top_down(egui::Align::Min), controls);
+    });
+}

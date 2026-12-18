@@ -1,0 +1,366 @@
+//! A pretend ND75 for tests and for running the app without a keyboard
+//! (`ND75_FAKE=1`). It answers DEVICE_INFO, keymap reads/writes (keeping what
+//! was written), RGB/config writes, and TFT uploads.
+//!
+//! Default layers: `nd75-layout-base.json` has labels per slot but its
+//! `keycode` fields are not reliable HID usages (some are bitmasks, some are
+//! blank or mixed hex/decimal), so the layers here are built from the *labels*
+//! (slot = page * 16 + pageNumber) into the wire format the keyboard really
+//! uses: keys as `[2, 0, usage, 0]`, modifiers as `[2, mask, 0, 0]`. The Fn
+//! key itself is unbound and the Fn layer keeps the base bindings except the
+//! 12 slots whose Fn function is a firmware default (stored as zeros, like the
+//! real keyboard).
+use crate::commands::{op, KEYMAP_PACKET_COUNT, MAX_KEY_SLOTS};
+use crate::keymap::Layer9;
+use crate::packet::{ack_packet, apply_terminator, empty_packet};
+use crate::{Layer, Packet, Result, Transport};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub struct FakeState {
+    pub base: Layer9,
+    pub fn_layer: Layer9,
+    /// Every opcode received, in order (byte `[1]` of each command packet;
+    /// keymap/RGB/config payload packets are not commands and are not listed).
+    pub ops: Vec<u8>,
+    /// Count of keymap writes (both layers).
+    pub writes: usize,
+    pub writes_base: usize,
+    pub writes_fn: usize,
+    /// Last RGB state payload written (64 bytes), if any.
+    pub last_rgb: Option<Packet>,
+    /// Every WRITE_CONFIG payload written.
+    pub configs: Vec<Packet>,
+    /// Completed TFT_BEGIN uploads.
+    pub uploads: usize,
+    /// The last macro write's packets.
+    pub macros: Vec<Packet>,
+    /// Output chunks received on the screen interface.
+    pub screen_chunks: Vec<Vec<u8>>,
+    /// Firmware version bytes: `[8]` = minor, `[9]` = major (12 -> "V12").
+    pub version: u8,
+    responses: VecDeque<Packet>,
+    screen_inputs: VecDeque<Vec<u8>>,
+    payload: Option<Payload>,
+}
+
+#[derive(Clone, Copy)]
+enum PayloadKind {
+    Keymap(Layer),
+    Rgb,
+    Config,
+    Macros,
+}
+
+struct Payload {
+    kind: PayloadKind,
+    remaining: usize,
+    packets: Vec<Packet>,
+}
+
+/// Slot -> wire bytes of the default base layer.
+const DEFAULT_BASE: &[(usize, [u8; 4])] = &[
+    (1, [0x02, 0x00, 0x29, 0x00]),
+    (2, [0x02, 0x00, 0x3a, 0x00]),
+    (3, [0x02, 0x00, 0x3b, 0x00]),
+    (4, [0x02, 0x00, 0x3c, 0x00]),
+    (5, [0x02, 0x00, 0x3d, 0x00]),
+    (6, [0x02, 0x00, 0x3e, 0x00]),
+    (7, [0x02, 0x00, 0x3f, 0x00]),
+    (8, [0x02, 0x00, 0x40, 0x00]),
+    (9, [0x02, 0x00, 0x41, 0x00]),
+    (10, [0x02, 0x00, 0x42, 0x00]),
+    (11, [0x02, 0x00, 0x43, 0x00]),
+    (12, [0x02, 0x00, 0x44, 0x00]),
+    (13, [0x02, 0x00, 0x45, 0x00]),
+    (19, [0x02, 0x00, 0x35, 0x00]),
+    (20, [0x02, 0x00, 0x1e, 0x00]),
+    (21, [0x02, 0x00, 0x1f, 0x00]),
+    (22, [0x02, 0x00, 0x20, 0x00]),
+    (23, [0x02, 0x00, 0x21, 0x00]),
+    (24, [0x02, 0x00, 0x22, 0x00]),
+    (25, [0x02, 0x00, 0x23, 0x00]),
+    (26, [0x02, 0x00, 0x24, 0x00]),
+    (27, [0x02, 0x00, 0x25, 0x00]),
+    (28, [0x02, 0x00, 0x26, 0x00]),
+    (29, [0x02, 0x00, 0x27, 0x00]),
+    (30, [0x02, 0x00, 0x2d, 0x00]),
+    (31, [0x02, 0x00, 0x2e, 0x00]),
+    (37, [0x02, 0x00, 0x2b, 0x00]),
+    (38, [0x02, 0x00, 0x14, 0x00]),
+    (39, [0x02, 0x00, 0x1a, 0x00]),
+    (40, [0x02, 0x00, 0x08, 0x00]),
+    (41, [0x02, 0x00, 0x15, 0x00]),
+    (42, [0x02, 0x00, 0x17, 0x00]),
+    (43, [0x02, 0x00, 0x1c, 0x00]),
+    (44, [0x02, 0x00, 0x18, 0x00]),
+    (45, [0x02, 0x00, 0x0c, 0x00]),
+    (46, [0x02, 0x00, 0x12, 0x00]),
+    (47, [0x02, 0x00, 0x13, 0x00]),
+    (48, [0x02, 0x00, 0x2f, 0x00]),
+    (49, [0x02, 0x00, 0x30, 0x00]),
+    (55, [0x02, 0x00, 0x39, 0x00]),
+    (56, [0x02, 0x00, 0x04, 0x00]),
+    (57, [0x02, 0x00, 0x16, 0x00]),
+    (58, [0x02, 0x00, 0x07, 0x00]),
+    (59, [0x02, 0x00, 0x09, 0x00]),
+    (60, [0x02, 0x00, 0x0a, 0x00]),
+    (61, [0x02, 0x00, 0x0b, 0x00]),
+    (62, [0x02, 0x00, 0x0d, 0x00]),
+    (63, [0x02, 0x00, 0x0e, 0x00]),
+    (64, [0x02, 0x00, 0x0f, 0x00]),
+    (65, [0x02, 0x00, 0x33, 0x00]),
+    (66, [0x02, 0x00, 0x34, 0x00]),
+    (67, [0x02, 0x00, 0x31, 0x00]),
+    (73, [0x02, 0x02, 0x00, 0x00]),
+    (74, [0x02, 0x00, 0x1d, 0x00]),
+    (75, [0x02, 0x00, 0x1b, 0x00]),
+    (76, [0x02, 0x00, 0x06, 0x00]),
+    (77, [0x02, 0x00, 0x19, 0x00]),
+    (78, [0x02, 0x00, 0x05, 0x00]),
+    (79, [0x02, 0x00, 0x11, 0x00]),
+    (80, [0x02, 0x00, 0x10, 0x00]),
+    (81, [0x02, 0x00, 0x36, 0x00]),
+    (82, [0x02, 0x00, 0x37, 0x00]),
+    (83, [0x02, 0x00, 0x38, 0x00]),
+    (84, [0x02, 0x20, 0x00, 0x00]),
+    (85, [0x02, 0x00, 0x28, 0x00]),
+    (91, [0x02, 0x01, 0x00, 0x00]),
+    (92, [0x02, 0x08, 0x00, 0x00]),
+    (93, [0x02, 0x04, 0x00, 0x00]),
+    (94, [0x02, 0x00, 0x2c, 0x00]),
+    (98, [0x02, 0x10, 0x00, 0x00]),
+    (99, [0x02, 0x00, 0x50, 0x00]),
+    (100, [0x02, 0x00, 0x51, 0x00]),
+    (101, [0x02, 0x00, 0x52, 0x00]),
+    (102, [0x02, 0x00, 0x4f, 0x00]),
+    (103, [0x02, 0x00, 0x2a, 0x00]),
+    (107, [0x02, 0x00, 0x32, 0x00]),
+    (116, [0x02, 0x00, 0x49, 0x00]),
+    (118, [0x02, 0x00, 0x4b, 0x00]),
+    (119, [0x02, 0x00, 0x4c, 0x00]),
+    (121, [0x02, 0x00, 0x4e, 0x00]),
+];
+
+/// Slots whose Fn function is a firmware default (stored as zeros on the Fn layer).
+const FN_FIRMWARE_DEFAULT_SLOTS: [usize; 12] = [1, 38, 39, 40, 41, 42, 99, 100, 101, 102, 118, 121];
+
+fn layer_from(entries: impl Iterator<Item = (usize, [u8; 4])>) -> Layer9 {
+    let mut l: Layer9 = std::array::from_fn(|_| empty_packet());
+    for (slot, b) in entries {
+        debug_assert!(slot < MAX_KEY_SLOTS - 1);
+        let o = (slot % 16) * 4;
+        l[slot / 16][o..o + 4].copy_from_slice(&b);
+    }
+    apply_terminator(&mut l[KEYMAP_PACKET_COUNT - 1]);
+    l
+}
+
+/// The default base layer (also what `FakeNd75::new` starts with).
+pub fn default_base_layer() -> Layer9 {
+    layer_from(DEFAULT_BASE.iter().copied())
+}
+
+/// The default Fn layer.
+pub fn default_fn_layer() -> Layer9 {
+    layer_from(
+        DEFAULT_BASE
+            .iter()
+            .copied()
+            .filter(|(s, _)| !FN_FIRMWARE_DEFAULT_SLOTS.contains(s)),
+    )
+}
+
+impl FakeState {
+    fn new() -> Self {
+        Self {
+            base: default_base_layer(),
+            fn_layer: default_fn_layer(),
+            ops: Vec::new(),
+            writes: 0,
+            writes_base: 0,
+            writes_fn: 0,
+            last_rgb: None,
+            configs: Vec::new(),
+            uploads: 0,
+            macros: Vec::new(),
+            screen_chunks: Vec::new(),
+            version: 12,
+            responses: VecDeque::new(),
+            screen_inputs: VecDeque::new(),
+            payload: None,
+        }
+    }
+
+    fn layer(&self, layer: Layer) -> &Layer9 {
+        match layer {
+            Layer::Base => &self.base,
+            Layer::Fn => &self.fn_layer,
+        }
+    }
+
+    fn handle_feature(&mut self, data: &Packet) {
+        if let Some(pl) = self.payload.as_mut() {
+            pl.packets.push(*data);
+            pl.remaining -= 1;
+            if pl.remaining == 0 {
+                let pl = self.payload.take().unwrap();
+                self.finish_payload(pl);
+            }
+            return;
+        }
+        if data[0] != 0x04 {
+            return;
+        }
+        let opcode = data[1];
+        self.ops.push(opcode);
+        match opcode {
+            op::DEVICE_INFO => {
+                self.responses.push_back(ack_packet());
+                let mut info = empty_packet();
+                info[3] = 1;
+                info[8] = self.version % 10;
+                info[9] = self.version / 10;
+                self.responses.push_back(info);
+            }
+            op::READ_KEYMAP_L0 | op::READ_KEYMAP_L1 => {
+                let layer = if opcode == op::READ_KEYMAP_L0 {
+                    Layer::Base
+                } else {
+                    Layer::Fn
+                };
+                self.responses.push_back(ack_packet());
+                let packets = *self.layer(layer);
+                self.responses.extend(packets);
+            }
+            op::WRITE_KEYMAP_L0 | op::WRITE_KEYMAP_L1 => {
+                let layer = if opcode == op::WRITE_KEYMAP_L0 {
+                    Layer::Base
+                } else {
+                    Layer::Fn
+                };
+                self.responses.push_back(ack_packet());
+                self.expect(PayloadKind::Keymap(layer), KEYMAP_PACKET_COUNT);
+            }
+            op::WRITE_RGB_STATE => {
+                self.responses.push_back(ack_packet());
+                self.expect(PayloadKind::Rgb, 1);
+            }
+            op::WRITE_CONFIG => {
+                self.responses.push_back(ack_packet());
+                self.expect(PayloadKind::Config, 1);
+            }
+            op::WRITE_MACROS => {
+                self.responses.push_back(ack_packet());
+                self.expect(PayloadKind::Macros, data[8] as usize);
+            }
+            // BEGIN_TX, BEGIN_TX_RGB, END, TFT_BEGIN and anything else: plain ACK.
+            op::TFT_BEGIN => {
+                self.responses.push_back(ack_packet());
+                self.uploads += 1;
+            }
+            _ => self.responses.push_back(ack_packet()),
+        }
+    }
+
+    fn expect(&mut self, kind: PayloadKind, remaining: usize) {
+        if remaining > 0 {
+            self.payload = Some(Payload {
+                kind,
+                remaining,
+                packets: Vec::new(),
+            });
+        }
+    }
+
+    fn finish_payload(&mut self, pl: Payload) {
+        match pl.kind {
+            PayloadKind::Keymap(layer) => {
+                let mut l: Layer9 = [[0; 64]; 9];
+                l.copy_from_slice(&pl.packets);
+                match layer {
+                    Layer::Base => {
+                        self.base = l;
+                        self.writes_base += 1;
+                    }
+                    Layer::Fn => {
+                        self.fn_layer = l;
+                        self.writes_fn += 1;
+                    }
+                }
+                self.writes += 1;
+            }
+            PayloadKind::Rgb => self.last_rgb = pl.packets.first().copied(),
+            PayloadKind::Config => self.configs.extend(pl.packets),
+            PayloadKind::Macros => self.macros = pl.packets,
+        }
+    }
+}
+
+struct FakeControl(Arc<Mutex<FakeState>>);
+struct FakeScreen(Arc<Mutex<FakeState>>);
+
+impl Transport for FakeControl {
+    fn send_feature(&mut self, data: &Packet) -> Result<()> {
+        self.0.lock().unwrap().handle_feature(data);
+        Ok(())
+    }
+    fn receive_feature(&mut self) -> Result<Packet> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .responses
+            .pop_front()
+            .unwrap_or_else(ack_packet))
+    }
+    fn send_output(&mut self, _data: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn read_input(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        std::thread::sleep(timeout.min(Duration::from_millis(10)));
+        Ok(None)
+    }
+}
+
+impl Transport for FakeScreen {
+    fn send_feature(&mut self, _data: &Packet) -> Result<()> {
+        Ok(())
+    }
+    fn receive_feature(&mut self) -> Result<Packet> {
+        Ok(ack_packet())
+    }
+    /// Stores the chunk and queues the input report that tells the host to send the next one.
+    fn send_output(&mut self, data: &[u8]) -> Result<()> {
+        let mut s = self.0.lock().unwrap();
+        s.screen_chunks.push(data.to_vec());
+        s.screen_inputs.push_back(vec![0; 64]);
+        Ok(())
+    }
+    fn read_input(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        let next = self.0.lock().unwrap().screen_inputs.pop_front();
+        if next.is_none() {
+            std::thread::sleep(timeout.min(Duration::from_millis(10)));
+        }
+        Ok(next)
+    }
+}
+
+pub struct FakeNd75;
+impl FakeNd75 {
+    /// (control, screen, shared state). Layers start from the official default layout.
+    #[allow(clippy::new_ret_no_self, clippy::type_complexity)]
+    pub fn new() -> (
+        Box<dyn Transport>,
+        Box<dyn Transport>,
+        Arc<Mutex<FakeState>>,
+    ) {
+        let state = Arc::new(Mutex::new(FakeState::new()));
+        (
+            Box::new(FakeControl(state.clone())),
+            Box::new(FakeScreen(state.clone())),
+            state,
+        )
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "nd75-data"
+description = "ND75 layouts, key labels, key list and Fn built-ins (ported from upstream web app)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+nd75-protocol = { path = "../nd75-protocol", default-features = false }
+
+[dev-dependencies]
+serde_json = "1"

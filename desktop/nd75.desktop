@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ND75
+Comment=Keymap, lighting and settings for the Chilkey ND75
+Exec=nd75
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;Settings;HardwareSettings;
+StartupWMClass=nd75

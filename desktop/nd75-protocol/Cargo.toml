@@ -1,0 +1,15 @@
+[package]
+name = "nd75-protocol"
+description = "HID protocol for the Chilkey ND75 (ported from upstream TypeScript)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+default = ["hid"]
+# Real USB access through hidapi. Pure Rust on Linux (no libudev needed).
+hid = ["dep:hidapi"]
+
+[dependencies]
+thiserror = "2"
+hidapi = { version = "2.6", default-features = false, features = ["linux-native-basic-udev"], optional = true }

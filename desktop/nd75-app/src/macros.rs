@@ -1,0 +1,612 @@
+//! Macros tab: record key presses, edit them, write them to the keyboard.
+//! Works like the official configurator's Macro tab. The keyboard can't send
+//! its macros back, so the list lives here (saved with the app's settings).
+use crate::theme::{self, medium, semibold, MUTED, TEXT_2};
+use crate::worker::Cmd;
+use eframe::egui::{self, Key, Modifiers, RichText, Ui};
+use nd75_data::labels::binding_label;
+use nd75_data::legends::LegendSet;
+use nd75_protocol::macros::{encode_macros, MacroStep, RunMode, MAX_MACROS, MAX_STEPS};
+use nd75_protocol::KeyBinding;
+use std::time::Instant;
+
+pub const STORAGE_KEY: &str = "macros";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Macro {
+    pub name: String,
+    pub steps: Vec<MacroStep>,
+    pub mode: RunMode,
+    /// For RunMode::PlayTimes, 1..=255.
+    pub count: u8,
+}
+
+struct Recording {
+    last: Instant,
+    mods: Modifiers,
+}
+
+pub struct MacrosTab {
+    pub list: Vec<Macro>,
+    selected: usize,
+    recording: Option<Recording>,
+    confirm: bool,
+    pub sending: bool,
+    pub status: Option<Result<(), String>>,
+    /// The list as last written, to tell whether the keyboard is behind.
+    written: Option<Vec<Vec<MacroStep>>>,
+}
+
+impl MacrosTab {
+    pub fn new(saved: Option<String>) -> Self {
+        let list = saved.as_deref().map(from_json).unwrap_or_default();
+        Self {
+            list,
+            selected: 0,
+            recording: None,
+            confirm: false,
+            sending: false,
+            status: None,
+            written: None,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let v: Vec<serde_json::Value> = self
+            .list
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "name": m.name,
+                    "mode": m.mode as u8,
+                    "count": m.count,
+                    "steps": m.steps.iter().map(|s| serde_json::json!([s.usage, s.down, s.delay])).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        serde_json::Value::Array(v).to_string()
+    }
+
+    /// (name, mode, count) for the Keymap picker.
+    pub fn summary(&self) -> Vec<(String, RunMode, u8)> {
+        self.list
+            .iter()
+            .map(|m| (m.name.clone(), m.mode, m.count))
+            .collect()
+    }
+
+    pub fn on_done(&mut self, result: Result<(), String>) {
+        self.sending = false;
+        if result.is_ok() {
+            self.written = Some(self.list.iter().map(|m| m.steps.clone()).collect());
+        }
+        self.status = Some(result);
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui, legends: LegendSet, send: &dyn Fn(Cmd)) {
+        self.record_input(ui.ctx());
+        if self.recording.is_some() {
+            ui.ctx().request_repaint();
+        }
+
+        let mut open_confirm = false;
+        theme::page_header(
+            ui,
+            "Macros",
+            "Record a few key presses, write them to the keyboard, then put a macro on a key in Keymap.",
+            |ui| {
+                let can = !self.sending && self.recording.is_none();
+                if theme::primary(ui, "Write to keyboard", can).clicked() {
+                    open_confirm = true;
+                }
+            },
+        );
+        if open_confirm {
+            self.status = None;
+            self.confirm = true;
+        }
+        let behind = self.written.as_ref().is_some_and(|w| {
+            *w != self
+                .list
+                .iter()
+                .map(|m| m.steps.clone())
+                .collect::<Vec<_>>()
+        });
+        match &self.status {
+            Some(Ok(())) if !behind => theme::note(
+                ui,
+                true,
+                "Written. Every macro on the keyboard is now the list below.",
+            ),
+            Some(Ok(())) => theme::note(
+                ui,
+                true,
+                "Changed since the last write. Write again to update the keyboard.",
+            ),
+            Some(Err(e)) => theme::note(ui, false, &format!("Couldn't write: {e}")),
+            None => {}
+        }
+        if self.sending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Writing macros…").color(MUTED));
+            });
+        }
+        ui.add_space(14.0);
+
+        ui.horizontal_top(|ui| {
+            let left = 260.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(left, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(left);
+                    theme::panel(ui, |ui| self.list_ui(ui));
+                },
+            );
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                theme::panel(ui, |ui| self.data_ui(ui, legends));
+                ui.add_space(12.0);
+                theme::panel(ui, |ui| self.mode_ui(ui));
+            });
+        });
+
+        self.confirm_ui(ui.ctx(), send);
+    }
+
+    fn list_ui(&mut self, ui: &mut Ui) {
+        theme::heading(ui, "Macro list");
+        ui.add_space(8.0);
+        if self.list.is_empty() {
+            ui.label(RichText::new("No macros yet.").color(MUTED));
+        }
+        let w = ui.available_width();
+        let mut pick = None;
+        for (i, m) in self.list.iter().enumerate() {
+            if theme::tile(ui, &format!("{}. {}", i + 1, m.name), i == self.selected, w).clicked() {
+                pick = Some(i);
+            }
+        }
+        if let Some(i) = pick {
+            if self.recording.is_none() {
+                self.selected = i;
+            }
+        }
+        ui.add_space(10.0);
+        let idle = self.recording.is_none();
+        ui.horizontal(|ui| {
+            if theme::secondary(ui, "Add", idle && self.list.len() < MAX_MACROS).clicked() {
+                let n = self.list.len() + 1;
+                self.list.push(Macro {
+                    name: format!("Macro {n}"),
+                    steps: Vec::new(),
+                    mode: RunMode::PlayOnce,
+                    count: 1,
+                });
+                self.selected = self.list.len() - 1;
+            }
+            if !self.list.is_empty() && theme::link(ui, "Delete").clicked() && idle {
+                self.list.remove(self.selected);
+                self.selected = self.selected.min(self.list.len().saturating_sub(1));
+            }
+        });
+        if let Some(m) = self.list.get_mut(self.selected) {
+            ui.add_space(10.0);
+            ui.label(RichText::new("Name").color(MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut m.name)
+                    .char_limit(24)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("A key plays a macro by its number, so deleting or adding one above moves the ones after it.")
+                    .color(MUTED)
+                    .size(13.0),
+            );
+        }
+    }
+
+    fn data_ui(&mut self, ui: &mut Ui, legends: LegendSet) {
+        let recording = self.recording.is_some();
+        ui.horizontal(|ui| {
+            theme::heading(ui, "Macro data");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let has = self.list.get(self.selected).is_some();
+                if recording {
+                    if theme::primary(ui, "Stop", true).clicked() {
+                        self.recording = None;
+                    }
+                } else if theme::primary(ui, "Record", has).clicked() {
+                    if let Some(m) = self.list.get_mut(self.selected) {
+                        m.steps.clear();
+                    }
+                    ui.ctx().memory_mut(|mem| {
+                        if let Some(id) = mem.focused() {
+                            mem.surrender_focus(id);
+                        }
+                    });
+                    self.recording = Some(Recording {
+                        last: Instant::now(),
+                        mods: ui.ctx().input(|i| i.modifiers),
+                    });
+                }
+                if !recording
+                    && self
+                        .list
+                        .get(self.selected)
+                        .is_some_and(|m| !m.steps.is_empty())
+                    && theme::link(ui, "Clear").clicked()
+                {
+                    self.list[self.selected].steps.clear();
+                }
+            });
+        });
+        let Some(m) = self.list.get_mut(self.selected) else {
+            ui.label(RichText::new("Add a macro to start.").color(MUTED));
+            return;
+        };
+        if recording {
+            ui.label(
+                RichText::new(format!(
+                    "Recording: press keys now. {} of {MAX_STEPS} steps.",
+                    m.steps.len()
+                ))
+                .color(theme::ACCENT),
+            );
+        } else if m.steps.is_empty() {
+            ui.label(RichText::new("Click Record, then type. Each press and release is a step, with the time between them.").color(MUTED));
+            return;
+        }
+        ui.add_space(8.0);
+        let mut action: Option<(usize, i8)> = None; // (row, -1 up / 1 down / 0 delete)
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Grid::new("macro-steps")
+                    .num_columns(5)
+                    .spacing([22.0, 6.0])
+                    .striped(false)
+                    .show(ui, |ui| {
+                        for t in ["#", "Key", "Action", "Then wait", ""] {
+                            ui.label(RichText::new(t).color(MUTED));
+                        }
+                        ui.end_row();
+                        let n = m.steps.len();
+                        for (i, s) in m.steps.iter_mut().enumerate() {
+                            ui.label(RichText::new(format!("{}", i + 1)).color(MUTED));
+                            ui.label(
+                                RichText::new(binding_label(&KeyBinding::key(s.usage), legends))
+                                    .font(medium(14.5)),
+                            );
+                            ui.add_enabled_ui(!recording, |ui| {
+                                theme::segmented(
+                                    ui,
+                                    "",
+                                    &mut s.down,
+                                    &[(true, "Down"), (false, "Up")],
+                                );
+                            });
+                            let mut ms = s.delay as u32 * 10;
+                            if ui
+                                .add_enabled(
+                                    !recording,
+                                    egui::DragValue::new(&mut ms)
+                                        .range(10..=2550)
+                                        .speed(10)
+                                        .suffix(" ms"),
+                                )
+                                .changed()
+                            {
+                                s.delay = (ms / 10).clamp(1, 255) as u8;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(!recording && i > 0, |ui| {
+                                    if theme::link(ui, "Move up").clicked() {
+                                        action = Some((i, -1));
+                                    }
+                                });
+                                ui.add_enabled_ui(!recording && i + 1 < n, |ui| {
+                                    if theme::link(ui, "Move down").clicked() {
+                                        action = Some((i, 1));
+                                    }
+                                });
+                                ui.add_enabled_ui(!recording, |ui| {
+                                    if theme::link(ui, "Remove").clicked() {
+                                        action = Some((i, 0));
+                                    }
+                                });
+                            });
+                            ui.end_row();
+                        }
+                    });
+            });
+        match action {
+            Some((i, 0)) => {
+                m.steps.remove(i);
+            }
+            Some((i, -1)) => m.steps.swap(i, i - 1),
+            Some((i, _)) => m.steps.swap(i, i + 1),
+            None => {}
+        }
+        let downs = m.steps.iter().filter(|s| s.down).count();
+        let ups = m.steps.len() - downs;
+        if !recording && downs != ups {
+            ui.add_space(6.0);
+            theme::note(ui, false, "Some keys are pressed but not released (or the other way round). A key left down stays held after the macro.");
+        }
+    }
+
+    fn mode_ui(&mut self, ui: &mut Ui) {
+        theme::heading(ui, "Run mode");
+        let Some(m) = self.list.get_mut(self.selected) else {
+            return;
+        };
+        ui.add_space(6.0);
+        for mode in RunMode::ALL {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut m.mode, mode, mode.name());
+                if mode == RunMode::PlayTimes && m.mode == RunMode::PlayTimes {
+                    ui.add(
+                        egui::DragValue::new(&mut m.count)
+                            .range(1..=255)
+                            .suffix(" times"),
+                    );
+                }
+            });
+        }
+        if m.count == 0 {
+            m.count = 1;
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("The run mode is stored on the key, not in the macro. After changing it, pick the macro for the key again in Keymap.")
+                .color(MUTED)
+                .size(13.0),
+        );
+    }
+
+    fn confirm_ui(&mut self, ctx: &egui::Context, send: &dyn Fn(Cmd)) {
+        if !self.confirm {
+            return;
+        }
+        let steps: Vec<Vec<MacroStep>> = self.list.iter().map(|m| m.steps.clone()).collect();
+        let packets = encode_macros(&steps);
+        let mut write = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("confirm-macros"))
+            .frame(theme::card_frame().inner_margin(egui::Margin::same(26)))
+            .show(ctx, |ui| {
+                ui.set_width(500.0);
+                ui.label(RichText::new("Write the macros?").font(semibold(20.0)));
+                ui.add_space(8.0);
+                let n = self.list.len();
+                ui.label(
+                    RichText::new(format!(
+                        "This replaces every macro on the keyboard with the {n} here."
+                    ))
+                    .color(TEXT_2),
+                );
+                ui.label(
+                    RichText::new("The keyboard can't send its macros back, so ones made elsewhere (for example in the official configurator) will be gone. Key assignments and the keymap aren't changed. No firmware is flashed.")
+                        .color(MUTED)
+                        .size(13.5),
+                );
+                ui.add_space(8.0);
+                match &packets {
+                    Ok(p) => {
+                        ui.label(RichText::new(format!("{} packets of 64 bytes.", p.len())).color(MUTED).size(13.5));
+                    }
+                    Err(e) => theme::note(ui, false, &format!("Can't write: {e}.")),
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, "Write to keyboard", packets.is_ok()).clicked() {
+                        write = true;
+                    }
+                    if theme::link(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            self.confirm = false;
+        }
+        if write {
+            if let Ok(p) = packets {
+                self.confirm = false;
+                self.sending = true;
+                self.status = None;
+                send(Cmd::WriteMacros(p));
+            }
+        }
+    }
+
+    /// While recording, turn key presses (and modifier changes) into steps.
+    fn record_input(&mut self, ctx: &egui::Context) {
+        let Some(rec) = self.recording.as_mut() else {
+            return;
+        };
+        let Some(m) = self.list.get_mut(self.selected) else {
+            self.recording = None;
+            return;
+        };
+        let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        let push = |m: &mut Macro, rec: &mut Recording, usage: u8, down: bool| {
+            if m.steps.len() >= MAX_STEPS {
+                return;
+            }
+            let now = Instant::now();
+            let ticks = ((now - rec.last).as_millis() / 10).clamp(1, 255) as u8;
+            if let Some(prev) = m.steps.last_mut() {
+                prev.delay = ticks;
+            }
+            rec.last = now;
+            m.steps.push(MacroStep {
+                usage,
+                down,
+                delay: 1,
+            });
+        };
+        // Modifiers have no key events of their own.
+        for (was, is, usage) in [
+            (rec.mods.ctrl, mods.ctrl, 0xe0),
+            (rec.mods.shift, mods.shift, 0xe1),
+            (rec.mods.alt, mods.alt, 0xe2),
+        ] {
+            if was != is {
+                push(m, rec, usage, is);
+            }
+        }
+        rec.mods = mods;
+        for e in events {
+            // egui turns Ctrl+C/X/V presses into these instead of key events.
+            let shortcut = match &e {
+                egui::Event::Copy => Some(0x06),
+                egui::Event::Cut => Some(0x1b),
+                egui::Event::Paste(_) => Some(0x19),
+                _ => None,
+            };
+            if let Some(u) = shortcut {
+                push(m, rec, u, true);
+                continue;
+            }
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat: false,
+                ..
+            } = e
+            {
+                if let Some(u) = hid_usage(physical_key.unwrap_or(key)) {
+                    push(m, rec, u, pressed);
+                }
+            }
+        }
+        if m.steps.len() >= MAX_STEPS {
+            self.recording = None;
+        }
+    }
+}
+
+fn from_json(s: &str) -> Vec<Macro> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(s) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| {
+            let steps = v["steps"]
+                .as_array()?
+                .iter()
+                .filter_map(|s| {
+                    Some(MacroStep {
+                        usage: s[0].as_u64()? as u8,
+                        down: s[1].as_bool()?,
+                        delay: s[2].as_u64()? as u8,
+                    })
+                })
+                .take(MAX_STEPS)
+                .collect();
+            Some(Macro {
+                name: v["name"].as_str()?.to_owned(),
+                steps,
+                mode: RunMode::from_byte(v["mode"].as_u64()? as u8)?,
+                count: (v["count"].as_u64().unwrap_or(1) as u8).max(1),
+            })
+        })
+        .take(MAX_MACROS)
+        .collect()
+}
+
+/// HID usage for a key by its position on a US board (egui's physical key).
+fn hid_usage(k: Key) -> Option<u8> {
+    use Key::*;
+    let letters = [
+        A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    ];
+    if let Some(i) = letters.iter().position(|l| *l == k) {
+        return Some(0x04 + i as u8);
+    }
+    let digits = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Num0];
+    if let Some(i) = digits.iter().position(|d| *d == k) {
+        return Some(0x1e + i as u8);
+    }
+    let f = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+    if let Some(i) = f.iter().position(|d| *d == k) {
+        return Some(0x3a + i as u8);
+    }
+    let f13 = [F13, F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24];
+    if let Some(i) = f13.iter().position(|d| *d == k) {
+        return Some(0x68 + i as u8);
+    }
+    Some(match k {
+        Enter => 0x28,
+        Escape => 0x29,
+        Backspace => 0x2a,
+        Tab => 0x2b,
+        Space => 0x2c,
+        Minus => 0x2d,
+        Equals | Plus => 0x2e,
+        OpenBracket => 0x2f,
+        CloseBracket => 0x30,
+        Backslash => 0x31,
+        Semicolon => 0x33,
+        Quote => 0x34,
+        Backtick => 0x35,
+        Comma => 0x36,
+        Period => 0x37,
+        Slash => 0x38,
+        Insert => 0x49,
+        Home => 0x4a,
+        PageUp => 0x4b,
+        Delete => 0x4c,
+        End => 0x4d,
+        PageDown => 0x4e,
+        ArrowRight => 0x4f,
+        ArrowLeft => 0x50,
+        ArrowDown => 0x51,
+        ArrowUp => 0x52,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_round_trip() {
+        let mut t = MacrosTab::new(None);
+        t.list.push(Macro {
+            name: "Hi".into(),
+            steps: vec![
+                MacroStep {
+                    usage: 0x0b,
+                    down: true,
+                    delay: 3,
+                },
+                MacroStep {
+                    usage: 0x0b,
+                    down: false,
+                    delay: 1,
+                },
+            ],
+            mode: RunMode::PlayTimes,
+            count: 4,
+        });
+        let back = MacrosTab::new(Some(t.to_json()));
+        assert_eq!(back.list, t.list);
+    }
+
+    #[test]
+    fn keys_map_to_hid_usages() {
+        assert_eq!(hid_usage(Key::A), Some(0x04));
+        assert_eq!(hid_usage(Key::Num0), Some(0x27));
+        assert_eq!(hid_usage(Key::F12), Some(0x45));
+        assert_eq!(hid_usage(Key::ArrowUp), Some(0x52));
+    }
+}

@@ -1,0 +1,918 @@
+//! Screen tab. Port of `ScreenView.tsx`: pick what the keyboard's small
+//! screen shows (clock, text, weather or a picture), preview it, and send it
+//! only when asked.
+mod picture;
+mod raster;
+mod themes;
+mod weather;
+mod widgets;
+
+use crate::theme::{self, LINE_STRONG, MUTED, TEXT, TEXT_2};
+use crate::worker::Cmd;
+use chrono::{DateTime, Local, Timelike};
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, ColorImage, Context, CornerRadius, FontId, Layout,
+    Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+};
+use nd75_protocol::tft::{rgba_to_rgb565, SCREEN_HEIGHT, SCREEN_WIDTH};
+use picture::Picture;
+use raster::Canvas;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+use themes::{colors_at, Group, Theme, DEFAULT_THEME, THEMES};
+pub use weather::Place;
+use weather::Unit;
+pub use widgets::WeatherData;
+use widgets::WeatherView;
+
+const PREVIEW_SCALE: f32 = 1.6;
+const BEZEL: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x19);
+const BEZEL_PAD: f32 = 12.0;
+const LEFT_COL: f32 = 216.0 + 2.0 * BEZEL_PAD + 28.0;
+const MAX_TEXT: usize = 12;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Clock,
+    Text,
+    Weather,
+    Picture,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Clock => "Clock",
+            Mode::Text => "Text",
+            Mode::Weather => "Weather",
+            Mode::Picture => "Picture",
+        }
+    }
+    /// Seconds between refreshes while "Keep it up to date" is on.
+    fn interval(self) -> Option<Duration> {
+        match self {
+            Mode::Clock => Some(Duration::from_secs(60)),
+            Mode::Weather => Some(Duration::from_secs(15 * 60)),
+            _ => None,
+        }
+    }
+}
+
+enum WeatherState {
+    Idle,
+    Loading,
+    Ok(WeatherData),
+    Err(String),
+}
+
+type WeatherResult = Result<(WeatherData, Place), String>;
+
+enum Status {
+    None,
+    Sent(DateTime<Local>),
+    Error(String),
+}
+
+/// What the background helper keeps on the screen after the window closes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JobMode {
+    Clock,
+    Weather,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub mode: JobMode,
+    theme: &'static str,
+    inverted: bool,
+    location: String,
+    unit: Unit,
+}
+
+impl Job {
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "mode": match self.mode { JobMode::Clock => "clock", JobMode::Weather => "weather" },
+            "theme": self.theme,
+            "inverted": self.inverted,
+            "location": self.location,
+            "unit": match self.unit { Unit::C => "C", Unit::F => "F" },
+        })
+        .to_string()
+    }
+
+    pub fn from_json(s: &str) -> Option<Job> {
+        let v: serde_json::Value = serde_json::from_str(s).ok()?;
+        let theme = THEMES
+            .iter()
+            .find(|t| Some(t.id) == v["theme"].as_str())?
+            .id;
+        Some(Job {
+            mode: match v["mode"].as_str()? {
+                "clock" => JobMode::Clock,
+                "weather" => JobMode::Weather,
+                _ => return None,
+            },
+            theme,
+            inverted: v["inverted"].as_bool().unwrap_or(false),
+            location: v["location"].as_str().unwrap_or("").to_owned(),
+            unit: if v["unit"].as_str() == Some("F") {
+                Unit::F
+            } else {
+                Unit::C
+            },
+        })
+    }
+
+    fn colors(&self) -> themes::Colors {
+        let t = THEMES
+            .iter()
+            .find(|t| t.id == self.theme)
+            .unwrap_or(&THEMES[DEFAULT_THEME]);
+        colors_at(t, self.inverted, 0.0)
+    }
+}
+
+pub fn render_job_clock(job: &Job) -> Canvas {
+    widgets::render_clock(Local::now().naive_local(), &job.colors())
+}
+
+pub fn render_job_weather(job: &Job, data: &WeatherData) -> Canvas {
+    widgets::render_weather(WeatherView::Data(data), &job.colors())
+}
+
+pub fn fetch_weather(job: &Job, known: Option<Place>) -> Result<(WeatherData, Place), String> {
+    weather::fetch(job.location.trim(), job.unit, known)
+}
+
+pub struct ScreenTab {
+    mode: Mode,
+    text: String,
+    theme: usize,
+    inverted: bool,
+    phase: f32,
+    last_phase: Instant,
+
+    location: String,
+    unit: Unit,
+    weather: WeatherState,
+    weather_busy: bool,
+    weather_rx: Option<Receiver<WeatherResult>>,
+    place: Option<Place>,
+    push_after_weather: bool,
+    refetch_weather: bool,
+
+    picture: Option<Picture>,
+    picture_rx: Option<Receiver<Result<Picture, String>>>,
+    file_rx: Option<Receiver<Option<PathBuf>>>,
+    path_input: String,
+    frame: usize,
+    frame_at: Instant,
+
+    keep_up: bool,
+    next_push: Option<Instant>,
+    /// (sent, total) while an upload is running.
+    sending: Option<(usize, usize)>,
+    status: Status,
+
+    tex: Option<TextureHandle>,
+    dirty: bool,
+    shown_minute: u32,
+    right_height: f32,
+}
+
+impl ScreenTab {
+    pub fn new() -> Self {
+        Self {
+            mode: Mode::Clock,
+            text: "HELLO".into(),
+            theme: DEFAULT_THEME,
+            inverted: false,
+            phase: 0.0,
+            last_phase: Instant::now(),
+            location: String::new(),
+            unit: Unit::C,
+            weather: WeatherState::Idle,
+            weather_busy: false,
+            weather_rx: None,
+            place: None,
+            push_after_weather: false,
+            refetch_weather: false,
+            picture: None,
+            picture_rx: None,
+            file_rx: None,
+            path_input: String::new(),
+            frame: 0,
+            frame_at: Instant::now(),
+            keep_up: false,
+            next_push: None,
+            sending: None,
+            status: Status::None,
+            tex: None,
+            dirty: true,
+            shown_minute: u32::MAX,
+            right_height: 0.0,
+        }
+    }
+
+    /// The job to hand to the background helper when the window closes:
+    /// only while "Keep it up to date" is on for the clock or weather.
+    pub fn background_job(&self) -> Option<Job> {
+        if !self.keep_up {
+            return None;
+        }
+        let mode = match self.mode {
+            Mode::Clock => JobMode::Clock,
+            Mode::Weather if !self.location.trim().is_empty() => JobMode::Weather,
+            _ => return None,
+        };
+        Some(Job {
+            mode,
+            theme: self.theme().id,
+            inverted: self.inverted,
+            location: self.location.clone(),
+            unit: self.unit,
+        })
+    }
+
+    /// Carry on where the background helper was, with "Keep it up to date" on.
+    pub fn resume(&mut self, ctx: &Context, job: &Job) {
+        self.theme = THEMES
+            .iter()
+            .position(|t| t.id == job.theme)
+            .unwrap_or(DEFAULT_THEME);
+        self.inverted = job.inverted;
+        self.location = job.location.clone();
+        self.unit = job.unit;
+        self.mode = match job.mode {
+            JobMode::Clock => Mode::Clock,
+            JobMode::Weather => Mode::Weather,
+        };
+        self.keep_up = true;
+        self.dirty = true;
+        if self.mode == Mode::Weather {
+            self.start_weather(ctx, false);
+        }
+        // Send soon after connecting, then on the usual schedule.
+        self.next_push = Some(Instant::now() + Duration::from_secs(2));
+    }
+
+    fn theme(&self) -> &'static Theme {
+        &THEMES[self.theme]
+    }
+
+    fn animated(&self) -> bool {
+        self.theme().animate.is_some() && self.mode != Mode::Picture
+    }
+
+    /// Draw the current widget screen (not for pictures).
+    fn render(&self) -> Option<Canvas> {
+        let c = colors_at(self.theme(), self.inverted, self.phase);
+        Some(match self.mode {
+            Mode::Clock => widgets::render_clock(Local::now().naive_local(), &c),
+            Mode::Text => widgets::render_text(&self.text, &c),
+            Mode::Weather => {
+                let view = match &self.weather {
+                    WeatherState::Ok(d) => WeatherView::Data(d),
+                    WeatherState::Err(e) => WeatherView::Error(e),
+                    _ => WeatherView::Loading,
+                };
+                widgets::render_weather(view, &c)
+            }
+            Mode::Picture => return None,
+        })
+    }
+
+    fn choose_mode(&mut self, ctx: &Context, mode: Mode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.keep_up = false;
+        self.next_push = None;
+        self.status = Status::None;
+        self.dirty = true;
+        if mode == Mode::Weather {
+            self.start_weather(ctx, false);
+        }
+    }
+
+    // ---- weather -------------------------------------------------------
+
+    fn start_weather(&mut self, ctx: &Context, push_after: bool) {
+        self.push_after_weather |= push_after;
+        let query = self.location.trim().to_owned();
+        if query.is_empty() {
+            self.push_after_weather = false;
+            return;
+        }
+        if self.weather_busy {
+            self.refetch_weather = true;
+            return;
+        }
+        self.weather_busy = true;
+        if !matches!(self.weather, WeatherState::Ok(_)) {
+            self.weather = WeatherState::Loading;
+        }
+        let (tx, rx) = channel();
+        self.weather_rx = Some(rx);
+        let (unit, known, ctx) = (self.unit, self.place.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(weather::fetch(&query, unit, known));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
+        if let Some(rx) = &self.weather_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.weather_rx = None;
+                self.weather_busy = false;
+                self.dirty = true;
+                let push = std::mem::take(&mut self.push_after_weather);
+                match res {
+                    Ok((data, place)) => {
+                        self.weather = WeatherState::Ok(data);
+                        self.place = Some(place);
+                        if push && self.mode == Mode::Weather {
+                            self.push_widget(send);
+                        }
+                    }
+                    Err(e) => {
+                        self.weather = WeatherState::Err(e.clone());
+                        if push {
+                            self.status = Status::Error(e);
+                            self.next_push = self.mode.interval().map(|d| Instant::now() + d);
+                        }
+                    }
+                }
+                if std::mem::take(&mut self.refetch_weather) {
+                    self.start_weather(ctx, false);
+                }
+            }
+        }
+        if let Some(rx) = &self.picture_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.picture_rx = None;
+                self.frame = 0;
+                self.frame_at = Instant::now();
+                self.dirty = true;
+                match res {
+                    Ok(p) => {
+                        self.picture = Some(p);
+                        self.status = Status::None;
+                    }
+                    Err(e) => self.status = Status::Error(e),
+                }
+            }
+        }
+        if let Some(rx) = &self.file_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.file_rx = None;
+                if let Some(path) = res {
+                    self.load_picture(ctx, path);
+                }
+            }
+        }
+    }
+
+    // ---- picture -------------------------------------------------------
+
+    fn load_picture(&mut self, ctx: &Context, path: PathBuf) {
+        self.status = Status::None;
+        let (tx, rx) = channel();
+        self.picture_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(picture::load(&path));
+            ctx.request_repaint();
+        });
+    }
+
+    fn pick_file(&mut self, ctx: &Context) {
+        let (tx, rx) = channel();
+        self.file_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp"])
+                .pick_file();
+            let _ = tx.send(path);
+            ctx.request_repaint();
+        });
+    }
+
+    // ---- sending -------------------------------------------------------
+
+    fn push_widget(&mut self, send: &dyn Fn(Cmd)) {
+        let Some(canvas) = self.render() else { return };
+        self.sending = Some((0, 0));
+        self.status = Status::None;
+        send(Cmd::Upload {
+            rgb565: rgba_to_rgb565(&canvas.rgba),
+            frame_delays: vec![0],
+        });
+    }
+
+    fn push_picture(&mut self, send: &dyn Fn(Cmd)) {
+        let Some(p) = &self.picture else { return };
+        let rgba: Vec<u8> = p.frames.iter().flatten().copied().collect();
+        self.sending = Some((0, 0));
+        self.status = Status::None;
+        send(Cmd::Upload {
+            rgb565: rgba_to_rgb565(&rgba),
+            frame_delays: p.delays.clone(),
+        });
+    }
+
+    /// "Show on keyboard" for the current mode.
+    fn show_on_keyboard(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
+        match self.mode {
+            Mode::Picture => self.push_picture(send),
+            Mode::Weather => {
+                self.start_weather(ctx, true);
+                if self.weather_busy {
+                    self.status = Status::None;
+                }
+            }
+            _ => self.push_widget(send),
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.sending.is_some() || self.push_after_weather
+    }
+
+    /// Called every frame, on every tab (for "Keep it up to date").
+    pub fn tick(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
+        self.poll(ctx, send);
+        if self.keep_up {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            if let (Some(due), false) = (self.next_push, self.busy()) {
+                if Instant::now() >= due {
+                    self.next_push = None;
+                    self.show_on_keyboard(ctx, send);
+                }
+            }
+        }
+    }
+
+    pub fn on_progress(&mut self, sent: usize, total: usize) {
+        self.sending = Some((sent, total));
+    }
+
+    pub fn on_done(&mut self, result: Result<(), String>) {
+        self.sending = None;
+        self.next_push = self.mode.interval().map(|d| Instant::now() + d);
+        self.status = match result {
+            Ok(()) => Status::Sent(Local::now()),
+            Err(e) => Status::Error(e),
+        };
+    }
+
+    // ---- UI ------------------------------------------------------------
+
+    pub fn ui(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
+        let ctx = ui.ctx().clone();
+        self.handle_drops(&ctx);
+        self.advance_animation(&ctx);
+        self.update_preview(&ctx);
+
+        theme::page_header(
+            ui,
+            "Screen",
+            "Choose what the small screen on the keyboard shows.",
+            |_| {},
+        );
+        ui.add_space(14.0);
+
+        let top = ui.cursor().min.y;
+        let left_x = ui.cursor().min.x;
+        let right = ui
+            .horizontal_top(|ui| {
+                ui.add_space(LEFT_COL);
+                ui.vertical(|ui| self.controls(ui, &ctx, send)).response
+            })
+            .inner;
+        self.right_height = right.rect.height();
+        self.paint_preview(ui, left_x, top);
+    }
+
+    fn handle_drops(&mut self, ctx: &Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(path) = dropped.into_iter().find_map(|f| f.path) {
+            self.mode = Mode::Picture;
+            self.keep_up = false;
+            self.load_picture(ctx, path);
+        }
+    }
+
+    fn advance_animation(&mut self, ctx: &Context) {
+        let now = Instant::now();
+        if self.mode != Mode::Picture {
+            // Also drives the animated swatches in the colour picker.
+            if now.duration_since(self.last_phase) >= Duration::from_millis(50) {
+                self.phase = (self.phase + 0.012) % 1.0;
+                self.last_phase = now;
+                self.dirty |= self.animated();
+            }
+            if self.animated() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        if self.mode == Mode::Picture {
+            if let Some(p) = &self.picture {
+                if p.frames.len() > 1 {
+                    let delay = Duration::from_millis((p.delays[self.frame] as u64).max(40));
+                    if now.duration_since(self.frame_at) >= delay {
+                        self.frame = (self.frame + 1) % p.frames.len();
+                        self.frame_at = now;
+                        self.dirty = true;
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+            }
+        }
+        if self.mode == Mode::Clock {
+            let minute = Local::now().minute();
+            if minute != self.shown_minute {
+                self.shown_minute = minute;
+                self.dirty = true;
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    fn update_preview(&mut self, ctx: &Context) {
+        if !self.dirty && self.tex.is_some() {
+            return;
+        }
+        self.dirty = false;
+        let rgba = match self.mode {
+            Mode::Picture => self.picture.as_ref().map(|p| p.frames[self.frame].clone()),
+            _ => self.render().map(|c| c.rgba),
+        };
+        let rgba = rgba.unwrap_or_else(|| [0u8, 0, 0, 255].repeat(SCREEN_WIDTH * SCREEN_HEIGHT));
+        let img = ColorImage::from_rgba_unmultiplied([SCREEN_WIDTH, SCREEN_HEIGHT], &rgba);
+        match &mut self.tex {
+            Some(t) => t.set(img, TextureOptions::LINEAR),
+            None => {
+                self.tex = Some(ctx.load_texture("screen-preview", img, TextureOptions::LINEAR))
+            }
+        }
+    }
+
+    /// The keyboard's screen in a dark bezel. It follows the page while the
+    /// controls beside it scroll.
+    fn paint_preview(&self, ui: &mut Ui, x: f32, col_top: f32) {
+        let screen = vec2(SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32) * PREVIEW_SCALE;
+        let bezel = screen + Vec2Ext::pad(BEZEL_PAD);
+        let caption_w = bezel.x;
+        let caption = ui.painter().layout(
+            "Preview. Nothing changes on the keyboard until you press Show on keyboard.".into(),
+            FontId::proportional(13.0),
+            MUTED,
+            caption_w,
+        );
+        let total_h = bezel.y + 8.0 + caption.size().y;
+        let room = (self.right_height - total_h).max(0.0);
+        let view_top = ui.clip_rect().min.y + 6.0;
+        let y = (view_top - col_top).clamp(0.0, room) + col_top;
+        let outer = Rect::from_min_size(pos2(x, y), bezel);
+        let inner = Rect::from_min_size(outer.min + vec2(BEZEL_PAD, BEZEL_PAD), screen);
+        let p = ui.painter();
+        p.rect_filled(outer, CornerRadius::same(8), BEZEL);
+        p.rect_filled(inner, 0.0, Color32::BLACK);
+        if let Some(t) = &self.tex {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            p.image(t.id(), inner, uv, Color32::WHITE);
+        }
+        if self.mode == Mode::Picture && self.picture.is_none() {
+            let msg = if self.picture_rx.is_some() {
+                "Reading the picture…"
+            } else {
+                "Choose a picture to see it here"
+            };
+            p.text(
+                inner.center(),
+                Align2::CENTER_CENTER,
+                msg,
+                FontId::proportional(14.0),
+                Color32::from_white_alpha(130),
+            );
+        }
+        p.galley(pos2(x, outer.bottom() + 8.0), caption, MUTED);
+    }
+
+    fn controls(&mut self, ui: &mut Ui, ctx: &Context, send: &dyn Fn(Cmd)) {
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "What to show");
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for m in [Mode::Clock, Mode::Text, Mode::Weather, Mode::Picture] {
+                    if theme::tile(ui, m.name(), self.mode == m, 130.0).clicked() {
+                        self.choose_mode(ctx, m);
+                    }
+                }
+            });
+        });
+        ui.add_space(14.0);
+
+        match self.mode {
+            Mode::Text => self.text_section(ui),
+            Mode::Weather => self.weather_section(ui, ctx),
+            Mode::Picture => self.picture_section(ui, ctx),
+            Mode::Clock => {}
+        }
+        if self.mode != Mode::Picture {
+            self.colours_section(ui);
+        }
+        ui.add_space(14.0);
+        self.send_section(ui, ctx, send);
+        ui.add_space(20.0);
+    }
+
+    fn text_section(&mut self, ui: &mut Ui) {
+        theme::panel(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::heading(ui, "Message");
+                ui.label(RichText::new("up to 12 characters").color(MUTED));
+            });
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.text)
+                    .char_limit(MAX_TEXT)
+                    .desired_width(260.0),
+            );
+            if r.changed() {
+                self.dirty = true;
+            }
+        });
+        ui.add_space(14.0);
+    }
+
+    fn weather_section(&mut self, ui: &mut Ui, ctx: &Context) {
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "Weather");
+            ui.label(RichText::new("From Open-Meteo. Type the nearest town or city.").color(MUTED));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Place:").color(MUTED));
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.location)
+                        .hint_text("e.g. Berlin")
+                        .desired_width(240.0),
+                );
+                if r.lost_focus() && !self.location.trim().is_empty() {
+                    let changed = self
+                        .place
+                        .as_ref()
+                        .is_none_or(|p| p.query != self.location.trim());
+                    if changed {
+                        self.start_weather(ctx, false);
+                    }
+                }
+                if theme::secondary(ui, "Look up", !self.location.trim().is_empty()).clicked() {
+                    self.start_weather(ctx, false);
+                }
+            });
+            let before = self.unit;
+            theme::segmented(
+                ui,
+                "Unit",
+                &mut self.unit,
+                &[(Unit::C, "°C"), (Unit::F, "°F")],
+            );
+            if self.unit != before {
+                self.start_weather(ctx, false);
+            }
+            match &self.weather {
+                WeatherState::Loading => {
+                    theme::note(ui, true, "Looking up the weather…");
+                }
+                WeatherState::Err(e) => theme::note(ui, false, e),
+                WeatherState::Ok(d) => {
+                    theme::note(ui, true, &format!("Showing {}.", d.place));
+                }
+                WeatherState::Idle => {}
+            }
+        });
+        ui.add_space(14.0);
+    }
+
+    fn picture_section(&mut self, ui: &mut Ui, ctx: &Context) {
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "Picture");
+            ui.label(
+                RichText::new(format!(
+                    "Any image is cropped to fill the screen. Animated GIFs play on the keyboard (the first {} frames).",
+                    picture::MAX_FRAMES
+                ))
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+            let loading = self.picture_rx.is_some();
+            ui.horizontal(|ui| {
+                let label = if self.picture.is_some() {
+                    "Choose another…"
+                } else {
+                    "Choose a picture…"
+                };
+                if theme::secondary(ui, label, !loading && self.file_rx.is_none()).clicked() {
+                    self.pick_file(ctx);
+                }
+                if let Some(p) = &self.picture {
+                    let frames = if p.frames.len() > 1 {
+                        format!(", {} frames", p.frames.len())
+                    } else {
+                        String::new()
+                    };
+                    ui.label(RichText::new(format!("{}{frames}", p.name)).color(TEXT_2));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Or a file path:").color(MUTED));
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.path_input)
+                        .hint_text("press Enter to load, or drop a file here")
+                        .desired_width(320.0),
+                );
+                if r.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !self.path_input.trim().is_empty()
+                {
+                    let path = PathBuf::from(self.path_input.trim());
+                    self.load_picture(ctx, path);
+                }
+            });
+        });
+    }
+
+    fn colours_section(&mut self, ui: &mut Ui) {
+        theme::panel(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::heading(ui, "Colours");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .checkbox(&mut self.inverted, "Invert (swap background and text)")
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
+                });
+            });
+            for group in Group::ALL {
+                ui.add_space(6.0);
+                ui.label(RichText::new(group.name()).color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                    for (i, t) in THEMES.iter().enumerate().filter(|(_, t)| t.group == group) {
+                        if self.swatch(ui, t, i == self.theme) {
+                            self.theme = i;
+                            self.dirty = true;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// One colour choice: "12:34" in the theme's colours, with its name.
+    fn swatch(&self, ui: &mut Ui, t: &Theme, selected: bool) -> bool {
+        let (rect, r) = ui.allocate_exact_size(vec2(112.0, 78.0), Sense::click());
+        let col = t.animate.map_or(t.colors, |f| f(self.phase));
+        let col = if self.inverted {
+            themes::invert(col)
+        } else {
+            col
+        };
+        let c32 = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+        let tile = Rect::from_min_size(rect.min, vec2(rect.width(), 54.0));
+        let p = ui.painter();
+        p.rect_filled(tile, CornerRadius::same(4), c32(col.bg));
+        p.text(
+            tile.center() - vec2(0.0, 6.0),
+            Align2::CENTER_CENTER,
+            "12:34",
+            FontId::monospace(18.0),
+            c32(col.fg),
+        );
+        p.rect_filled(
+            Rect::from_center_size(tile.center() + vec2(0.0, 14.0), vec2(30.0, 3.0)),
+            0.0,
+            c32(col.accent),
+        );
+        let (w, c) = if selected {
+            (2.5_f32, TEXT)
+        } else if r.hovered() {
+            (1.0_f32, MUTED)
+        } else {
+            (1.0_f32, LINE_STRONG)
+        };
+        p.rect_stroke(
+            tile,
+            CornerRadius::same(4),
+            Stroke::new(w, c),
+            StrokeKind::Inside,
+        );
+        p.text(
+            pos2(rect.left() + 1.0, tile.bottom() + 6.0),
+            Align2::LEFT_TOP,
+            t.name,
+            if selected {
+                theme::medium(13.0)
+            } else {
+                FontId::proportional(13.0)
+            },
+            if selected { TEXT } else { TEXT_2 },
+        );
+        if self.animated() || t.animate.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+
+    fn send_section(&mut self, ui: &mut Ui, ctx: &Context, send: &dyn Fn(Cmd)) {
+        theme::rule(ui);
+        ui.add_space(12.0);
+        let can = match self.mode {
+            Mode::Picture => self.picture.is_some(),
+            Mode::Weather => !self.location.trim().is_empty(),
+            _ => true,
+        };
+        let interval = self.mode.interval();
+        ui.horizontal(|ui| {
+            if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
+                self.show_on_keyboard(ctx, send);
+            }
+            if interval.is_some()
+                && ui
+                    .checkbox(&mut self.keep_up, "Keep it up to date")
+                    .changed()
+            {
+                if self.keep_up {
+                    self.show_on_keyboard(ctx, send);
+                } else {
+                    self.next_push = None;
+                }
+            }
+        });
+        if let Some(d) = interval {
+            let every = if d.as_secs() == 60 {
+                "minute".to_owned()
+            } else {
+                format!("{} minutes", d.as_secs() / 60)
+            };
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!(
+                    "The keyboard can\u{2019}t update the {} by itself. With this ticked, this app sends a new one every {every}. After you close the window, a small helper without a window keeps doing it until you open the app again.",
+                    self.mode.name().to_lowercase()
+                ))
+                .color(MUTED),
+            );
+        }
+        ui.add_space(6.0);
+        let every = interval.map(|d| d.as_secs() / 60);
+        if let Some((sent, total)) = self.sending {
+            let pct = (sent * 100)
+                .checked_div(total)
+                .map_or(String::new(), |p| format!(" {p}%"));
+            theme::note(ui, true, &format!("Sending…{pct}"));
+        } else if self.push_after_weather {
+            theme::note(ui, true, "Getting the weather…");
+        } else if self.picture_rx.is_some() {
+            theme::note(ui, true, "Reading the picture…");
+        } else {
+            match &self.status {
+                Status::Error(e) => theme::note(ui, false, e),
+                Status::Sent(at) if self.keep_up && every.is_some() => {
+                    let e = every.unwrap_or(1);
+                    let when = if e == 1 {
+                        "minute".to_owned()
+                    } else {
+                        format!("{e} minutes")
+                    };
+                    theme::note(
+                        ui,
+                        true,
+                        &format!("On the keyboard, updated every {when}, also after you close the window."),
+                    )
+                }
+                Status::Sent(at) => theme::note(
+                    ui,
+                    true,
+                    &format!("On the keyboard since {}.", at.format("%H:%M")),
+                ),
+                Status::None => {}
+            }
+        }
+    }
+}
+
+struct Vec2Ext;
+impl Vec2Ext {
+    fn pad(p: f32) -> egui::Vec2 {
+        vec2(2.0 * p, 2.0 * p)
+    }
+}

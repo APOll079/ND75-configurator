@@ -1,0 +1,653 @@
+//! The ND75 drawn with egui's painter: dark case, two-tone sculpted caps,
+//! the ISO Enter, the slot-less key left of Z (dashed) and the little LCD.
+//! Port of `KeyboardLayout.tsx`.
+
+use crate::theme::semibold;
+use eframe::egui::{
+    self, pos2, vec2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
+    Ui,
+};
+use nd75_data::layout::{LayoutDef, PhysicalKey, ISO_ENTER_BOTTOM};
+use nd75_data::legends::{printed_fixed_legend, printed_legend, Legend, LegendSet};
+use std::collections::HashMap;
+
+/// Points per 0.25u at scale 1 (1u = 56).
+const SCALE: f32 = 14.0;
+const GAP: f32 = 4.0;
+const CASE_PAD: f32 = 16.0;
+const MARGIN: f32 = 6.0;
+const INSET_X: f32 = 4.0;
+const INSET_TOP: f32 = 3.0;
+const INSET_BOTTOM: f32 = 7.0;
+const R_SKIRT: f32 = 6.0;
+const R_TOP: f32 = 5.0;
+
+const REMAPPED: Color32 = Color32::from_rgb(0xb4, 0x41, 0x0f);
+const BUILT_IN: Color32 = Color32::from_rgb(0xc4, 0x1a, 0x1a);
+const BUILT_IN_ON_DARK: Color32 = Color32::from_rgb(0xff, 0x8a, 0x80);
+const SELECTED: Color32 = Color32::from_rgb(0xea, 0x58, 0x0c);
+
+/// The ND75's case colours (the standard model, not the LP), sampled from
+/// Chilkey's product renders.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CaseColor {
+    PureWhite,
+    #[default]
+    JetBlack,
+    MountainBlue,
+    ElegantPurple,
+}
+
+impl CaseColor {
+    pub const ALL: [(CaseColor, &'static str); 4] = [
+        (CaseColor::PureWhite, "Pure White"),
+        (CaseColor::JetBlack, "Jet Black"),
+        (CaseColor::MountainBlue, "Mountain Blue"),
+        (CaseColor::ElegantPurple, "Elegant Purple"),
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            CaseColor::PureWhite => "white",
+            CaseColor::JetBlack => "black",
+            CaseColor::MountainBlue => "blue",
+            CaseColor::ElegantPurple => "purple",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Self {
+        Self::ALL
+            .iter()
+            .map(|(c, _)| *c)
+            .find(|c| c.key() == k)
+            .unwrap_or_default()
+    }
+
+    fn fill(self) -> Color32 {
+        match self {
+            CaseColor::PureWhite => Color32::from_rgb(0xec, 0xec, 0xea),
+            CaseColor::JetBlack => Color32::from_rgb(0x1e, 0x1e, 0x1e),
+            CaseColor::MountainBlue => Color32::from_rgb(0x09, 0x80, 0x9d),
+            CaseColor::ElegantPurple => Color32::from_rgb(0xb7, 0x8a, 0xba),
+        }
+    }
+
+    fn edge(self) -> Stroke {
+        match self {
+            CaseColor::JetBlack | CaseColor::MountainBlue => {
+                Stroke::new(1.0_f32, Color32::from_white_alpha(18))
+            }
+            _ => Stroke::new(1.0_f32, Color32::from_black_alpha(40)),
+        }
+    }
+
+    /// Remember the choice for every board drawn in this window.
+    pub fn store(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("nd75-case"), self));
+    }
+
+    fn current(ctx: &egui::Context) -> Self {
+        ctx.data(|d| d.get_temp(egui::Id::new("nd75-case")))
+            .unwrap_or_default()
+    }
+}
+
+/// Brushed-metal texture (white, 0.80..1.0), made once per window.
+fn aluminium(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::new("nd75-aluminium");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t;
+    }
+    let (w, h) = (512usize, 160usize);
+    // Fine horizontal streaks: a cheap per-row hash, smoothed a little.
+    let hash = |n: u32| {
+        let mut x = n.wrapping_mul(0x9e37_79b9) ^ 0x85eb_ca6b;
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x2c1b_3c6d);
+        x ^= x >> 12;
+        (x & 0xffff) as f32 / 65535.0
+    };
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        // Light from above: brighter at the top, darker towards the front.
+        let t = y as f32 / (h - 1) as f32;
+        let light = 1.0 - 0.12 * t;
+        for x in 0..w {
+            let streak =
+                0.5 * hash((y * 7919 + x / 48) as u32) + 0.5 * hash((y * 104_729 + x / 9) as u32);
+            let v = (light - 0.06 * streak).clamp(0.0, 1.0);
+            let c = (v * 255.0) as u8;
+            pixels.push(Color32::from_rgb(c, c, c));
+        }
+    }
+    let img = egui::ColorImage {
+        size: [w, h],
+        source_size: vec2(w as f32, h as f32),
+        pixels,
+    };
+    let t = ctx.load_texture("aluminium", img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+    t
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Alpha,
+    Mod,
+    Accent,
+}
+
+struct Palette {
+    top: Color32,
+    skirt: Color32,
+    fn_top: Color32,
+    text: Color32,
+    sub: Color32,
+}
+
+fn palette(k: Kind) -> Palette {
+    let c = Color32::from_rgb;
+    match k {
+        Kind::Alpha => Palette {
+            top: c(0xf7, 0xf5, 0xf0),
+            skirt: c(0xd6, 0xd1, 0xc6),
+            fn_top: c(0xf6, 0xe7, 0xdc),
+            text: c(0x1c, 0x1b, 0x19),
+            sub: c(0x7a, 0x75, 0x6b),
+        },
+        Kind::Mod => Palette {
+            top: c(0xde, 0xda, 0xd1),
+            skirt: c(0xbc, 0xb6, 0xa9),
+            fn_top: c(0xec, 0xd6, 0xc6),
+            text: c(0x33, 0x31, 0x2c),
+            sub: c(0x7a, 0x75, 0x6b),
+        },
+        Kind::Accent => Palette {
+            top: c(0x45, 0x43, 0x3e),
+            skirt: c(0x2c, 0x2b, 0x28),
+            fn_top: c(0x45, 0x43, 0x3e),
+            text: c(0xf3, 0xf2, 0xee),
+            sub: Color32::from_rgba_unmultiplied(0xf3, 0xf2, 0xee, 190),
+        },
+    }
+}
+
+fn kind_of(k: &PhysicalKey) -> Kind {
+    let b = k.default_base;
+    let u = if b.page == nd75_protocol::KeyPage::Keyboard {
+        b.usage_low
+    } else {
+        0
+    };
+    if u == 0x29 || u == 0x28 {
+        return Kind::Accent;
+    }
+    let alpha = (0x04..=0x27).contains(&u) || (0x2d..=0x38).contains(&u) || u == 0x2c || u == 0x64;
+    if alpha {
+        Kind::Alpha
+    } else {
+        Kind::Mod
+    }
+}
+
+pub struct Keyboard<'a> {
+    pub layout: &'a LayoutDef,
+    pub legends: LegendSet,
+    pub selected: Option<usize>,
+    /// Labels read from the keyboard (drawn in the "changed" colour).
+    pub overrides: &'a HashMap<usize, String>,
+    /// Built-in Fn functions (drawn in red).
+    pub built_in: &'a HashMap<usize, String>,
+    pub fn_layer: bool,
+    /// Per-key colours (lighting preview). Keys become non-clickable.
+    pub colors: Option<&'a HashMap<usize, Color32>>,
+    pub clickable: bool,
+}
+
+impl Keyboard<'_> {
+    /// Draws the board at the available width. Returns the clicked slot.
+    pub fn show(self, ui: &mut Ui) -> Option<usize> {
+        let l = self.layout;
+        let case_w = l.width as f32 * SCALE + CASE_PAD * 2.0;
+        let case_h = l.height as f32 * SCALE + CASE_PAD * 2.0;
+        let full = vec2(case_w + MARGIN * 2.0, case_h + MARGIN * 2.0 + 4.0);
+        let s = (ui.available_width() / full.x).clamp(0.4, 1.35);
+        let (rect, _) = ui.allocate_exact_size(full * s, Sense::hover());
+        let p = ui.painter_at(rect.expand(8.0));
+        let o = rect.min;
+        let at = |x: f32, y: f32| pos2(o.x + x * s, o.y + y * s);
+
+        // Case.
+        let case = Rect::from_min_size(at(MARGIN, MARGIN), vec2(case_w, case_h) * s);
+        let cr = CornerRadius::same((16.0 * s) as u8);
+        p.add(
+            egui::Shadow {
+                offset: [0, (4.0 * s) as i8],
+                blur: (10.0 * s) as u8,
+                spread: 0,
+                color: Color32::from_black_alpha(46),
+            }
+            .as_shape(case, cr),
+        );
+        let case_color = CaseColor::current(ui.ctx());
+        // Anodised aluminium: the case colour times a brushed, softly lit
+        // texture, a light top edge and a slightly darker bottom edge.
+        p.add(
+            egui::epaint::RectShape::filled(case, cr, case_color.fill()).with_texture(
+                aluminium(ui.ctx()).id(),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            ),
+        );
+        p.rect_stroke(case.shrink(1.0), cr, case_color.edge(), StrokeKind::Inside);
+        p.hline(
+            case.x_range().shrink(16.0 * s),
+            case.top() + 1.5,
+            Stroke::new(1.0_f32, Color32::from_white_alpha(46)),
+        );
+
+        let ox = MARGIN + CASE_PAD;
+        let oy = MARGIN + CASE_PAD;
+        let row_y = |row: u8| {
+            row as f32 * 4.0 * SCALE
+                + if row > 0 {
+                    l.f_row_gap as f32 * SCALE
+                } else {
+                    0.0
+                }
+        };
+
+        let mut clicked = None;
+        for k in &l.keys {
+            let legend = printed_legend(k, self.legends);
+            let over = self.overrides.get(&k.slot);
+            let built = if over.is_none() {
+                self.built_in.get(&k.slot)
+            } else {
+                None
+            };
+            let color = self.colors.and_then(|c| c.get(&k.slot)).copied();
+            let origin = at(ox + k.col as f32 * SCALE, oy + row_y(k.row));
+            let geo = Geo::new(origin, k.width as f32, k.iso_enter, s);
+
+            let id = ui.id().with(("key", k.slot));
+            let resp = if self.clickable && color.is_none() {
+                Some(
+                    ui.interact(geo.skirt_bounds(), id, Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand),
+                )
+            } else {
+                None
+            };
+            let hovered = resp.as_ref().is_some_and(|r| r.hovered());
+
+            let shown = match (over, built) {
+                (Some(o), _) => Legend {
+                    label: o.clone(),
+                    sublabel: None,
+                    altgr: None,
+                },
+                (None, Some(b)) => Legend {
+                    label: b.clone(),
+                    sublabel: None,
+                    altgr: None,
+                },
+                _ => legend.clone(),
+            };
+            let kind = kind_of(k);
+            let text = if over.is_some() {
+                REMAPPED
+            } else if built.is_some() {
+                if kind == Kind::Accent {
+                    BUILT_IN_ON_DARK
+                } else {
+                    BUILT_IN
+                }
+            } else {
+                palette(kind).text
+            };
+            draw_cap(
+                &p,
+                &geo,
+                kind,
+                CapStyle {
+                    fn_layer: self.fn_layer,
+                    color,
+                    hovered,
+                    selected: self.selected == Some(k.slot),
+                    dashed: false,
+                    text,
+                },
+                &shown,
+            );
+
+            if let Some(r) = resp {
+                let tip = match (over, built) {
+                    (Some(o), _) => format!("{} → {o}", legend.label),
+                    (None, Some(b)) => format!("{b} ({})", legend.label),
+                    _ => legend.label.clone(),
+                };
+                if r.on_hover_text(tip).clicked() {
+                    clicked = Some(k.slot);
+                }
+            }
+        }
+
+        for f in &l.fixed_keys {
+            let legend = printed_fixed_legend(f, self.legends);
+            let origin = at(ox + f.col as f32 * SCALE, oy + row_y(f.row));
+            let geo = Geo::new(origin, f.width as f32, false, s);
+            draw_cap(
+                &p,
+                &geo,
+                Kind::Alpha,
+                CapStyle {
+                    fn_layer: false,
+                    color: None,
+                    hovered: false,
+                    selected: false,
+                    dashed: true,
+                    text: palette(Kind::Alpha).text,
+                },
+                &legend,
+            );
+            ui.interact(
+                geo.skirt_bounds(),
+                ui.id().with(("fixed", f.row, f.col)),
+                Sense::hover(),
+            )
+            .on_hover_text(f.note);
+        }
+
+        // LCD with the computer's clock.
+        let sc = l.screen;
+        let lcd = Rect::from_min_size(
+            at(ox + sc.col * SCALE, oy + sc.y * SCALE),
+            vec2(sc.width, sc.height) * SCALE * s,
+        );
+        p.rect_filled(
+            lcd.expand(2.0 * s),
+            CornerRadius::same((4.0 * s) as u8),
+            Color32::from_rgb(0x0b, 0x0c, 0x0e),
+        );
+        p.rect(
+            lcd,
+            CornerRadius::same((2.5 * s) as u8),
+            Color32::from_rgb(0x11, 0x15, 0x1c),
+            Stroke::new(0.8_f32, Color32::from_rgb(0x2c, 0x32, 0x3b)),
+            StrokeKind::Inside,
+        );
+        let now = chrono::Local::now();
+        let digits = Color32::from_rgb(0xe7, 0xe5, 0xdf);
+        let f = semibold(11.0 * s);
+        p.text(
+            lcd.center() - vec2(0.0, 6.0 * s),
+            egui::Align2::CENTER_CENTER,
+            now.format("%H").to_string(),
+            f.clone(),
+            digits,
+        );
+        p.text(
+            lcd.center() + vec2(0.0, 7.0 * s),
+            egui::Align2::CENTER_CENTER,
+            now.format("%M").to_string(),
+            f,
+            digits,
+        );
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(20));
+
+        clicked
+    }
+}
+
+/// Cap geometry in screen points.
+struct Geo {
+    s: f32,
+    /// Outer skirt: the top part and (ISO Enter) the lower part.
+    skirt_top: Rect,
+    skirt_low: Option<Rect>,
+    face_top: Rect,
+    face_low: Option<Rect>,
+}
+
+impl Geo {
+    fn new(origin: Pos2, width_q: f32, iso_enter: bool, s: f32) -> Self {
+        let g = GAP / 2.0;
+        let unit = 4.0 * SCALE;
+        let w = width_q * SCALE;
+        let h = if iso_enter { 2.0 * unit } else { unit };
+        let r = |l: f32, t: f32, rr: f32, b: f32| {
+            Rect::from_min_max(origin + vec2(l, t) * s, origin + vec2(rr, b) * s)
+        };
+        let (l, t, rr, b) = (g, g, w - g, h - g);
+        if !iso_enter {
+            return Self {
+                s,
+                skirt_top: r(l, t, rr, b),
+                skirt_low: None,
+                face_top: r(l + INSET_X, t + INSET_TOP, rr - INSET_X, b - INSET_BOTTOM),
+                face_low: None,
+            };
+        }
+        let step_x = (width_q - ISO_ENTER_BOTTOM as f32) * SCALE + g;
+        let step_y = unit - g;
+        Self {
+            s,
+            skirt_top: r(l, t, rr, step_y),
+            skirt_low: Some(r(step_x, t, rr, b)),
+            face_top: r(
+                l + INSET_X,
+                t + INSET_TOP,
+                rr - INSET_X,
+                step_y - INSET_BOTTOM,
+            ),
+            face_low: Some(r(
+                step_x + INSET_X,
+                t + INSET_TOP,
+                rr - INSET_X,
+                b - INSET_BOTTOM,
+            )),
+        }
+    }
+
+    fn skirt_bounds(&self) -> Rect {
+        self.skirt_low
+            .map_or(self.skirt_top, |low| self.skirt_top.union(low))
+    }
+
+    fn parts(&self, skirt: bool) -> impl Iterator<Item = Rect> {
+        let (a, b) = if skirt {
+            (self.skirt_top, self.skirt_low)
+        } else {
+            (self.face_top, self.face_low)
+        };
+        std::iter::once(a).chain(b)
+    }
+}
+
+struct CapStyle {
+    fn_layer: bool,
+    color: Option<Color32>,
+    hovered: bool,
+    selected: bool,
+    dashed: bool,
+    text: Color32,
+}
+
+fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Legend) {
+    let s = geo.s;
+    let pal = palette(kind);
+    let fade = |c: Color32| if st.dashed { c.gamma_multiply(0.6) } else { c };
+    // A per-key colour is the backlight: it glows around the cap and tints
+    // the translucent skirt; the alpha is the brightness.
+    let light = st
+        .color
+        .map(|c| (Color32::from_rgb(c.r(), c.g(), c.b()), c.a() as f32 / 255.0));
+    let mut top = if st.fn_layer { pal.fn_top } else { pal.top };
+    let mut skirt = pal.skirt;
+    if let Some((c, k)) = light {
+        top = lerp(top, c, 0.10 * k);
+        skirt = lerp(skirt, c, 0.65 * k);
+        for r in geo.parts(true) {
+            let glow = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (150.0 * k) as u8);
+            p.rect_filled(
+                r.expand(2.5 * s),
+                CornerRadius::same(((R_SKIRT + 2.0) * s) as u8),
+                glow,
+            );
+        }
+    }
+    if st.hovered {
+        top = darken(top, 0.95);
+    }
+    let r_skirt = CornerRadius::same((R_SKIRT * s) as u8);
+    let r_top = CornerRadius::same((R_TOP * s) as u8);
+
+    if light.is_none() {
+        for r in geo.parts(true) {
+            p.rect_filled(
+                r.translate(vec2(0.0, 1.5 * s)),
+                r_skirt,
+                Color32::from_black_alpha(if st.dashed { 40 } else { 110 }),
+            );
+        }
+    }
+    for r in geo.parts(true) {
+        p.rect_filled(r, r_skirt, fade(skirt));
+    }
+    for r in geo.parts(false) {
+        p.rect_filled(r, r_top, fade(top));
+    }
+    // A soft sheen on the upper half of the face (not on the L-shaped Enter).
+    for r in geo.parts(false).take(usize::from(geo.face_low.is_none())) {
+        let sheen = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + r.height() * 0.45));
+        p.rect_filled(
+            sheen,
+            CornerRadius {
+                nw: r_top.nw,
+                ne: r_top.ne,
+                sw: 0,
+                se: 0,
+            },
+            Color32::from_white_alpha(if kind == Kind::Accent { 8 } else { 40 }),
+        );
+    }
+    if st.dashed {
+        let b = geo.skirt_bounds();
+        let c = Color32::from_rgb(0x9a, 0xa1, 0xab);
+        let pts = [
+            b.left_top(),
+            b.right_top(),
+            b.right_bottom(),
+            b.left_bottom(),
+            b.left_top(),
+        ];
+        p.extend(Shape::dashed_line(
+            &pts,
+            Stroke::new(1.2 * s, c),
+            4.0 * s,
+            3.0 * s,
+        ));
+    }
+    if st.selected {
+        let e = 1.5 * s;
+        for r in geo.parts(true) {
+            p.rect_stroke(
+                r.expand(e),
+                CornerRadius::same(((R_SKIRT + 1.5) * s) as u8),
+                Stroke::new(2.5 * s, SELECTED),
+                StrokeKind::Middle,
+            );
+        }
+    }
+
+    // Legends sit on the face; a two-line legend aligns to the top part.
+    let face = geo.face_top;
+    let lx = face.left() + 6.0 * s;
+    let max_w = face.width() - 10.0 * s;
+    let text = fade(st.text);
+    let sub = fade(pal.sub);
+    match &legend.sublabel {
+        Some(sl) => {
+            p.text(
+                pos2(lx, face.top() + 4.0 * s),
+                egui::Align2::LEFT_TOP,
+                sl,
+                FontId::proportional(11.0 * s),
+                sub,
+            );
+            fitted(
+                p,
+                pos2(lx, face.bottom() - 4.0 * s),
+                egui::Align2::LEFT_BOTTOM,
+                &legend.label,
+                12.5 * s,
+                max_w,
+                text,
+            );
+        }
+        None => {
+            let n = legend.label.chars().count();
+            let size = if n == 1 {
+                14.0
+            } else if n <= 3 {
+                11.0
+            } else {
+                9.0
+            };
+            fitted(
+                p,
+                pos2(lx, face.top() + 4.0 * s),
+                egui::Align2::LEFT_TOP,
+                &legend.label,
+                size * s,
+                max_w,
+                text,
+            );
+        }
+    }
+    if let Some(a) = &legend.altgr {
+        p.text(
+            pos2(face.right() - 6.0 * s, face.bottom() - 4.0 * s),
+            egui::Align2::RIGHT_BOTTOM,
+            a,
+            FontId::proportional(10.0 * s),
+            sub,
+        );
+    }
+}
+
+/// Text that shrinks until it fits `max_w` (long names like "Volume up").
+fn fitted(
+    p: &egui::Painter,
+    pos: Pos2,
+    align: egui::Align2,
+    text: &str,
+    size: f32,
+    max_w: f32,
+    color: Color32,
+) {
+    let mut size = size;
+    loop {
+        let g = p.layout_no_wrap(text.to_owned(), semibold(size), color);
+        if g.size().x <= max_w || size <= 6.5 {
+            let rect = align.anchor_size(pos, g.size());
+            p.galley(rect.min, g, color);
+            return;
+        }
+        size -= 0.5;
+    }
+}
+
+fn darken(c: Color32, f: f32) -> Color32 {
+    Color32::from_rgb(
+        (c.r() as f32 * f) as u8,
+        (c.g() as f32 * f) as u8,
+        (c.b() as f32 * f) as u8,
+    )
+}
+
+fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0.0, 1.0)) as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
