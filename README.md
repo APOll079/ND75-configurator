@@ -1,31 +1,42 @@
-# CONTROL ROOM
+# control-room-iso
 
-A control app for the Chilkey ND75 mechanical keyboard. Mac, Windows, Web.
+Tools for the **Chilkey ND75 ISO** that don't need the official configurator:
 
-CONTROL ROOM replaces Chilkey's broken official "web driver" with a proper cross-platform tool. It remaps keys, controls RGB, uploads images to the LCD, and turns the screen into a live widget surface for clock, weather, and custom text.
+- **`desktop/`: a native Linux app in Rust** (keymap, lighting, macros, the
+  keyboard's screen, settings). This is the main one. See
+  [desktop/README.md](desktop/README.md).
+- **`packages/web/`**: the original browser app (WebHID), with an ISO view and
+  safe single-key remapping added.
 
-## Why
+Nothing here flashes firmware. Every keymap write shows the bytes first, is
+checked against a fresh read, and is read back afterwards.
 
-The ND75 ships great hardware crippled by bad software. The official configurator is Windows-only as a native app, has a web version that doesn't work on macOS for many users, treats the LCD like a battery indicator, and has features that silently fail (the "Time Correction" button has never worked). CONTROL ROOM fixes all of that and gives the community a real tool for this hardware.
+A fork of [cbrwe/control-room](https://github.com/cbrwe/control-room) (MIT),
+which reverse-engineered the protocol from Chilkey's web configurator; this
+fork adds the ISO layout, the Rust app, and macros, mouse scroll and lighting
+details taken from the official configurator's code.
 
-## Status
+## Quick start (desktop app)
 
-Early development. The protocol has been fully reverse-engineered from Chilkey's official web bundle (see `docs/ND75_PROTOCOL_SPEC.md`). The `protocol` package is the foundation everything else builds on.
+```bash
+cd desktop
+sudo cp 70-nd75.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+cargo run --release
+```
+
+Plug the keyboard in by cable and switch it to USB mode (Fn+T).
+`ND75_FAKE=1 cargo run --release` runs against a pretend keyboard.
 
 ## Repo layout
 
 ```
-packages/
-  protocol/     Pure TypeScript HID protocol implementation. No UI, no platform.
-  ui/           (planned) Shared React component library.
-  web/          (planned) Browser app, deploys to Vercel.
-desktop/        Native Rust app (egui + hidapi): keymap, lighting, settings.
-                See desktop/README.md.
-docs/
-  ND75_PROTOCOL_SPEC.md   Complete byte-level protocol reference.
+desktop/                Native Rust app (egui + hidapi). See desktop/README.md.
+packages/protocol/      TypeScript HID protocol (used by the web app).
+packages/web/           Browser app (React + WebHID).
+docs/ND75_PROTOCOL_SPEC.md   Byte-level protocol reference.
 ```
 
-## Hacking
+## Web app
 
 ```bash
 pnpm install
@@ -33,10 +44,10 @@ pnpm -F @control-room/protocol test
 pnpm -F @control-room/protocol build
 ```
 
-## ISO layout (ND75 ISO)
+## Web app: ISO layout
 
-The app draws the ISO board by default, with Swedish key labels; both can be changed under
-**Settings → This app** (saved in the browser). ISO draws ISO Enter, the ISO key next to Enter
+The web app draws the ISO board by default, with Swedish key labels; both can be changed under
+**Settings** (saved in the browser). ISO draws ISO Enter, the ISO key next to Enter
 (slot 6.11, as numbered by the official configurator) and a split left Shift. The key left of Z has
 no slot in the official configurator's data; the firmware sends KEY_102ND (`<` `>`) for it, so it is
 drawn dashed and can't be read or remapped. While ISO is selected, the Actions tab's writes are
@@ -73,4 +84,4 @@ MIT. See `LICENSE`.
 
 ## Acknowledgments
 
-Built by HVW8 Labs. The protocol work was made possible by Chilkey shipping their official web configurator with Chinese debug log strings intact, which acted as a free Rosetta Stone for every command.
+The original Control Room is by HVW8 Labs. Its protocol work was made possible by Chilkey shipping their official web configurator with Chinese debug log strings intact, which acted as a free Rosetta Stone for every command.
