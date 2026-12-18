@@ -7,5 +7,6 @@ pub mod fn_defaults;
 pub mod labels;
 pub mod layout;
 pub mod legends;
+pub mod typing;
 
 pub use nd75_protocol::{KeyBinding, KeyPage};

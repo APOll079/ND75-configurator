@@ -158,7 +158,8 @@ impl SettingsTab {
                 },
             );
             row(ui, "Key labels", "Which characters to print on the keys. Only changes the drawing; your computer's keyboard layout decides what is typed.", |ui| {
-            theme::segmented(ui, "", legends, &[(LegendSet::Swedish, "Swedish"), (LegendSet::Us, "US")]);
+            let opts: Vec<_> = LegendSet::ALL.iter().map(|l| (*l, l.name())).collect();
+            theme::segmented(ui, "", legends, &opts);
         });
             row(ui, "Case colour", "The ND75's four case colours, taken from Chilkey's product photos. Only changes the drawing.", |ui| {
                 theme::segmented(ui, "", case, &CaseColor::ALL);
