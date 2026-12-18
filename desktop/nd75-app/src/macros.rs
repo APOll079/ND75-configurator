@@ -6,11 +6,17 @@ use crate::worker::Cmd;
 use eframe::egui::{self, Key, Modifiers, RichText, Ui};
 use nd75_data::labels::binding_label;
 use nd75_data::legends::LegendSet;
-use nd75_protocol::macros::{encode_macros, MacroStep, RunMode, MAX_MACROS, MAX_STEPS};
+use nd75_protocol::macros::{
+    encode_macros, encoded_len, MacroStep, RunMode, MAX_MACROS, MAX_STEPS,
+};
 use nd75_protocol::KeyBinding;
 use std::time::Instant;
 
 pub const STORAGE_KEY: &str = "macros";
+
+/// Longest wait the editor takes for one step, in ms. Over 2.55 s the
+/// protocol crate splits it into extra events.
+const MAX_DELAY_MS: u32 = 300_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Macro {
@@ -294,13 +300,13 @@ impl MacrosTab {
                                 .add_enabled(
                                     !recording,
                                     egui::DragValue::new(&mut ms)
-                                        .range(10..=2550)
+                                        .range(10..=MAX_DELAY_MS)
                                         .speed(10)
                                         .suffix(" ms"),
                                 )
                                 .changed()
                             {
-                                s.delay = (ms / 10).clamp(1, 255) as u8;
+                                s.delay = (ms / 10).clamp(1, MAX_DELAY_MS / 10) as u16;
                             }
                             ui.horizontal(|ui| {
                                 ui.add_enabled_ui(!recording && i > 0, |ui| {
@@ -330,6 +336,15 @@ impl MacrosTab {
             Some((i, -1)) => m.steps.swap(i, i - 1),
             Some((i, _)) => m.steps.swap(i, i + 1),
             None => {}
+        }
+        let used = encoded_len(&m.steps);
+        if used > m.steps.len() || used > MAX_STEPS {
+            ui.add_space(6.0);
+            theme::note(
+                ui,
+                used <= MAX_STEPS,
+                &format!("{used} of {MAX_STEPS} steps, long waits take extra steps."),
+            );
         }
         let downs = m.steps.iter().filter(|s| s.down).count();
         let ups = m.steps.len() - downs;
@@ -439,7 +454,7 @@ impl MacrosTab {
                 return;
             }
             let now = Instant::now();
-            let ticks = ((now - rec.last).as_millis() / 10).clamp(1, 255) as u8;
+            let ticks = ((now - rec.last).as_millis() / 10).clamp(1, 255) as u16;
             if let Some(prev) = m.steps.last_mut() {
                 prev.delay = ticks;
             }
@@ -506,7 +521,7 @@ fn from_json(s: &str) -> Vec<Macro> {
                     Some(MacroStep {
                         usage: s[0].as_u64()? as u8,
                         down: s[1].as_bool()?,
-                        delay: s[2].as_u64()? as u8,
+                        delay: s[2].as_u64()?.min(MAX_DELAY_MS as u64 / 10) as u16,
                     })
                 })
                 .take(MAX_STEPS)

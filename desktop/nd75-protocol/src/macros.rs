@@ -30,9 +30,43 @@ pub struct MacroStep {
     /// HID keyboard usage (modifiers as 0xE0..=0xE7).
     pub usage: u8,
     pub down: bool,
-    /// Wait after this step, in the keyboard's units (the official recorder
-    /// counts 10 ms ticks). 0 is sent as 10, like the official tool.
-    pub delay: u8,
+    /// Wait after this step in 10 ms ticks (the official recorder counts
+    /// the same). 0 is sent as 10, like the official tool. One event holds at
+    /// most 255 ticks; longer waits are split when encoding, see
+    /// [`encoded_len`].
+    pub delay: u16,
+}
+
+/// Most a single event can wait, in ticks (2.55 s).
+pub const MAX_EVENT_DELAY: u16 = 255;
+
+/// How many events a step takes once its delay is split.
+pub fn step_events(s: &MacroStep) -> usize {
+    1 + (s.delay.saturating_sub(MAX_EVENT_DELAY) as usize).div_ceil(MAX_EVENT_DELAY as usize)
+}
+
+/// Events a macro takes on the keyboard, long delays included. This is what
+/// counts against [`MAX_STEPS`].
+pub fn encoded_len(m: &[MacroStep]) -> usize {
+    m.iter().map(step_events).sum()
+}
+
+/// The events one step becomes. A wait over 255 ticks goes first on the step
+/// itself, the rest on repeats of the same event (a key already down gets
+/// pressed again, a key already up released again), which should change
+/// nothing. UNCONFIRMED on hardware: the official tool never writes more than
+/// 255 ticks, so how the firmware treats these repeats isn't known.
+fn split(s: &MacroStep) -> Vec<MacroStep> {
+    let mut out = Vec::with_capacity(step_events(s));
+    let mut left = s.delay;
+    loop {
+        let d = left.min(MAX_EVENT_DELAY);
+        out.push(MacroStep { delay: d, ..*s });
+        left -= d;
+        if left == 0 {
+            return out;
+        }
+    }
 }
 
 /// How a macro key plays, the third byte of `[6, number, mode, count]`.
@@ -74,6 +108,7 @@ impl RunMode {
 #[derive(Debug, PartialEq, Eq)]
 pub enum MacroError {
     TooManyMacros,
+    /// Macro index; counts events after long delays are split.
     TooManySteps(usize),
 }
 
@@ -93,9 +128,13 @@ pub fn encode_macros(macros: &[Vec<MacroStep>]) -> Result<Vec<Packet>, MacroErro
     if macros.len() > MAX_MACROS {
         return Err(MacroError::TooManyMacros);
     }
-    if let Some(i) = macros.iter().position(|m| m.len() > MAX_STEPS) {
+    if let Some(i) = macros.iter().position(|m| encoded_len(m) > MAX_STEPS) {
         return Err(MacroError::TooManySteps(i));
     }
+    let macros: Vec<Vec<MacroStep>> = macros
+        .iter()
+        .map(|m| m.iter().flat_map(split).collect())
+        .collect();
     let data_len: usize = macros.iter().map(|m| 8 + 8 * m.len()).sum();
     let packets = (DATA_START + data_len).div_ceil(64).max(MIN_PACKETS);
     let mut bytes = vec![0u8; packets * 64];
@@ -109,7 +148,7 @@ pub fn encode_macros(macros: &[Vec<MacroStep>]) -> Result<Vec<Packet>, MacroErro
         for s in m {
             bytes[at + 2] = s.usage;
             bytes[at + 3] = if s.down { DOWN } else { UP };
-            bytes[at + 4] = if s.delay == 0 { 10 } else { s.delay };
+            bytes[at + 4] = if s.delay == 0 { 10 } else { s.delay as u8 };
             bytes[at + 7] = 0x50;
             at += 8;
         }
@@ -194,6 +233,81 @@ mod tests {
                 "{macros} x {steps}"
             );
         }
+    }
+
+    #[test]
+    fn long_delay_is_split_over_repeats_of_the_step() {
+        // 6 s = 600 ticks = 255 + 255 + 90.
+        let m = vec![
+            MacroStep {
+                usage: 0x04,
+                down: true,
+                delay: 5,
+            },
+            MacroStep {
+                usage: 0x04,
+                down: false,
+                delay: 600,
+            },
+        ];
+        assert_eq!(encoded_len(&m), 4);
+        let p = encode_macros(&[m]).unwrap();
+        assert_eq!(p[6][16], 8); // 4 events * 2
+        let ev = |i: usize| &p[6][24 + 8 * i..32 + 8 * i];
+        assert_eq!(ev(0), &[0, 0, 4, 0xb0, 5, 0, 0, 0x50]);
+        assert_eq!(ev(1), &[0, 0, 4, 0x30, 255, 0, 0, 0x50]);
+        assert_eq!(ev(2), &[0, 0, 4, 0x30, 255, 0, 0, 0x50]);
+        assert_eq!(ev(3), &[0, 0, 4, 0x30, 90, 0, 0, 0x50]);
+    }
+
+    #[test]
+    fn long_delay_on_a_key_down_keeps_it_down() {
+        let m = vec![MacroStep {
+            usage: 0xe1,
+            down: true,
+            delay: 256,
+        }];
+        let p = encode_macros(&[m]).unwrap();
+        assert_eq!(&p[6][24..32], &[0, 0, 0xe1, 0xb0, 255, 0, 0, 0x50]);
+        assert_eq!(&p[6][32..40], &[0, 0, 0xe1, 0xb0, 1, 0, 0, 0x50]);
+    }
+
+    #[test]
+    fn exactly_255_ticks_is_one_event() {
+        let s = MacroStep {
+            usage: 4,
+            down: true,
+            delay: 255,
+        };
+        assert_eq!(step_events(&s), 1);
+        assert_eq!(step_events(&MacroStep { delay: 256, ..s }), 2);
+        assert_eq!(step_events(&MacroStep { delay: 510, ..s }), 2);
+        assert_eq!(step_events(&MacroStep { delay: 511, ..s }), 3);
+    }
+
+    #[test]
+    fn split_events_count_against_the_step_limit() {
+        // 59 plain steps plus one that needs 2 events = 61.
+        let mut m = vec![tap(4)[0]; 59];
+        m.push(MacroStep {
+            usage: 4,
+            down: false,
+            delay: 300,
+        });
+        assert_eq!(encoded_len(&m), 61);
+        assert_eq!(
+            encode_macros(&[m.clone()]),
+            Err(MacroError::TooManySteps(0))
+        );
+        m[0].delay = 1;
+        m.pop();
+        m.push(MacroStep {
+            usage: 4,
+            down: false,
+            delay: 255,
+        });
+        assert_eq!(encoded_len(&m), 60);
+        assert!(encode_macros(&[m]).is_ok());
     }
 
     #[test]
