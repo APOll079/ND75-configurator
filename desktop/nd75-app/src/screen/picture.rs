@@ -38,7 +38,6 @@ impl Default for Edit {
 }
 
 impl Edit {
-    #[allow(dead_code)]
     pub fn to_json(self) -> serde_json::Value {
         serde_json::json!({
             "zoom": self.zoom, "pan_x": self.pan_x, "pan_y": self.pan_y,
@@ -46,7 +45,6 @@ impl Edit {
         })
     }
 
-    #[allow(dead_code)]
     pub fn from_json(v: &serde_json::Value) -> Edit {
         let d = Edit::default();
         let f = |k: &str, lo: f64, hi: f64, dflt: f32| {
@@ -66,7 +64,6 @@ impl Edit {
 pub struct Picture {
     pub name: String,
     /// Where it was read from.
-    #[allow(dead_code)]
     pub path: PathBuf,
     /// The frames as read, shrunk if large.
     source: Vec<RgbaImage>,
