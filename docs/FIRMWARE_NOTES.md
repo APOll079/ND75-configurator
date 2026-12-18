@@ -126,3 +126,13 @@ Composite device, 4 interfaces, all interrupt IN with `bInterval=1`:
 3. `0x15` with > 48 packets -> erases the Fn keymap page (0xAC00).
 4. `0x20` (live LED) – timing hazard that can fall into the flash-write path.
 5. Any write opcode erases its page at *begin*: always send the full data (and `04 02`); keep a backup of the read-back pages 0x10/0x26/0x12/0x22/0x16/0x14 first.
+
+## Confirmed on the owner's ISO keyboard (read-only dump, 2026-12-18)
+
+All five reads ACKed and returned the expected packet counts.
+
+* `0x05`: `40 30 00 00 b5 36 a7 2b 00 01 ff ff`, rest 0, as predicted (`[8]=00 [9]=01`).
+* `0x12`: `01 ff ff ff 00 00 00 00 00 05 05 00 00 00 aa 55` = Static, white, no rainbow, brightness 5, speed 5. Reading the lighting state works.
+* `0x14`: 48 packets, all zero (no macros stored).
+* `0x16`: `00 01 00 00 00 00 02 00 02 …` with `aa 55` at 62/63. `[6]=2` and `[8]=2` match the factory defaults found in the code; `[1]=01` is set (meaning not known yet).
+* `0x22`: 9 packets, all zero (no per-key colours stored).
