@@ -1,27 +1,36 @@
 # ND75-configurator
 
-A Linux app for configuring the Chilkey ND75 (ISO and ANSI) over USB.
+An app for configuring the Chilkey ND75 (ISO and ANSI) over USB. Built for Linux; builds on Windows and macOS too, but only Linux has been tried with a real keyboard.
 
 | Tab | |
 |---|---|
-| Keymap | Remap keys on the base and Fn layers, undo, reset the base layer, save and load configs |
-| Lighting | 19 effects, single colour or rainbow, brightness, speed, direction |
-| Macros | Record, edit and assign macros |
-| Screen | Show a clock, text, weather or picture/gif on the keyboard's screen |
-| Settings | Clock, Windows/Mac mode, sleep timers, Windows key lock, layout, key labels, case colour |
+| Keymap | Remap keys on the base and Fn layers (search, drag to swap), undo, reset the base layer, save and load configs, import a profile from the official configurator |
+| Lighting | 19 effects, single colour or rainbow, brightness, speed, direction, per-key colours. Shows what the keyboard is set to when you connect |
+| Macros | Record, type text, edit and assign macros; read them back from the keyboard |
+| Screen | Show a clock, text (scrolling too), weather, picture/gif, or system info (CPU, RAM, temperatures, network and more) on the keyboard's screen |
+| Settings | Clock, sleep, key debounce, layout, key labels, case colour |
 
 ## Install
+
+Linux: download the tarball from [Releases](https://github.com/APOll079/ND75-configurator/releases), or build it:
 
 Requires [Rust](https://rustup.rs).
 
 ```bash
 git clone https://github.com/APOll079/ND75-configurator
 cd ND75-configurator/desktop
-sudo cp 70-nd75.rules /etc/udev/rules.d/ && sudo udevadm control --reload
 cargo run --release
 ```
 
-Replug the keyboard after adding the udev rule, then switch it to USB mode with Fn+T.
+On Linux the app needs access to the keyboard. If it can't find it, the connect screen has an "Install rule" button (asks for your password). Or do it by hand:
+
+```bash
+sudo cp 70-nd75.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+```
+
+Replug the keyboard, then switch it to USB mode with Fn+T.
+
+Windows and macOS: build with `cargo run --release` the same way, no rule needed. They compile and pass the tests, but haven't been tried on real machines. Some screen widgets (now playing, workspace) are Linux only there.
 
 To add it to your app launcher, from `desktop/`:
 
@@ -35,7 +44,7 @@ This puts `nd75` in `~/.cargo/bin`, which must be on your `PATH`.
 
 - The app never flashes firmware.
 - Before a keymap write, the app shows the bytes that will change and checks the keyboard hasn't changed since the last read. After writing, it reads the layer back. Undo restores the previous layer.
-- Writing macros replaces all macros on the keyboard. The keyboard can't send them back, so the app keeps its own copy.
+- Writing macros replaces all macros on the keyboard. "Read from keyboard" loads what is on it first, and the app caps a write at the size that is safe.
 - Save config writes both layers to `~/Documents/ND75 configs/`.
 
 ## Development
