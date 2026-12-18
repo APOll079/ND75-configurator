@@ -206,6 +206,27 @@ pub struct WeatherData {
     pub low: i32,
     pub code: u32,
     pub place: String,
+    pub wind: Option<u32>,
+    pub wind_unit: &'static str,
+    /// Chance of rain today, percent.
+    pub rain: Option<u32>,
+    /// The next days, not including today.
+    pub days: Vec<DayForecast>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DayForecast {
+    pub label: String,
+    pub code: u32,
+    pub high: i32,
+    pub low: i32,
+    pub rain: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WeatherPage {
+    Now,
+    Forecast,
 }
 
 /// Short word for a WMO weather code.
@@ -230,7 +251,7 @@ pub enum WeatherView<'a> {
     Data(&'a WeatherData),
 }
 
-pub fn render_weather(view: WeatherView, c: &Colors) -> Canvas {
+pub fn render_weather(view: WeatherView, c: &Colors, page: WeatherPage) -> Canvas {
     let (w, h) = (W as f32, H as f32);
     let (cx, mid, top) = (w / 2.0, VAlign::Middle, VAlign::Top);
     let mut cv = Canvas::new(c.bg);
@@ -272,19 +293,14 @@ pub fn render_weather(view: WeatherView, c: &Colors) -> Canvas {
         }
         WeatherView::Data(d) => d,
     };
-    cv.text(
-        "WEATHER",
-        10.0,
-        8.0,
-        11.0,
-        true,
-        HAlign::Left,
-        top,
-        c.fg,
-        1.0,
-    );
+    let tag = if page == WeatherPage::Forecast {
+        "FORECAST"
+    } else {
+        "WEATHER"
+    };
+    cv.text(tag, 10.0, 8.0, 11.0, true, HAlign::Left, top, c.fg, 1.0);
     // Keep the place clear of the "WEATHER" tag, unlike the web's fixed cut.
-    let room = w - 20.0 - text_width("WEATHER", 11.0, true) - 8.0;
+    let room = w - 20.0 - text_width(tag, 11.0, true) - 8.0;
     let mut place: String = d.place.to_uppercase();
     while text_width(&place, 11.0, true) > room && place.pop().is_some() {}
     cv.text(
@@ -299,14 +315,18 @@ pub fn render_weather(view: WeatherView, c: &Colors) -> Canvas {
         0.55,
     );
 
-    let shapes = icon(d.code, cx, 64.0, 26.0);
+    if page == WeatherPage::Forecast {
+        forecast(&mut cv, d, c);
+        return cv;
+    }
+    let shapes = icon(d.code, cx, 52.0, 24.0);
     cv.fill_shapes(&shapes, c.fg, 1.0);
 
     cv.text(
         &format!("{}°", d.temp),
         cx,
-        140.0,
-        60.0,
+        112.0,
+        58.0,
         true,
         HAlign::Center,
         mid,
@@ -316,7 +336,7 @@ pub fn render_weather(view: WeatherView, c: &Colors) -> Canvas {
     cv.text(
         condition(d.code),
         cx,
-        178.0,
+        150.0,
         14.0,
         true,
         HAlign::Center,
@@ -324,41 +344,125 @@ pub fn render_weather(view: WeatherView, c: &Colors) -> Canvas {
         c.accent,
         1.0,
     );
-    cv.fill_rect(10, 196, W as i32 - 20, 1, c.fg, 0.5);
-    cv.text(
-        &format!("H {}°", d.high),
-        14.0,
-        206.0,
-        12.0,
-        true,
-        HAlign::Left,
-        top,
-        c.accent,
-        0.6,
-    );
-    cv.text(
-        &format!("L {}°", d.low),
-        w - 14.0,
-        206.0,
-        12.0,
-        true,
-        HAlign::Right,
-        top,
-        c.accent,
-        0.6,
-    );
     cv.text(
         &format!("FEELS {}°", d.feels_like),
         cx,
-        222.0,
-        12.0,
+        168.0,
+        11.0,
         true,
         HAlign::Center,
-        top,
+        mid,
         c.accent,
         0.6,
     );
+    cv.fill_rect(10, 183, W as i32 - 20, 1, c.fg, 0.5);
+    let small = |cv: &mut Canvas, t: &str, x: f32, y: f32, h: HAlign| {
+        cv.text(t, x, y, 12.0, true, h, top, c.accent, 0.6)
+    };
+    small(
+        &mut cv,
+        &format!("H {}°", d.high),
+        14.0,
+        191.0,
+        HAlign::Left,
+    );
+    small(
+        &mut cv,
+        &format!("L {}°", d.low),
+        w - 14.0,
+        191.0,
+        HAlign::Right,
+    );
+    let mut y = 207.0;
+    if let Some(wind) = d.wind {
+        small(
+            &mut cv,
+            &format!("WIND {wind} {}", d.wind_unit),
+            cx,
+            y,
+            HAlign::Center,
+        );
+        y += 16.0;
+    }
+    if let Some(rain) = d.rain {
+        small(&mut cv, &format!("RAIN {rain}%"), cx, y, HAlign::Center);
+    }
     cv
+}
+
+/// The next days, one row each.
+fn forecast(cv: &mut Canvas, d: &WeatherData, c: &Colors) {
+    let w = W as f32;
+    let mid = VAlign::Middle;
+    if d.days.is_empty() {
+        cv.text(
+            "NO FORECAST",
+            w / 2.0,
+            H as f32 / 2.0,
+            12.0,
+            true,
+            HAlign::Center,
+            mid,
+            c.accent,
+            0.6,
+        );
+        return;
+    }
+    let row = 51.0;
+    for (i, day) in d.days.iter().take(4).enumerate() {
+        let y = 30.0 + i as f32 * row;
+        if i > 0 {
+            cv.fill_rect(10, y as i32 - 1, W as i32 - 20, 1, c.fg, 0.3);
+        }
+        let cy = y + row / 2.0;
+        cv.text(
+            &day.label,
+            10.0,
+            cy - 7.0,
+            15.0,
+            true,
+            HAlign::Left,
+            mid,
+            c.fg,
+            1.0,
+        );
+        if let Some(r) = day.rain {
+            cv.text(
+                &format!("{r}%"),
+                10.0,
+                cy + 11.0,
+                11.0,
+                true,
+                HAlign::Left,
+                mid,
+                c.accent,
+                0.6,
+            );
+        }
+        cv.fill_shapes(&icon(day.code, 70.0, cy, 11.0), c.fg, 1.0);
+        cv.text(
+            &format!("{}°", day.high),
+            w - 10.0,
+            cy - 8.0,
+            16.0,
+            true,
+            HAlign::Right,
+            mid,
+            c.fg,
+            1.0,
+        );
+        cv.text(
+            &format!("{}°", day.low),
+            w - 10.0,
+            cy + 9.0,
+            13.0,
+            true,
+            HAlign::Right,
+            mid,
+            c.accent,
+            0.6,
+        );
+    }
 }
 
 fn icon(code: u32, cx: f32, cy: f32, r: f32) -> Vec<Shape> {
@@ -529,16 +633,42 @@ mod tests {
             low: 12,
             code: 95,
             place: "Berlin".into(),
+            wind: Some(14),
+            wind_unit: "KM/H",
+            rain: Some(40),
+            days: (0..4)
+                .map(|i| DayForecast {
+                    label: ["MON", "TUE", "WED", "THU"][i].into(),
+                    code: [0, 3, 61, 71][i],
+                    high: 10 + i as i32,
+                    low: -2,
+                    rain: Some(10 * i as u32),
+                })
+                .collect(),
         };
         for v in [
             WeatherView::Loading,
             WeatherView::Error("no network"),
             WeatherView::Data(&d),
         ] {
-            let cv = render_weather(v, &c);
+            let cv = render_weather(v, &c, WeatherPage::Now);
             assert_eq!(cv.rgba.len(), W * H * 4);
             assert_eq!(cv.pixel(0, 0), c.bg);
         }
+        let now = render_weather(WeatherView::Data(&d), &c, WeatherPage::Now);
+        let next = render_weather(WeatherView::Data(&d), &c, WeatherPage::Forecast);
+        assert_ne!(now.rgba, next.rgba);
+        // Wind and rain take the two rows under high/low.
+        let none = WeatherData {
+            wind: None,
+            rain: None,
+            ..d.clone()
+        };
+        let bare = render_weather(WeatherView::Data(&none), &c, WeatherPage::Now);
+        assert_ne!(now.rgba, bare.rgba);
+        let nodays = WeatherData { days: vec![], ..d };
+        let empty = render_weather(WeatherView::Data(&nodays), &c, WeatherPage::Forecast);
+        assert_ne!(next.rgba, empty.rgba);
     }
 
     #[test]

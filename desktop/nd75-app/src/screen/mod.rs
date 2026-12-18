@@ -24,7 +24,7 @@ use themes::{colors_at, Group, Theme, DEFAULT_THEME, THEMES};
 pub use weather::Place;
 use weather::Unit;
 pub use widgets::WeatherData;
-use widgets::{ClockFace, ClockFont, ClockOpts, WeatherView};
+use widgets::{ClockFace, ClockFont, ClockOpts, WeatherPage, WeatherView};
 
 const PREVIEW_SCALE: f32 = 1.6;
 const BEZEL: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x19);
@@ -91,6 +91,7 @@ pub struct Job {
     location: String,
     unit: Unit,
     clock: ClockOpts,
+    page: WeatherPage,
 }
 
 impl Job {
@@ -102,6 +103,7 @@ impl Job {
             "inverted": self.inverted,
             "location": self.location,
             "unit": match self.unit { Unit::C => "C", Unit::F => "F" },
+            "page": match self.page { WeatherPage::Now => "now", WeatherPage::Forecast => "forecast" },
             "hour12": self.clock.hour12,
             "face": match self.clock.face { ClockFace::Digital => "digital", ClockFace::Analogue => "analogue" },
             "font": match self.clock.font {
@@ -133,6 +135,11 @@ impl Job {
                 Unit::F
             } else {
                 Unit::C
+            },
+            page: if v["page"].as_str() == Some("forecast") {
+                WeatherPage::Forecast
+            } else {
+                WeatherPage::Now
             },
             clock: ClockOpts {
                 hour12: v["hour12"].as_bool().unwrap_or(false),
@@ -172,7 +179,7 @@ pub fn render_job_clock(job: &Job) -> Canvas {
 }
 
 pub fn render_job_weather(job: &Job, data: &WeatherData) -> Canvas {
-    widgets::render_weather(WeatherView::Data(data), &job.colors())
+    widgets::render_weather(WeatherView::Data(data), &job.colors(), job.page)
 }
 
 pub fn fetch_weather(job: &Job, known: Option<Place>) -> Result<(WeatherData, Place), String> {
@@ -197,6 +204,7 @@ pub struct ScreenTab {
     last_phase: Instant,
 
     clock: ClockOpts,
+    page: WeatherPage,
     location: String,
     unit: Unit,
     weather: WeatherState,
@@ -244,6 +252,7 @@ impl ScreenTab {
             phase: 0.0,
             last_phase: Instant::now(),
             clock: ClockOpts::default(),
+            page: WeatherPage::Now,
             location: String::new(),
             unit: Unit::C,
             weather: WeatherState::Idle,
@@ -313,6 +322,11 @@ impl ScreenTab {
             } else {
                 ClockOpts::default()
             },
+            page: if mode == JobMode::Weather {
+                self.page
+            } else {
+                WeatherPage::Now
+            },
         })
     }
 
@@ -330,6 +344,7 @@ impl ScreenTab {
         self.location = job.location.clone();
         self.unit = job.unit;
         self.clock = job.clock;
+        self.page = job.page;
         self.mode = match job.mode {
             JobMode::Clock => Mode::Clock,
             JobMode::Weather => Mode::Weather,
@@ -385,7 +400,7 @@ impl ScreenTab {
                     WeatherState::Err(e) => WeatherView::Error(e),
                     _ => WeatherView::Loading,
                 };
-                widgets::render_weather(view, &c)
+                widgets::render_weather(view, &c, self.page)
             }
             Mode::Picture => return None,
         })
@@ -847,6 +862,18 @@ impl ScreenTab {
             );
             if self.unit != before {
                 self.start_weather(ctx, false);
+            }
+            ui.add_space(6.0);
+            if theme::segmented(
+                ui,
+                "Page",
+                &mut self.page,
+                &[
+                    (WeatherPage::Now, "Now"),
+                    (WeatherPage::Forecast, "Forecast"),
+                ],
+            ) {
+                self.dirty = true;
             }
             match &self.weather {
                 WeatherState::Loading => {
@@ -1322,6 +1349,7 @@ mod tests {
                 face: ClockFace::Analogue,
                 font: ClockFont::SansBold,
             },
+            page: WeatherPage::Forecast,
         }
     }
 
@@ -1332,6 +1360,20 @@ mod tests {
     }
 
     #[test]
+    fn old_weather_job_still_reads() {
+        let old = format!(
+            r##"{{"mode":"weather","theme":"{}","custom":null,"inverted":false,"location":"Berlin","unit":"F"}}"##,
+            THEMES[0].id
+        );
+        let j = Job::from_json(&old).expect("old format");
+        assert_eq!(
+            (j.mode, j.unit, j.page),
+            (JobMode::Weather, Unit::F, WeatherPage::Now)
+        );
+        assert_eq!(j.location, "Berlin");
+    }
+
+    #[test]
     fn old_job_file_still_reads() {
         let old = format!(
             r##"{{"mode":"clock","theme":"{}","custom":null,"inverted":false,"location":"","unit":"C"}}"##,
@@ -1339,6 +1381,7 @@ mod tests {
         );
         let j = Job::from_json(&old).expect("old format");
         assert_eq!(j.clock, ClockOpts::default());
+        assert_eq!(j.page, WeatherPage::Now);
         assert_eq!(j.mode, JobMode::Clock);
     }
 }
