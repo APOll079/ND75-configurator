@@ -1,0 +1,420 @@
+//! ND75 desktop app: keymap, lighting and settings for the Chilkey ND75,
+//! talking to the keyboard over USB with hidapi (no browser, no WebHID).
+//!
+//! `ND75_FAKE=1 nd75` runs against a pretend keyboard.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config_file;
+mod keyboard;
+mod keymap;
+mod lighting;
+mod macros;
+mod screen;
+mod settings;
+mod theme;
+mod worker;
+
+use eframe::egui::{self, RichText, Sense, Stroke, Vec2};
+use nd75_data::layout::{layout, LayoutDef, Variant};
+use nd75_data::legends::LegendSet;
+use theme::{medium, semibold, MUTED, TEXT, TEXT_2};
+use worker::{Cmd, Event, Worker};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Keymap,
+    Lighting,
+    Macros,
+    Screen,
+    Settings,
+}
+
+enum Conn {
+    Connecting,
+    Connected { firmware: String, fake: bool },
+    Failed(String),
+    Disconnected,
+}
+
+struct App {
+    worker: Worker,
+    conn: Conn,
+    tab: Tab,
+    variant: Variant,
+    legends: LegendSet,
+    case: keyboard::CaseColor,
+    layout: LayoutDef,
+    keymap: keymap::KeymapTab,
+    lighting: lighting::LightingTab,
+    macros: macros::MacrosTab,
+    settings: settings::SettingsTab,
+    screen: screen::ScreenTab,
+    want_fake: bool,
+}
+
+const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x00, 0x8b, 0x77);
+const HEADER_HOVER: egui::Color32 = egui::Color32::from_rgb(0x00, 0x76, 0x65);
+const HEADER_TEXT: egui::Color32 = egui::Color32::WHITE;
+const HEADER_DIM: egui::Color32 = egui::Color32::from_rgb(0xdc, 0xf2, 0xee);
+
+const K_VARIANT: &str = "layout";
+const K_LEGENDS: &str = "legends";
+const K_CASE: &str = "case";
+const K_TAB: &str = "tab";
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
+        let get = |k: &str| cc.storage.and_then(|s| s.get_string(k));
+        let variant = match get(K_VARIANT).as_deref() {
+            Some("ansi") => Variant::Ansi,
+            _ => Variant::Iso,
+        };
+        let legends = match get(K_LEGENDS).as_deref() {
+            Some("us") => LegendSet::Us,
+            _ => LegendSet::Swedish,
+        };
+        let tab = match get(K_TAB).as_deref() {
+            Some("lighting") => Tab::Lighting,
+            Some("settings") => Tab::Settings,
+            Some("macros") => Tab::Macros,
+            Some("screen") => Tab::Screen,
+            _ => Tab::Keymap,
+        };
+        let want_fake = std::env::var_os("ND75_FAKE").is_some_and(|v| v != "0");
+        let worker = Worker::spawn(cc.egui_ctx.clone());
+        worker.send(Cmd::Connect { fake: want_fake });
+        Self {
+            worker,
+            conn: Conn::Connecting,
+            tab,
+            variant,
+            legends,
+            case: keyboard::CaseColor::from_key(&get(K_CASE).unwrap_or_default()),
+            layout: layout(variant),
+            keymap: keymap::KeymapTab::new(),
+            lighting: lighting::LightingTab::new(),
+            macros: macros::MacrosTab::new(get(macros::STORAGE_KEY)),
+            settings: settings::SettingsTab::new(),
+            screen: screen::ScreenTab::new(),
+            want_fake,
+        }
+    }
+
+    fn handle_events(&mut self) {
+        for e in self.worker.poll() {
+            match e {
+                Event::Connected { firmware, fake } => {
+                    self.conn = Conn::Connected { firmware, fake };
+                    self.keymap = keymap::KeymapTab::new();
+                }
+                Event::ConnectFailed(m) => self.conn = Conn::Failed(m),
+                Event::Disconnected => self.conn = Conn::Disconnected,
+                Event::Read(r) => self.keymap.on_read(r),
+                Event::Step(worker::Source::Keymap, s) => self.keymap.on_step(s),
+                Event::Wrote(worker::Source::Keymap, r) => {
+                    self.keymap.on_written(r, &self.layout, self.legends)
+                }
+                Event::UploadProgress(sent, total) => self.screen.on_progress(sent, total),
+                Event::Done {
+                    what: "screen",
+                    result,
+                } => self.screen.on_done(result),
+                Event::Done {
+                    what: "macros",
+                    result,
+                } => self.macros.on_done(result),
+                Event::Done {
+                    what: "lighting",
+                    result,
+                } => {
+                    self.lighting.sending = false;
+                    self.lighting.status = Some(result);
+                }
+                Event::Done { what, result } => {
+                    self.settings.results.insert(what, result);
+                }
+            }
+        }
+    }
+
+    /// Teal band: name and status on top, tabs along the bottom edge that
+    /// join the page below.
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let light = HEADER_TEXT;
+        let dim = HEADER_DIM;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(RichText::new("ND75").font(semibold(17.0)).color(light));
+            let name = match self.variant {
+                Variant::Iso => "ISO",
+                Variant::Ansi => "ANSI",
+            };
+            ui.label(RichText::new(name).color(dim));
+            if let Conn::Connected { firmware, fake } = &self.conn {
+                let t = if *fake {
+                    format!("Pretend keyboard \u{b7} firmware {firmware}")
+                } else {
+                    format!("Connected by USB \u{b7} firmware {firmware}")
+                };
+                ui.label(RichText::new(t).color(dim).size(13.5));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = ui
+                    .add(
+                        egui::Label::new(RichText::new("Disconnect").color(dim).size(13.5))
+                            .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.hovered() {
+                    ui.painter().hline(
+                        r.rect.x_range(),
+                        r.rect.bottom(),
+                        Stroke::new(1.0_f32, dim),
+                    );
+                }
+                if r.clicked() {
+                    self.worker.send(Cmd::Disconnect);
+                }
+            });
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (tab, label) in [
+                (Tab::Keymap, "Keymap"),
+                (Tab::Lighting, "Lighting"),
+                (Tab::Macros, "Macros"),
+                (Tab::Screen, "Screen"),
+                (Tab::Settings, "Settings"),
+            ] {
+                let on = self.tab == tab;
+                let g = ui.painter().layout_no_wrap(
+                    label.to_owned(),
+                    medium(14.5),
+                    egui::Color32::PLACEHOLDER,
+                );
+                let (rect, r) =
+                    ui.allocate_exact_size(Vec2::new(g.size().x + 32.0, 36.0), Sense::click());
+                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let cr = egui::CornerRadius {
+                    nw: 6,
+                    ne: 6,
+                    sw: 0,
+                    se: 0,
+                };
+                let p = ui.painter();
+                let color = if on {
+                    p.rect_filled(rect, cr, theme::BG);
+                    TEXT
+                } else if r.hovered() {
+                    p.rect_filled(rect, cr, HEADER_HOVER);
+                    light
+                } else {
+                    dim
+                };
+                p.galley(rect.center() - g.size() / 2.0, g, color);
+                if r.clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+    }
+
+    fn connect_screen(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(60.0);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(620.0);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new("Connect your ND75").font(semibold(28.0)));
+                ui.add_space(10.0);
+                let steps = [
+                    "Plug the keyboard in with the USB cable.",
+                    "Switch it to USB mode with Fn+T.",
+                    "Click Connect.",
+                ];
+                for (i, s) in steps.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{}.", i + 1)).color(MUTED));
+                        ui.label(*s);
+                    });
+                }
+                ui.add_space(14.0);
+                let busy = matches!(self.conn, Conn::Connecting);
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, if busy { "Connecting…" } else { "Connect" }, !busy).clicked() {
+                        self.conn = Conn::Connecting;
+                        self.worker.send(Cmd::Connect { fake: self.want_fake });
+                    }
+                    if !self.want_fake && theme::link(ui, "Try without a keyboard").on_hover_text("Uses a pretend ND75 so you can look around. Nothing is sent anywhere.").clicked() {
+                        self.want_fake = true;
+                        self.conn = Conn::Connecting;
+                        self.worker.send(Cmd::Connect { fake: true });
+                    }
+                });
+                if let Conn::Failed(m) = &self.conn {
+                    ui.add_space(8.0);
+                    theme::note(ui, false, m);
+                }
+                ui.add_space(26.0);
+                theme::rule(ui);
+                ui.add_space(12.0);
+                ui.label(RichText::new("Not found?").font(medium(16.0)));
+                ui.add_space(4.0);
+                for t in [
+                    "Bluetooth and 2.4 GHz don't work for this; it needs the cable and USB mode (Fn+T).",
+                    "Close the official configurator or a browser tab using the keyboard.",
+                    "On Linux, your user needs access to the keyboard. Add this udev rule, then unplug and replug:",
+                ] {
+                    ui.label(RichText::new(t).color(TEXT_2));
+                }
+                let rule = "KERNEL==\"hidraw*\", ATTRS{idVendor}==\"36b5\", ATTRS{idProduct}==\"2ba7\", MODE=\"0660\", TAG+=\"uaccess\"";
+                ui.add_space(4.0);
+                theme::card_frame().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    ui.label(RichText::new(rule).monospace().size(12.5));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Save it as /etc/udev/rules.d/70-nd75.rules, then run sudo udevadm control --reload.").color(MUTED).size(13.5));
+                    if theme::link(ui, "Copy rule").clicked() {
+                        ui.ctx().copy_text(rule.to_owned());
+                    }
+                });
+                ui.add_space(26.0);
+                theme::rule(ui);
+                ui.add_space(12.0);
+                ui.label(RichText::new("Connection modes").font(medium(16.0)));
+                ui.add_space(4.0);
+                egui::Grid::new("modes").num_columns(2).spacing([28.0, 5.0]).show(ui, |ui| {
+                    for (mode, keys) in [
+                        ("USB cable", "Fn+T"),
+                        ("Bluetooth 1, 2, 3", "Fn+Q, Fn+W, Fn+E (hold 3 s to pair)"),
+                        ("2.4 GHz receiver", "Fn+R (hold 3 s to pair)"),
+                    ] {
+                        ui.label(RichText::new(mode).color(TEXT_2));
+                        ui.label(RichText::new(keys).monospace().size(13.0));
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_events();
+        self.case.store(ctx);
+        let connected = matches!(self.conn, Conn::Connected { .. });
+        if connected {
+            let worker = &self.worker;
+            self.screen.tick(ctx, &|c| worker.send(c));
+        }
+
+        if connected {
+            egui::TopBottomPanel::top("header")
+                .frame(
+                    egui::Frame::new()
+                        .fill(HEADER_BG)
+                        .inner_margin(egui::Margin {
+                            left: 28,
+                            right: 28,
+                            top: 12,
+                            bottom: 0,
+                        }),
+                )
+                .show_separator_line(false)
+                .show(ctx, |ui| self.header(ui));
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(28, 22)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(1180.0);
+                        if !connected {
+                            self.connect_screen(ui);
+                            return;
+                        }
+                        self.keymap.macros = self.macros.summary();
+                        let send = |c: Cmd| self.worker.send(c);
+                        match self.tab {
+                            Tab::Keymap => self.keymap.ui(ui, &self.layout, self.legends, &send),
+                            Tab::Lighting => {
+                                self.lighting.ui(ui, &self.layout, self.legends, &send)
+                            }
+                            Tab::Macros => self.macros.ui(ui, self.legends, &send),
+                            Tab::Screen => self.screen.ui(ui, &send),
+                            Tab::Settings => {
+                                let before = self.variant;
+                                self.settings.ui(
+                                    ui,
+                                    &mut self.variant,
+                                    &mut self.legends,
+                                    &mut self.case,
+                                    &send,
+                                );
+                                if self.variant != before {
+                                    self.layout = layout(self.variant);
+                                }
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(
+            K_VARIANT,
+            match self.variant {
+                Variant::Iso => "iso",
+                Variant::Ansi => "ansi",
+            }
+            .into(),
+        );
+        storage.set_string(
+            K_LEGENDS,
+            match self.legends {
+                LegendSet::Swedish => "sv",
+                LegendSet::Us => "us",
+            }
+            .into(),
+        );
+        storage.set_string(K_CASE, self.case.key().into());
+        storage.set_string(macros::STORAGE_KEY, self.macros.to_json());
+        storage.set_string(
+            K_TAB,
+            match self.tab {
+                Tab::Keymap => "keymap",
+                Tab::Lighting => "lighting",
+                Tab::Macros => "macros",
+                Tab::Screen => "screen",
+                Tab::Settings => "settings",
+            }
+            .into(),
+        );
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("ND75")
+            .with_app_id("nd75")
+            .with_inner_size(Vec2::new(1240.0, 860.0))
+            .with_min_inner_size(Vec2::new(760.0, 560.0)),
+        // With vsync, a frame waits for the compositor. On Wayland a window on
+        // another workspace gets no frame callbacks, so that wait never ends
+        // and the compositor shows "not responding". egui only redraws when
+        // something changes, so vsync isn't needed.
+        vsync: false,
+        ..Default::default()
+    };
+    eframe::run_native("ND75", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}

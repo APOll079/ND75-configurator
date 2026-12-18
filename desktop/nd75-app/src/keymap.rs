@@ -1,0 +1,1165 @@
+//! Keymap tab. Port of `KeymapView.tsx` + `IsoRemap.tsx`: click a key to pick
+//! what it does, confirm the exact bytes, write one slot, read back, undo.
+
+use crate::keyboard::Keyboard;
+use crate::theme::{self, medium, semibold, MUTED, TEXT_2};
+use crate::worker::{Change, Cmd, Source, Written};
+use eframe::egui::{self, Align2, RichText, ScrollArea, Ui, Vec2};
+use nd75_data::catalog::{
+    build_catalog, with_modifiers, CatalogEntry, CatalogGroup, COMBO_MODIFIERS,
+};
+use nd75_data::fn_defaults::{fn_default, is_fn_locked};
+use nd75_data::labels::{binding_label, is_unbound};
+use nd75_data::layout::{LayoutDef, PhysicalKey, FN_SLOT};
+use nd75_data::legends::{printed_legend, LegendSet};
+use nd75_protocol::keymap::{
+    changed_slots, decode_keymap, encode_binding, raw_layer_problems, read_slot_bytes, Layer9,
+};
+use nd75_protocol::macros::RunMode;
+use nd75_protocol::{KeyBinding, KeyPage, Layer};
+use std::collections::HashMap;
+
+pub struct Read {
+    pub raw_base: Box<Layer9>,
+    pub raw_fn: Box<Layer9>,
+    pub base: Vec<KeyBinding>,
+    pub fn_layer: Vec<KeyBinding>,
+    pub at: String,
+}
+
+impl Read {
+    pub fn new(raw_base: Box<Layer9>, raw_fn: Box<Layer9>) -> Self {
+        Self {
+            base: decode_keymap(&raw_base),
+            fn_layer: decode_keymap(&raw_fn),
+            raw_base,
+            raw_fn,
+            at: chrono::Local::now().format("%H:%M").to_string(),
+        }
+    }
+    fn raw(&self, l: Layer) -> &Layer9 {
+        match l {
+            Layer::Base => &self.raw_base,
+            Layer::Fn => &self.raw_fn,
+        }
+    }
+    fn map(&self, l: Layer) -> &[KeyBinding] {
+        match l {
+            Layer::Base => &self.base,
+            Layer::Fn => &self.fn_layer,
+        }
+    }
+    fn set(&mut self, l: Layer, raw: Box<Layer9>) {
+        let map = decode_keymap(&raw);
+        match l {
+            Layer::Base => (self.raw_base, self.base) = (raw, map),
+            Layer::Fn => (self.raw_fn, self.fn_layer) = (raw, map),
+        }
+    }
+}
+
+pub enum ReadState {
+    Idle,
+    Reading,
+    Ok(Read),
+    Error(String),
+}
+
+#[derive(Clone)]
+enum Pending {
+    Change {
+        layer: Layer,
+        slot: usize,
+        to: KeyBinding,
+    },
+    Undo {
+        layer: Layer,
+        /// The key the undone change was on; None after a reset.
+        slot: Option<usize>,
+        before: Box<Layer9>,
+    },
+    /// Put changed base-layer keys back to stock: (slot, now, new).
+    Reset {
+        patches: Vec<(usize, [u8; 4], [u8; 4])>,
+    },
+    /// Write a saved config, one layer at a time (base first, then Fn).
+    Load {
+        file: String,
+        layer: Layer,
+        target: Box<Layer9>,
+        changed: usize,
+        next: Option<(Box<Layer9>, usize)>,
+    },
+}
+
+impl Pending {
+    fn layer(&self) -> Layer {
+        match self {
+            Self::Change { layer, .. } | Self::Undo { layer, .. } => *layer,
+            Self::Reset { .. } => Layer::Base,
+            Self::Load { layer, .. } => *layer,
+        }
+    }
+    fn slot(&self) -> Option<usize> {
+        match self {
+            Self::Change { slot, .. } => Some(*slot),
+            Self::Undo { slot, .. } => *slot,
+            Self::Reset { .. } | Self::Load { .. } => None,
+        }
+    }
+}
+
+enum WriteStatus {
+    Idle,
+    Busy(&'static str),
+    Ok(String),
+    Error(String),
+}
+
+struct Picker {
+    slot: usize,
+    mods: u8,
+    search: String,
+    focus: bool,
+}
+
+pub struct KeymapTab {
+    layer: Layer,
+    selected: Option<usize>,
+    pub read: ReadState,
+    picker: Option<Picker>,
+    pending: Option<Pending>,
+    write: WriteStatus,
+    undo: Option<(Layer, Option<usize>, Box<Layer9>)>,
+    /// Open the picker for this slot once the read finishes.
+    open_after_read: Option<usize>,
+    catalog: Option<(LegendSet, Vec<CatalogGroup>)>,
+    /// Macros from the Macros tab, offered in the picker: (name, mode, count).
+    pub macros: Vec<(String, RunMode, u8)>,
+    config_note: Option<(bool, String)>,
+    /// A file dialog for Load config, running on its own thread.
+    file_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    /// Send the pending Load's next layer without asking again.
+    load_next: bool,
+}
+
+pub fn layer_name(l: Layer) -> &'static str {
+    match l {
+        Layer::Base => "Base",
+        Layer::Fn => "Fn",
+    }
+}
+
+/// Equal, counting a modifier usage (Left Shift, 0xE1) and the modifier byte
+/// the official tool stores for it ([2, 0x02, 0, 0]) as the same thing.
+fn same_effect(a: &KeyBinding, b: &KeyBinding) -> bool {
+    let norm = |x: &KeyBinding| {
+        if x.page == KeyPage::Keyboard && (0xe0..=0xe7).contains(&x.usage_low) && x.modifiers == 0 {
+            KeyBinding {
+                modifiers: 1 << (x.usage_low - 0xe0),
+                usage_low: 0,
+                ..*x
+            }
+        } else {
+            *x
+        }
+    };
+    norm(a) == norm(b)
+}
+
+fn hex(b: [u8; 4]) -> String {
+    b.iter()
+        .map(|x| format!("{x:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl KeymapTab {
+    pub fn new() -> Self {
+        Self {
+            layer: Layer::Base,
+            selected: None,
+            read: ReadState::Idle,
+            picker: None,
+            pending: None,
+            write: WriteStatus::Idle,
+            undo: None,
+            open_after_read: None,
+            catalog: None,
+            macros: Vec::new(),
+            config_note: None,
+            file_rx: None,
+            load_next: false,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        matches!(self.write, WriteStatus::Busy(_)) || matches!(self.read, ReadState::Reading)
+    }
+
+    pub fn start_read(&mut self, send: &dyn Fn(Cmd)) {
+        self.read = ReadState::Reading;
+        send(Cmd::ReadBoth);
+    }
+
+    pub fn on_read(&mut self, r: Result<(Box<Layer9>, Box<Layer9>), String>) {
+        match r {
+            Ok((b, f)) => {
+                self.read = ReadState::Ok(Read::new(b, f));
+                if let Some(slot) = self.open_after_read.take() {
+                    self.open_picker(slot);
+                }
+            }
+            Err(e) => {
+                self.open_after_read = None;
+                self.read = ReadState::Error(e);
+            }
+        }
+    }
+
+    pub fn on_step(&mut self, step: &'static str) {
+        self.write = WriteStatus::Busy(step);
+    }
+
+    pub fn on_written(
+        &mut self,
+        r: Result<Written, String>,
+        layout: &LayoutDef,
+        legends: LegendSet,
+    ) {
+        let Some(p) = self.pending.clone() else {
+            return;
+        };
+        match r {
+            Err(e) => self.write = WriteStatus::Error(e),
+            Ok(w) => {
+                let mismatch = changed_slots(&w.target, &w.after);
+                if let ReadState::Ok(read) = &mut self.read {
+                    read.set(w.layer, w.after);
+                }
+                self.undo = match &p {
+                    Pending::Change { layer, slot, .. } => Some((*layer, Some(*slot), w.before)),
+                    Pending::Reset { .. } => Some((Layer::Base, None, w.before)),
+                    Pending::Undo { .. } | Pending::Load { .. } => None,
+                };
+                if mismatch.is_empty() {
+                    if let Pending::Load {
+                        file,
+                        next: Some((target, changed)),
+                        ..
+                    } = &p
+                    {
+                        self.pending = Some(Pending::Load {
+                            file: file.clone(),
+                            layer: Layer::Fn,
+                            target: target.clone(),
+                            changed: *changed,
+                            next: None,
+                        });
+                        self.load_next = true;
+                        return;
+                    }
+                }
+                let name = layout
+                    .keys
+                    .iter()
+                    .find(|k| Some(k.slot) == p.slot())
+                    .map(|k| printed_legend(k, legends).label)
+                    .unwrap_or_default();
+                self.write = if !mismatch.is_empty() {
+                    WriteStatus::Error(format!(
+                        "Written, but the keyboard reads back differently at slot(s) {}. The view now shows what the keyboard has.",
+                        mismatch.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")
+                    ))
+                } else {
+                    WriteStatus::Ok(match &p {
+                        Pending::Change { layer, to, .. } => format!(
+                            "{} layer: {name} is now {}. Checked by reading it back.",
+                            layer_name(*layer),
+                            binding_label(to, legends)
+                        ),
+                        Pending::Undo { layer, .. } => format!(
+                            "{} layer restored to how it was before the last change. Checked by reading it back.",
+                            layer_name(*layer)
+                        ),
+                        Pending::Reset { patches } => format!(
+                            "Base layer reset: {} key{} back to stock. Checked by reading it back.",
+                            patches.len(),
+                            if patches.len() == 1 { "" } else { "s" }
+                        ),
+                        Pending::Load { file, .. } => format!(
+                            "Loaded {file}. Checked by reading it back."
+                        ),
+                    })
+                };
+                self.pending = None;
+            }
+        }
+    }
+
+    fn open_picker(&mut self, slot: usize) {
+        self.picker = Some(Picker {
+            slot,
+            mods: 0,
+            search: String::new(),
+            focus: true,
+        });
+    }
+
+    fn open_key(&mut self, slot: usize, send: &dyn Fn(Cmd)) {
+        if self.busy() {
+            return;
+        }
+        self.selected = Some(slot);
+        self.pending = None;
+        self.write = WriteStatus::Idle;
+        self.config_note = None;
+        if slot == FN_SLOT || (self.layer == Layer::Fn && is_fn_locked(slot)) {
+            return;
+        }
+        if matches!(self.read, ReadState::Ok(_)) {
+            self.open_picker(slot);
+        } else {
+            self.open_after_read = Some(slot);
+            self.start_read(send);
+        }
+    }
+
+    fn start_reset(&mut self, layout: &LayoutDef) {
+        let ReadState::Ok(r) = &self.read else {
+            return;
+        };
+        let patches = reset_patches(layout, &r.raw_base);
+        self.config_note = None;
+        if patches.is_empty() {
+            self.write =
+                WriteStatus::Ok("Every base-layer key is already stock. Nothing to reset.".into());
+            self.undo = None;
+        } else {
+            self.picker = None;
+            self.write = WriteStatus::Idle;
+            self.pending = Some(Pending::Reset { patches });
+        }
+    }
+
+    fn pick_config(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.file_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .set_directory(crate::config_file::folder())
+                .add_filter("Config", &["json"])
+                .pick_file();
+            let _ = tx.send(path);
+            ctx.request_repaint();
+        });
+    }
+
+    /// A file was picked: check it and ask before writing.
+    fn start_load(&mut self, path: &std::path::Path) {
+        let ReadState::Ok(r) = &self.read else {
+            return;
+        };
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.write = WriteStatus::Idle;
+        self.config_note = None;
+        match crate::config_file::load(path) {
+            Err(e) => self.config_note = Some((false, format!("Couldn't load {file}: {e}"))),
+            Ok((base, fn_layer)) => {
+                let nb = changed_slots(&r.raw_base, &base).len();
+                let nf = changed_slots(&r.raw_fn, &fn_layer).len();
+                let fn_part = (nf > 0).then(|| (Box::new(fn_layer), nf));
+                self.picker = None;
+                self.pending = match (nb, fn_part) {
+                    (0, None) => {
+                        self.config_note = Some((
+                            true,
+                            format!("{file} matches the keyboard. Nothing to load."),
+                        ));
+                        None
+                    }
+                    (0, Some((target, changed))) => Some(Pending::Load {
+                        file,
+                        layer: Layer::Fn,
+                        target,
+                        changed,
+                        next: None,
+                    }),
+                    (_, next) => Some(Pending::Load {
+                        file,
+                        layer: Layer::Base,
+                        target: Box::new(base),
+                        changed: nb,
+                        next,
+                    }),
+                };
+            }
+        }
+    }
+
+    fn save_config(&mut self) {
+        if let ReadState::Ok(r) = &self.read {
+            self.config_note = Some(match crate::config_file::save(&r.raw_base, &r.raw_fn) {
+                Ok(path) => (true, format!("Config saved to {}", path.display())),
+                Err(e) => (false, format!("Couldn't save the config: {e}")),
+            });
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui, layout: &LayoutDef, legends: LegendSet, send: &dyn Fn(Cmd)) {
+        let ok = matches!(self.read, ReadState::Ok(_));
+        let mut do_read = false;
+        let mut do_save = false;
+        let mut do_reset = false;
+        let mut do_load = false;
+        if let Some(rx) = &self.file_rx {
+            if let Ok(path) = rx.try_recv() {
+                self.file_rx = None;
+                if let Some(path) = path {
+                    self.start_load(&path);
+                }
+            }
+        }
+        if self.load_next {
+            self.load_next = false;
+            if let (Some(Pending::Load { layer, target, .. }), ReadState::Ok(r)) =
+                (&self.pending, &self.read)
+            {
+                self.write = WriteStatus::Busy("Starting");
+                send(Cmd::Write {
+                    source: Source::Keymap,
+                    layer: *layer,
+                    expect: Box::new(*r.raw(*layer)),
+                    change: Change::Restore(target.clone()),
+                });
+            }
+        }
+        theme::page_header(
+            ui,
+            "Keymap",
+            "Click a key to change what it does. Each change is shown byte by byte before it's written.",
+            |ui| {
+                if ok && theme::secondary(ui, "Reset base layer", !self.busy()).clicked() {
+                    do_reset = true;
+                }
+                if ok
+                    && theme::secondary(ui, "Load config", !self.busy() && self.file_rx.is_none())
+                        .clicked()
+                {
+                    do_load = true;
+                }
+                if ok && theme::secondary(ui, "Save config", true).clicked() {
+                    do_save = true;
+                }
+                let label = if ok { "Read again" } else { "Read from keyboard" };
+                if theme::secondary(ui, label, !self.busy()).clicked() {
+                    do_read = true;
+                }
+            },
+        );
+        if do_read {
+            self.start_read(send);
+        }
+        if do_save {
+            self.save_config();
+        }
+        if do_reset {
+            self.start_reset(layout);
+        }
+        if do_load {
+            self.pick_config(ui.ctx());
+        }
+        ui.add_space(14.0);
+
+        ui.horizontal(|ui| {
+            let mut fn_on = self.layer == Layer::Fn;
+            if theme::segmented(ui, "Layer", &mut fn_on, &[(false, "Base"), (true, "Fn")]) {
+                self.layer = if fn_on { Layer::Fn } else { Layer::Base };
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let t = match &self.read {
+                    ReadState::Ok(r) => format!("Read from the keyboard at {}", r.at),
+                    ReadState::Reading => "Reading…".into(),
+                    ReadState::Error(_) => String::new(),
+                    ReadState::Idle => "Not read from the keyboard yet".into(),
+                };
+                ui.label(RichText::new(t).color(MUTED));
+            });
+        });
+        ui.add_space(6.0);
+
+        // Labels from the keyboard: an empty slot keeps its printed legend.
+        let mut overrides = HashMap::new();
+        let mut built_in = HashMap::new();
+        if let ReadState::Ok(r) = &self.read {
+            let map = r.map(self.layer);
+            for k in &layout.keys {
+                let Some(b) = map.get(k.slot) else { continue };
+                // Unchanged keys keep their printed legend. On the Fn layer the
+                // official tool stores the plain key too (Fn+A sends A).
+                if is_unbound(b) || same_effect(b, &k.default_base) {
+                    continue;
+                }
+                overrides.insert(k.slot, binding_label(b, legends));
+            }
+        }
+        if self.layer == Layer::Fn {
+            for k in &layout.keys {
+                if let Some(d) = fn_default(k.slot) {
+                    let empty = match &self.read {
+                        ReadState::Ok(r) => r.fn_layer.get(k.slot).is_none_or(is_unbound),
+                        _ => true,
+                    };
+                    if empty {
+                        built_in.insert(k.slot, d.cap.to_owned());
+                    }
+                }
+            }
+        }
+
+        let clicked = Keyboard {
+            layout,
+            legends,
+            selected: self.selected,
+            overrides: &overrides,
+            built_in: &built_in,
+            fn_layer: self.layer == Layer::Fn,
+            colors: None,
+            clickable: true,
+        }
+        .show(ui);
+        if let Some(slot) = clicked {
+            self.open_key(slot, send);
+        }
+
+        ui.add_space(8.0);
+        if let ReadState::Error(e) = &self.read {
+            theme::note(ui, false, &format!("Couldn't read the keymap: {e}"));
+        }
+        if let Some((ok, t)) = &self.config_note {
+            theme::note(ui, *ok, t);
+        }
+        if self.pending.is_none() {
+            let mut undo_clicked = false;
+            match &self.write {
+                WriteStatus::Ok(m) | WriteStatus::Error(m) => {
+                    let good = matches!(self.write, WriteStatus::Ok(_));
+                    ui.horizontal_wrapped(|ui| {
+                        theme::note(ui, good, m);
+                        if self.undo.is_some() && theme::secondary(ui, "Undo", true).clicked() {
+                            undo_clicked = true;
+                        }
+                    });
+                }
+                _ => {}
+            }
+            if undo_clicked {
+                if let Some((layer, slot, before)) = self.undo.clone() {
+                    self.write = WriteStatus::Idle;
+                    self.config_note = None;
+                    self.pending = Some(Pending::Undo {
+                        layer,
+                        slot,
+                        before,
+                    });
+                }
+            }
+        }
+
+        if let (Some(slot), None, None) = (self.selected, &self.pending, &self.picker) {
+            if !matches!(self.read, ReadState::Reading) {
+                if let Some(k) = layout.keys.iter().find(|k| k.slot == slot) {
+                    let k = k.clone();
+                    ui.add_space(10.0);
+                    self.details(ui, &k, legends);
+                }
+            }
+        }
+
+        for f in &layout.fixed_keys {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "The dashed {} {} key isn't in the official configurator's data (left Shift is 4.9, Z is 4.10), so it can't be read or changed here. The keyboard sends the standard ISO {}{} key for it.",
+                    f.label,
+                    f.sublabel.unwrap_or(""),
+                    f.label,
+                    f.sublabel.unwrap_or("")
+                ))
+                .color(MUTED)
+                .size(13.5),
+            );
+        }
+
+        self.picker_ui(ui.ctx(), layout, legends);
+        self.confirm_ui(ui.ctx(), layout, legends, send);
+    }
+
+    fn details(&mut self, ui: &mut Ui, k: &PhysicalKey, legends: LegendSet) {
+        let printed = printed_legend(k, legends);
+        let read = match &self.read {
+            ReadState::Ok(r) => Some(r),
+            _ => None,
+        };
+        let mut close = false;
+        let mut change = false;
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width().min(760.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}{}",
+                        printed.label,
+                        printed.sublabel.as_deref().map(|s| format!(" {s}")).unwrap_or_default()
+                    ))
+                    .font(semibold(17.0)),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "slot {} (page {}, position {})",
+                        k.slot, k.page, k.page_number
+                    ))
+                    .color(MUTED)
+                    .size(13.5),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::link(ui, "Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            egui::Grid::new("key-details").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                for (name, layer, built) in [
+                    ("Base layer", Layer::Base, None),
+                    ("Fn layer", Layer::Fn, fn_default(k.slot).map(|d| d.name)),
+                ] {
+                    ui.label(RichText::new(name).color(MUTED));
+                    match read.map(|r| (r.map(layer).get(k.slot).copied(), r.raw(layer))) {
+                        None => {
+                            ui.label(RichText::new("not read").color(theme::FAINT));
+                        }
+                        Some((b, raw)) => {
+                            let bytes = hex(read_slot_bytes(raw, k.slot));
+                            ui.horizontal(|ui| {
+                                match b {
+                                    Some(b) if !is_unbound(&b) => {
+                                        ui.label(binding_label(&b, legends));
+                                    }
+                                    _ => {
+                                        let t = built
+                                            .map(|n| format!("{n} (built in)"))
+                                            .unwrap_or_else(|| "default".into());
+                                        ui.label(RichText::new(t).color(TEXT_2));
+                                    }
+                                }
+                                ui.label(RichText::new(bytes).monospace().color(theme::FAINT));
+                            });
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(10.0);
+            let disabled: Option<String> = if k.slot == FN_SLOT {
+                Some("The Fn key can't be changed here, so you can't lose the Fn layer.".into())
+            } else if self.layer == Layer::Fn && is_fn_locked(k.slot) {
+                Some(match fn_default(k.slot) {
+                    Some(d) => format!(
+                        "Fn + this key is {}, built into the keyboard. It's locked on the Fn layer, as in the official configurator, because the app can't put it back once overwritten. The base layer can still be changed.",
+                        d.name
+                    ),
+                    None => "Locked on the Fn layer, as in the official configurator. The base layer can still be changed.".into(),
+                })
+            } else if read.is_none() {
+                Some("Read from the keyboard first.".into())
+            } else {
+                let problems = read.map(|r| raw_layer_problems(r.raw(self.layer))).unwrap_or_default();
+                (!problems.is_empty()).then(|| {
+                    format!("Changes are off: the layer read looks wrong ({}).", problems.join("; "))
+                })
+            };
+            match disabled {
+                Some(t) => {
+                    ui.label(RichText::new(t).color(MUTED));
+                }
+                None => {
+                    let label = format!("Change on {} layer", layer_name(self.layer).to_lowercase());
+                    if theme::primary(ui, &label, true).clicked() {
+                        change = true;
+                    }
+                }
+            }
+        });
+        if close {
+            self.selected = None;
+        }
+        if change {
+            self.open_picker(k.slot);
+        }
+    }
+
+    fn picker_ui(&mut self, ctx: &egui::Context, layout: &LayoutDef, legends: LegendSet) {
+        let Some(pk) = self.picker.as_mut() else {
+            return;
+        };
+        let Some(k) = layout.keys.iter().find(|k| k.slot == pk.slot) else {
+            self.picker = None;
+            return;
+        };
+        if self.catalog.as_ref().is_none_or(|(l, _)| *l != legends) {
+            self.catalog = Some((legends, build_catalog(legends)));
+        }
+        let macro_group = (!self.macros.is_empty()).then(|| CatalogGroup {
+            name: "Macros",
+            note: Some("Plays the macro as it was last written from the Macros tab."),
+            entries: self
+                .macros
+                .iter()
+                .enumerate()
+                .map(|(i, (name, mode, count))| CatalogEntry {
+                    id: format!("macro-{i}"),
+                    label: if *mode == RunMode::PlayTimes {
+                        format!("{name} ({}, {count} times)", mode.name().to_lowercase())
+                    } else {
+                        format!("{name} ({})", mode.name().to_lowercase())
+                    },
+                    binding: KeyBinding {
+                        page: KeyPage::Macro,
+                        usage_low: i as u8,
+                        usage_high: *mode as u8,
+                        modifiers: if *mode == RunMode::PlayTimes {
+                            *count
+                        } else {
+                            0
+                        },
+                    },
+                    combinable: false,
+                    note: None,
+                })
+                .collect(),
+        });
+        let groups: Vec<&CatalogGroup> = self
+            .catalog
+            .as_ref()
+            .unwrap()
+            .1
+            .iter()
+            .chain(macro_group.as_ref())
+            .collect();
+        let current = match &self.read {
+            ReadState::Ok(r) => r.map(self.layer).get(k.slot).copied(),
+            _ => None,
+        };
+        let printed = printed_legend(k, legends);
+        let screen = ctx.content_rect();
+        let width = 600.0_f32.min(screen.width() - 40.0);
+
+        let mut picked: Option<KeyBinding> = None;
+        let mut close = false;
+        let id = egui::Id::new("key-picker");
+        let modal = egui::Modal::new(id)
+            .area(
+                egui::Modal::default_area(id)
+                    .anchor(Align2::RIGHT_TOP, Vec2::ZERO)
+                    .default_size(Vec2::new(width, screen.height())),
+            )
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .inner_margin(egui::Margin::symmetric(24, 20)),
+            )
+            .backdrop_color(egui::Color32::from_black_alpha(60))
+            .show(ctx, |ui| {
+                ui.set_width(width - 48.0);
+                ui.set_height(screen.height() - 40.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Change {}", printed.label)).font(semibold(22.0)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::link(ui, "Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                let now = match current {
+                    Some(b) if !is_unbound(&b) => format!("sends {}", binding_label(&b, legends)),
+                    _ => "does its default".into(),
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{} layer, slot {}. Right now it {now}.",
+                        layer_name(self.layer),
+                        k.slot
+                    ))
+                    .color(TEXT_2),
+                );
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Hold with").color(MUTED));
+                    for (name, bit) in COMBO_MODIFIERS {
+                        let mut on = pk.mods & bit != 0;
+                        if ui.checkbox(&mut on, name).changed() {
+                            pk.mods ^= bit;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut pk.search)
+                        .hint_text("Search, e.g. F13, volume, ö")
+                        .desired_width(f32::INFINITY),
+                );
+                if pk.focus {
+                    r.request_focus();
+                    pk.focus = false;
+                }
+                ui.add_space(8.0);
+                let q = pk.search.trim().to_lowercase();
+                let mods = pk.mods;
+                let mod_prefix: String = COMBO_MODIFIERS
+                    .iter()
+                    .filter(|(_, b)| mods & b != 0)
+                    .map(|(n, _)| format!("{n}+"))
+                    .collect();
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut any = false;
+                        for g in groups {
+                            let entries: Vec<_> = g
+                                .entries
+                                .iter()
+                                .filter(|e| mods == 0 || e.combinable)
+                                .filter(|e| {
+                                    q.is_empty()
+                                        || e.label.to_lowercase().contains(&q)
+                                        || e.id.to_lowercase().contains(&q)
+                                })
+                                .collect();
+                            if entries.is_empty() {
+                                continue;
+                            }
+                            any = true;
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(g.name).font(medium(14.0)).color(MUTED));
+                            if let Some(n) = g.note {
+                                ui.label(RichText::new(n).color(theme::FAINT).size(13.0));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for e in entries {
+                                    let label = format!("{mod_prefix}{}", e.label);
+                                    let b = with_modifiers(e, mods);
+                                    let is_now = current == Some(b);
+                                    let btn = egui::Button::new(RichText::new(label).size(14.0))
+                                        .min_size(Vec2::new(44.0, 30.0))
+                                        .fill(if is_now {
+                                            egui::Color32::from_rgb(0xf6, 0xd8, 0xc6)
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        });
+                                    let mut r = ui.add(btn);
+                                    if let Some(n) = &e.note {
+                                        r = r.on_hover_text(n);
+                                    }
+                                    if r.clicked() {
+                                        picked = Some(b);
+                                    }
+                                }
+                            });
+                        }
+                        if !any {
+                            ui.label(RichText::new("Nothing matches.").color(MUTED));
+                        }
+                    });
+            });
+        if modal.should_close() {
+            close = true;
+        }
+        if let Some(to) = picked {
+            self.pending = Some(Pending::Change {
+                layer: self.layer,
+                slot: k.slot,
+                to,
+            });
+            self.write = WriteStatus::Idle;
+            close = true;
+        }
+        if close {
+            self.picker = None;
+            self.selected = None;
+        }
+    }
+
+    fn confirm_ui(
+        &mut self,
+        ctx: &egui::Context,
+        layout: &LayoutDef,
+        legends: LegendSet,
+        send: &dyn Fn(Cmd),
+    ) {
+        let Some(p) = self.pending.clone() else {
+            return;
+        };
+        let ReadState::Ok(read) = &self.read else {
+            self.pending = None;
+            return;
+        };
+        let key = p
+            .slot()
+            .and_then(|s| layout.keys.iter().find(|k| k.slot == s));
+        if p.slot().is_some() && key.is_none() {
+            return;
+        }
+        let busy = matches!(self.write, WriteStatus::Busy(_));
+        let from = key.map(|k| read_slot_bytes(read.raw(p.layer()), k.slot));
+        let expect = Box::new(*read.raw(p.layer()));
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut save = false;
+        egui::Modal::new(egui::Id::new("confirm-change"))
+            .frame(theme::card_frame().inner_margin(egui::Margin::same(26)))
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                let title = match p {
+                    Pending::Change { .. } => "Change this key?",
+                    Pending::Undo { .. } => "Undo the last change?",
+                    Pending::Reset { .. } => "Reset the base layer?",
+                    Pending::Load { .. } => "Load this config?",
+                };
+                ui.label(RichText::new(title).font(semibold(20.0)));
+                if let Some(k) = key {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} on the {} layer (slot {}, page {}, position {})",
+                            printed_legend(k, legends).label,
+                            layer_name(p.layer()).to_lowercase(),
+                            k.slot,
+                            k.page,
+                            k.page_number
+                        ))
+                        .color(TEXT_2),
+                    );
+                }
+                ui.add_space(12.0);
+                if let Pending::Load { file, layer, changed, next, .. } = &p {
+                    ui.label(RichText::new(file).color(TEXT_2));
+                    ui.add_space(6.0);
+                    let keys = |n: usize| format!("{n} key{}", if n == 1 { "" } else { "s" });
+                    let mut lines = vec![format!("{} layer: {} change.", layer_name(*layer), keys(*changed))];
+                    if let Some((_, n)) = next {
+                        lines.push(format!("Fn layer: {} change, written right after.", keys(*n)));
+                    }
+                    if busy && next.is_none() && *layer == Layer::Fn {
+                        lines.push("Base layer written.".into());
+                    }
+                    for l in lines {
+                        ui.label(l);
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("There's no Undo for a load. Save the current config first if you might want it back.").color(MUTED).size(13.5));
+                } else if let Pending::Reset { patches } = &p {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} key{} on the base layer {} back to stock. The Fn layer isn't touched.",
+                            patches.len(),
+                            if patches.len() == 1 { "" } else { "s" },
+                            if patches.len() == 1 { "goes" } else { "go" }
+                        ))
+                        .color(TEXT_2),
+                    );
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        egui::Grid::new("reset-grid").num_columns(3).spacing([20.0, 5.0]).show(ui, |ui| {
+                            ui.label(RichText::new("Key").color(MUTED));
+                            ui.label(RichText::new("Now").color(MUTED));
+                            ui.label(RichText::new("New").color(MUTED));
+                            ui.end_row();
+                            for (slot, old, new) in patches {
+                                let name = layout
+                                    .keys
+                                    .iter()
+                                    .find(|k| k.slot == *slot)
+                                    .map(|k| printed_legend(k, legends).label)
+                                    .unwrap_or_else(|| format!("slot {slot}"));
+                                ui.label(name);
+                                ui.label(RichText::new(hex(*old)).monospace());
+                                ui.label(RichText::new(hex(*new)).monospace());
+                                ui.end_row();
+                            }
+                        });
+                    });
+                } else {
+                    egui::Grid::new("confirm-grid").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                        if let Some(from) = from {
+                            ui.label(RichText::new("Now").color(MUTED));
+                            ui.label(RichText::new(hex(from)).monospace());
+                            ui.end_row();
+                        }
+                        ui.label(RichText::new("New").color(MUTED));
+                        match &p {
+                            Pending::Change { to, .. } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(hex(encode_binding(to))).monospace());
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new(binding_label(to, legends)).font(medium(15.0)));
+                                });
+                            }
+                            _ => {
+                                ui.label("the whole layer as it was before your last change");
+                            }
+                        }
+                        ui.end_row();
+                    });
+                }
+                ui.add_space(12.0);
+                let how = match p {
+                    Pending::Change { .. } => "The layer is read again first; if it changed since your last read, nothing is written. Only these 4 bytes change, and the result is read back to check. No firmware is flashed.",
+                    _ => "The layer is read again first; if it changed since your last read, nothing is written. The result is read back to check. No firmware is flashed.",
+                };
+                ui.label(RichText::new(how).color(MUTED).size(13.5));
+                match &self.write {
+                    WriteStatus::Busy(step) => {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(format!("{step}…")).color(MUTED));
+                        });
+                    }
+                    WriteStatus::Error(e) => {
+                        ui.add_space(6.0);
+                        theme::note(ui, false, e);
+                    }
+                    _ => {}
+                }
+                if let Some((ok, t)) = &self.config_note {
+                    ui.add_space(4.0);
+                    theme::note(ui, *ok, t);
+                }
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, "Write to keyboard", !busy).clicked() {
+                        confirm = true;
+                    }
+                    if theme::secondary(ui, "Save config first", !busy).clicked() {
+                        save = true;
+                    }
+                    if !busy && theme::link(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if save {
+            self.save_config();
+        }
+        if cancel {
+            self.pending = None;
+            self.write = WriteStatus::Idle;
+        }
+        if confirm {
+            self.write = WriteStatus::Busy("Starting");
+            let layer = p.layer();
+            let change = match p {
+                Pending::Change { slot, to, .. } => Change::Slot {
+                    slot,
+                    bytes: encode_binding(&to),
+                },
+                Pending::Undo { before, .. } => Change::Restore(before),
+                Pending::Load { target, .. } => Change::Restore(target),
+                Pending::Reset { patches } => {
+                    Change::Slots(patches.into_iter().map(|(s, _, new)| (s, new)).collect())
+                }
+            };
+            send(Cmd::Write {
+                source: Source::Keymap,
+                layer,
+                expect,
+                change,
+            });
+        }
+    }
+}
+
+/// The bytes the official tool stores for a key's default: modifiers as a
+/// modifier mask, everything else as a plain key.
+fn default_bytes(b: &KeyBinding) -> [u8; 4] {
+    if b.page == KeyPage::Keyboard && (0xe0..=0xe7).contains(&b.usage_low) && b.modifiers == 0 {
+        return [0x02, 1 << (b.usage_low - 0xe0), 0, 0];
+    }
+    encode_binding(b)
+}
+
+/// Base-layer keys that differ from stock: (slot, now, stock). The Fn key is
+/// skipped, and so is 00 00 00 00, which is how the official tool stores an
+/// untouched key (the firmware default), so it's already reset.
+fn reset_patches(layout: &LayoutDef, raw: &Layer9) -> Vec<(usize, [u8; 4], [u8; 4])> {
+    layout
+        .keys
+        .iter()
+        .filter(|k| k.slot != FN_SLOT)
+        .filter_map(|k| {
+            let old = read_slot_bytes(raw, k.slot);
+            let new = default_bytes(&k.default_base);
+            (old != new && old != [0; 4]).then_some((k.slot, old, new))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nd75_data::layout::{layout, Variant};
+    use nd75_protocol::fake::default_base_layer;
+    use nd75_protocol::keymap::patch_slot;
+
+    fn slot_of(l: &LayoutDef, label: &str) -> usize {
+        l.keys.iter().find(|k| k.label == label).unwrap().slot
+    }
+
+    #[test]
+    fn reset_leaves_firmware_default_slots_alone() {
+        let l = layout(Variant::Iso);
+        let a = slot_of(&l, "A");
+        let b = slot_of(&l, "B");
+        let mut raw = patch_slot(&default_base_layer(), a, [0; 4]);
+        raw = patch_slot(&raw, b, [2, 0, 0x68, 0]);
+        let p = reset_patches(&l, &raw);
+        assert_eq!(p.iter().map(|p| p.0).collect::<Vec<_>>(), vec![b]);
+    }
+
+    #[test]
+    fn reset_lists_only_differing_slots_and_never_fn() {
+        for v in [Variant::Ansi, Variant::Iso] {
+            let l = layout(v);
+            let ins = slot_of(&l, "INS");
+            let dirty = patch_slot(
+                &patch_slot(&default_base_layer(), ins, [3, 0, 0xe2, 0]),
+                FN_SLOT,
+                [1, 2, 3, 4],
+            );
+            let p = reset_patches(&l, &dirty);
+            assert!(p.iter().all(|c| c.0 != FN_SLOT));
+            assert!(p.iter().any(|c| c.0 == ins));
+            let mut fixed = dirty;
+            for c in &p {
+                fixed = patch_slot(&fixed, c.0, c.2);
+            }
+            assert!(reset_patches(&l, &fixed).is_empty());
+            assert_eq!(read_slot_bytes(&fixed, FN_SLOT), [1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn reset_of_a_default_layer_is_empty() {
+        for v in [Variant::Ansi, Variant::Iso] {
+            assert!(reset_patches(&layout(v), &default_base_layer()).is_empty());
+        }
+    }
+}

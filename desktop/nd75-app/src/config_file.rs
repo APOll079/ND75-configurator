@@ -1,0 +1,151 @@
+//! Keymap configs: both raw layers as JSON. `keyboardJson` / `keyboardJson1`
+//! hold the bytes in the official configurator's export layout (base / Fn).
+//! Files saved as "backups" by earlier versions and the web app load too.
+
+use nd75_protocol::keymap::{raw_layer_problems, Layer9};
+use std::path::{Path, PathBuf};
+
+const FORMAT: &str = "control-room/nd75-config";
+const OLD_FORMAT: &str = "control-room/nd75-keymap-backup";
+
+fn as_official(layer: &Layer9) -> serde_json::Value {
+    serde_json::Value::Array(
+        layer
+            .iter()
+            .map(|p| {
+                let m: serde_json::Map<String, serde_json::Value> = p
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (i.to_string(), (*v).into()))
+                    .collect();
+                serde_json::Value::Object(m)
+            })
+            .collect(),
+    )
+}
+
+/// One layer from the official layout: 9 packets, each an array of 64 bytes
+/// or an object {"0": b, "1": b, ...}.
+fn from_official(v: &serde_json::Value) -> Result<Layer9, String> {
+    let packets = v.as_array().ok_or("a layer isn't a list of packets")?;
+    if packets.len() != 9 {
+        return Err(format!("a layer has {} packets, not 9", packets.len()));
+    }
+    let mut out: Layer9 = [[0; 64]; 9];
+    for (pi, p) in packets.iter().enumerate() {
+        for (i, slot) in out[pi].iter_mut().enumerate() {
+            let b = match p {
+                serde_json::Value::Array(a) => a.get(i),
+                serde_json::Value::Object(o) => o.get(&i.to_string()),
+                _ => None,
+            };
+            *slot = b
+                .and_then(|b| b.as_u64())
+                .filter(|b| *b <= 255)
+                .ok_or(format!(
+                    "packet {} byte {i} is missing or not a byte",
+                    pi + 1
+                ))? as u8;
+        }
+    }
+    let problems = raw_layer_problems(&out);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    Ok(out)
+}
+
+/// `~/Documents/ND75 configs` (or `~/ND75 configs` without Documents).
+pub fn folder() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ".".into());
+    let docs = std::env::var_os("XDG_DOCUMENTS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("Documents"));
+    let base = if docs.is_dir() { docs } else { home };
+    base.join("ND75 configs")
+}
+
+pub fn save(base: &Layer9, fn_layer: &Layer9) -> std::io::Result<PathBuf> {
+    let now = chrono::Local::now();
+    let data = serde_json::json!({
+        "format": FORMAT,
+        "version": 1,
+        "createdAt": now.to_rfc3339(),
+        "note": "Raw bytes read from the keyboard. keyboardJson / keyboardJson1 use the official export\u{2019}s layout (base / Fn layer).",
+        "keyboardJson": as_official(base),
+        "keyboardJson1": as_official(fn_layer),
+    });
+    let dir = folder();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("nd75-config-{}.json", now.format("%Y%m%d%H%M%S")));
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&data).unwrap_or_default(),
+    )?;
+    Ok(path)
+}
+
+/// (base, fn) from a saved config. Checked like a read from the keyboard.
+pub fn load(path: &Path) -> Result<(Layer9, Layer9), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse(&text)
+}
+
+fn parse(text: &str) -> Result<(Layer9, Layer9), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "this isn't a JSON file".to_string())?;
+    match v["format"].as_str() {
+        Some(FORMAT) | Some(OLD_FORMAT) | None => {}
+        Some(other) => return Err(format!("unknown format \u{201c}{other}\u{201d}")),
+    }
+    if v.get("keyboardJson").is_none() {
+        return Err("no keyboardJson in this file".into());
+    }
+    let base = from_official(&v["keyboardJson"]).map_err(|e| format!("base layer: {e}"))?;
+    let fn_layer = match v.get("keyboardJson1") {
+        Some(l) => from_official(l).map_err(|e| format!("Fn layer: {e}"))?,
+        None => return Err("no keyboardJson1 (Fn layer) in this file".into()),
+    };
+    Ok((base, fn_layer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nd75_protocol::fake::{default_base_layer, default_fn_layer};
+
+    #[test]
+    fn saved_config_loads_back() {
+        let (b, f) = (default_base_layer(), default_fn_layer());
+        let text = serde_json::json!({
+            "format": FORMAT,
+            "keyboardJson": as_official(&b),
+            "keyboardJson1": as_official(&f),
+        })
+        .to_string();
+        assert_eq!(parse(&text).unwrap(), (b, f));
+    }
+
+    #[test]
+    fn arrays_and_old_backups_load() {
+        let b = default_base_layer();
+        let arr: Vec<Vec<u8>> = b.iter().map(|p| p.to_vec()).collect();
+        let text = serde_json::json!({
+            "format": OLD_FORMAT,
+            "keyboardJson": arr,
+            "keyboardJson1": arr,
+        })
+        .to_string();
+        assert_eq!(parse(&text).unwrap().0, b);
+    }
+
+    #[test]
+    fn rejects_broken_files() {
+        assert!(parse("nope").is_err());
+        assert!(parse("{}").is_err());
+        let short = serde_json::json!({"keyboardJson": [[0]], "keyboardJson1": [[0]]});
+        assert!(parse(&short.to_string()).is_err());
+    }
+}
