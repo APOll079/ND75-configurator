@@ -107,27 +107,22 @@ impl SettingsTab {
         };
 
         theme::panel(ui, |ui| {
-            row(
-                ui,
-                "Clock",
-                "Sets the keyboard's clock to your computer's time.",
-                |ui| {
-                    if theme::primary(ui, "Set the clock", true).clicked() {
-                        let n = chrono::Local::now();
-                        let t = ClockTime {
-                            year: n.year() as u16,
-                            month: n.month() as u8,
-                            day: n.day() as u8,
-                            hour: n.hour() as u8,
-                            minute: n.minute() as u8,
-                            second: n.second() as u8,
-                            weekday: n.weekday().num_days_from_sunday() as u8,
-                        };
-                        config("clock", time_sync_payload(&t), &mut self.results);
-                    }
-                    self.result(ui, "clock", "Sent. Check the keyboard's screen.");
-                },
-            );
+            row(ui, "Sync clock", "", |ui| {
+                if theme::primary(ui, "Sync", true).clicked() {
+                    let n = chrono::Local::now();
+                    let t = ClockTime {
+                        year: n.year() as u16,
+                        month: n.month() as u8,
+                        day: n.day() as u8,
+                        hour: n.hour() as u8,
+                        minute: n.minute() as u8,
+                        second: n.second() as u8,
+                        weekday: n.weekday().num_days_from_sunday() as u8,
+                    };
+                    config("clock", time_sync_payload(&t), &mut self.results);
+                }
+                self.result(ui, "clock", "Synced.");
+            });
 
             row(
                 ui,
@@ -148,40 +143,26 @@ impl SettingsTab {
                 },
             );
 
-            row(
-                ui,
-                "Sleep",
-                "Idle time before the keyboard sleeps. 1 is shortest, 2 the default.",
-                |ui| {
-                    theme::segmented(
-                        ui,
-                        "",
-                        &mut self.sleep,
-                        &[(0, "Off"), (1, "1"), (2, "2"), (3, "3")],
-                    );
-                    if theme::secondary(ui, "Apply", true).clicked() {
-                        self.results.remove("sleep");
-                        send(Cmd::SetSleep(self.sleep));
-                    }
-                    self.result(ui, "sleep", "Applied.");
-                },
-            );
+            row(ui, "Sleep", "Off, or 1 to 3. Higher waits longer.", |ui| {
+                theme::segmented(
+                    ui,
+                    "",
+                    &mut self.sleep,
+                    &[(0, "Off"), (1, "1"), (2, "2"), (3, "3")],
+                );
+                if theme::secondary(ui, "Apply", true).clicked() {
+                    self.results.remove("sleep");
+                    send(Cmd::SetSleep(self.sleep));
+                }
+                self.result(ui, "sleep", "Applied.");
+            });
 
             for (i, flag) in Flag::ALL.into_iter().enumerate() {
                 let (title, body) = match flag {
-                    Flag::WinLock => (
-                        "Windows key lock",
-                        "Turns off the Windows and Menu keys. Windows mode only.",
-                    ),
-                    Flag::FnLatch => ("Fn lock", "Pressing Fn switches it on and off."),
-                    Flag::BlockAltTab => (
-                        "Block Alt+Tab",
-                        "Lasts until the keyboard loses power; apply again after replugging.",
-                    ),
-                    Flag::BlockAltF4 => (
-                        "Block Alt+F4",
-                        "Lasts until the keyboard loses power; apply again after replugging.",
-                    ),
+                    Flag::WinLock => ("Windows key lock", "Windows mode only."),
+                    Flag::FnLatch => ("Fn lock", ""),
+                    Flag::BlockAltTab => ("Block Alt+Tab", "Resets when the keyboard loses power."),
+                    Flag::BlockAltF4 => ("Block Alt+F4", "Resets when the keyboard loses power."),
                 };
                 row(ui, title, body, |ui| {
                     let mut on = self.flags[i];
@@ -197,48 +178,38 @@ impl SettingsTab {
                 });
             }
 
-            row(
-                ui,
-                "Key debounce",
-                "1 is fastest, 2 the default, 5 the slowest.",
-                |ui| {
-                    theme::segmented(
-                        ui,
-                        "",
-                        &mut self.debounce,
-                        &[(1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")],
-                    );
-                    if theme::secondary(ui, "Apply", true).clicked() {
-                        self.results.remove("debounce");
-                        send(Cmd::SetDebounce(self.debounce));
-                    }
-                    self.result(ui, "debounce", "Applied.");
-                },
-            );
+            row(ui, "Key debounce", "1 fastest, 5 slowest.", |ui| {
+                theme::segmented(
+                    ui,
+                    "",
+                    &mut self.debounce,
+                    &[(1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")],
+                );
+                if theme::secondary(ui, "Apply", true).clicked() {
+                    self.results.remove("debounce");
+                    send(Cmd::SetDebounce(self.debounce));
+                }
+                self.result(ui, "debounce", "Applied.");
+            });
         });
 
         ui.add_space(22.0);
         ui.label(RichText::new("Appearance").font(theme::semibold(18.0)));
         ui.add_space(8.0);
         theme::panel(ui, |ui| {
-            row(
-                ui,
-                "Layout",
-                "Which board to draw. ISO has the tall Enter and the extra key left of Z.",
-                |ui| {
-                    theme::segmented(
-                        ui,
-                        "",
-                        variant,
-                        &[(Variant::Iso, "ISO"), (Variant::Ansi, "ANSI")],
-                    );
-                },
-            );
-            row(ui, "Key labels", "Which characters to print on the keys. Only changes the drawing; your computer's keyboard layout decides what is typed.", |ui| {
-            let opts: Vec<_> = LegendSet::ALL.iter().map(|l| (*l, l.name())).collect();
-            theme::segmented(ui, "", legends, &opts);
-        });
-            row(ui, "Case colour", "The ND75's four case colours, taken from Chilkey's product photos. Only changes the drawing.", |ui| {
+            row(ui, "Layout", "", |ui| {
+                theme::segmented(
+                    ui,
+                    "",
+                    variant,
+                    &[(Variant::Iso, "ISO"), (Variant::Ansi, "ANSI")],
+                );
+            });
+            row(ui, "Key labels", "", |ui| {
+                let opts: Vec<_> = LegendSet::ALL.iter().map(|l| (*l, l.name())).collect();
+                theme::segmented(ui, "", legends, &opts);
+            });
+            row(ui, "Case colour", "", |ui| {
                 theme::segmented(ui, "", case, &CaseColor::ALL);
             });
         });
@@ -256,7 +227,9 @@ fn row(ui: &mut Ui, title: &str, body: &str, controls: impl FnOnce(&mut Ui)) {
     ui.columns(2, |c| {
         c[0].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.label(RichText::new(title).font(medium(16.0)));
-            ui.label(RichText::new(body).color(MUTED).size(14.0));
+            if !body.is_empty() {
+                ui.label(RichText::new(body).color(MUTED).size(14.0));
+            }
         });
         c[1].with_layout(egui::Layout::top_down(egui::Align::Min), controls);
     });

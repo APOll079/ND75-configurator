@@ -37,10 +37,28 @@ use widgets::{
     ClockFace, ClockFont, ClockOpts, Scroll, TextOpts, TextSize, WeatherPage, WeatherView,
 };
 
+/// About how much bigger than the screen's own pixels the preview is drawn.
 const PREVIEW_SCALE: f32 = 1.6;
+const PREVIEW_SUPERSAMPLE: u32 = 4;
 const BEZEL: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x19);
 const BEZEL_PAD: f32 = 12.0;
-const LEFT_COL: f32 = 216.0 + 2.0 * BEZEL_PAD + 28.0;
+
+/// Whole physical pixels per screen pixel, so each one covers a whole
+/// number of display pixels and stays sharp.
+fn preview_zoom(ppp: f32) -> f32 {
+    (PREVIEW_SCALE * ppp).round().max(1.0)
+}
+
+/// The preview's size in points: an integer multiple of the screen's
+/// pixels, in physical pixels.
+fn preview_size(ppp: f32) -> egui::Vec2 {
+    vec2(SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32) * preview_zoom(ppp) / ppp
+}
+
+/// Width taken by the preview column, bezel and gap included.
+fn left_col(ppp: f32) -> f32 {
+    preview_size(ppp).x + 2.0 * BEZEL_PAD + 28.0
+}
 const W_BYTES: usize = SCREEN_WIDTH * SCREEN_HEIGHT * 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,37 +67,18 @@ enum Mode {
     Text,
     Weather,
     Picture,
-    Load,
-    Temps,
-    Network,
-    Workspace,
-    Playing,
-    Timer,
     Calendar,
     Mail,
-    Price,
 }
 
-/// The mode groups, as laid out in "What to show".
-const MODE_GROUPS: [(&str, &[Mode]); 3] = [
-    (
-        "Basic",
-        &[Mode::Clock, Mode::Text, Mode::Weather, Mode::Picture],
-    ),
-    (
-        "System",
-        &[Mode::Load, Mode::Temps, Mode::Network, Mode::Workspace],
-    ),
-    (
-        "Other",
-        &[
-            Mode::Playing,
-            Mode::Timer,
-            Mode::Calendar,
-            Mode::Mail,
-            Mode::Price,
-        ],
-    ),
+/// Everything that can be shown, in the order of "What to show".
+const MODES: [Mode; 6] = [
+    Mode::Clock,
+    Mode::Text,
+    Mode::Weather,
+    Mode::Picture,
+    Mode::Calendar,
+    Mode::Mail,
 ];
 
 impl Mode {
@@ -89,15 +88,8 @@ impl Mode {
             Mode::Text => "Text",
             Mode::Weather => "Weather",
             Mode::Picture => "Image or GIF",
-            Mode::Load => "CPU, RAM, GPU",
-            Mode::Temps => "Temperatures",
-            Mode::Network => "Network",
-            Mode::Workspace => "Workspace",
-            Mode::Playing => "Now playing",
-            Mode::Timer => "Timer",
             Mode::Calendar => "Next event",
             Mode::Mail => "Unread mail",
-            Mode::Price => "Crypto price",
         }
     }
 
@@ -106,15 +98,8 @@ impl Mode {
         Some(match self {
             Mode::Clock => JobMode::Clock,
             Mode::Weather => JobMode::Weather,
-            Mode::Load => JobMode::Load,
-            Mode::Temps => JobMode::Temps,
-            Mode::Network => JobMode::Network,
-            Mode::Workspace => JobMode::Workspace,
-            Mode::Playing => JobMode::Playing,
-            Mode::Timer => JobMode::Timer,
             Mode::Calendar => JobMode::Calendar,
             Mode::Mail => JobMode::Mail,
-            Mode::Price => JobMode::Price,
             Mode::Text | Mode::Picture => return None,
         })
     }
@@ -123,7 +108,7 @@ impl Mode {
     fn is_live(self) -> bool {
         !matches!(
             self,
-            Mode::Clock | Mode::Text | Mode::Weather | Mode::Picture | Mode::Price
+            Mode::Clock | Mode::Text | Mode::Weather | Mode::Picture
         )
     }
 
@@ -136,11 +121,7 @@ impl Mode {
     }
 
     fn from_id(id: &str) -> Option<Mode> {
-        MODE_GROUPS
-            .iter()
-            .flat_map(|(_, m)| m.iter())
-            .copied()
-            .find(|m| m.id() == id)
+        MODES.into_iter().find(|m| m.id() == id)
     }
 }
 
@@ -148,13 +129,6 @@ enum WeatherState {
     Idle,
     Loading,
     Ok(WeatherData),
-    Err(String),
-}
-
-enum PriceState {
-    Idle,
-    Loading,
-    Ok(sources::Price),
     Err(String),
 }
 
@@ -171,45 +145,24 @@ enum Status {
 pub enum JobMode {
     Clock,
     Weather,
-    Load,
-    Temps,
-    Network,
-    Workspace,
-    Playing,
-    Timer,
     Calendar,
     Mail,
-    Price,
 }
 
 impl JobMode {
-    const ALL: [JobMode; 11] = [
+    const ALL: [JobMode; 4] = [
         JobMode::Clock,
         JobMode::Weather,
-        JobMode::Load,
-        JobMode::Temps,
-        JobMode::Network,
-        JobMode::Workspace,
-        JobMode::Playing,
-        JobMode::Timer,
         JobMode::Calendar,
         JobMode::Mail,
-        JobMode::Price,
     ];
 
     fn id(self) -> &'static str {
         match self {
             JobMode::Clock => "clock",
             JobMode::Weather => "weather",
-            JobMode::Load => "load",
-            JobMode::Temps => "temps",
-            JobMode::Network => "network",
-            JobMode::Workspace => "workspace",
-            JobMode::Playing => "playing",
-            JobMode::Timer => "timer",
             JobMode::Calendar => "calendar",
             JobMode::Mail => "mail",
-            JobMode::Price => "price",
         }
     }
 
@@ -217,15 +170,8 @@ impl JobMode {
         match self {
             JobMode::Clock => Mode::Clock,
             JobMode::Weather => Mode::Weather,
-            JobMode::Load => Mode::Load,
-            JobMode::Temps => Mode::Temps,
-            JobMode::Network => Mode::Network,
-            JobMode::Workspace => Mode::Workspace,
-            JobMode::Playing => Mode::Playing,
-            JobMode::Timer => Mode::Timer,
             JobMode::Calendar => Mode::Calendar,
             JobMode::Mail => Mode::Mail,
-            JobMode::Price => Mode::Price,
         }
     }
 
@@ -234,11 +180,6 @@ impl JobMode {
         Duration::from_secs(match self {
             JobMode::Clock | JobMode::Calendar | JobMode::Mail => 60,
             JobMode::Weather => 15 * 60,
-            JobMode::Price => 5 * 60,
-            JobMode::Load | JobMode::Network | JobMode::Playing => 5,
-            JobMode::Temps => 10,
-            JobMode::Workspace => 3,
-            JobMode::Timer => 1,
         })
     }
 
@@ -254,45 +195,18 @@ impl JobMode {
         match self {
             JobMode::Clock => "Updating the clock on the keyboard",
             JobMode::Weather => "Updating the weather on the keyboard",
-            JobMode::Load => "Updating the system load on the keyboard",
-            JobMode::Temps => "Updating the temperatures on the keyboard",
-            JobMode::Network => "Updating the network speed on the keyboard",
-            JobMode::Workspace => "Updating the workspace on the keyboard",
-            JobMode::Playing => "Updating what's playing on the keyboard",
-            JobMode::Timer => "Updating the timer on the keyboard",
             JobMode::Calendar => "Updating the next event on the keyboard",
             JobMode::Mail => "Updating the unread mail on the keyboard",
-            JobMode::Price => "Updating the price on the keyboard",
         }
     }
 }
 
 /// Settings of the newer widgets, kept in the job so the background helper
 /// can draw them too.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Extra {
     calendar: String,
     mail: String,
-    coin: String,
-    currency: String,
-    timer_kind: info::TimerKind,
-    timer_minutes: u32,
-    /// When the timer was started, unix seconds.
-    timer_started: Option<i64>,
-}
-
-impl Default for Extra {
-    fn default() -> Self {
-        Self {
-            calendar: String::new(),
-            mail: String::new(),
-            coin: "bitcoin".into(),
-            currency: "USD".into(),
-            timer_kind: info::TimerKind::Countdown,
-            timer_minutes: 25,
-            timer_started: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -307,7 +221,7 @@ pub struct Job {
     clock: ClockOpts,
     page: WeatherPage,
     x: Extra,
-    /// Send an animated theme as frames (clock, weather and price only).
+    /// Send an animated theme as frames (clock and weather only).
     animate: bool,
 }
 
@@ -330,11 +244,6 @@ impl Job {
             },
             "calendar": self.x.calendar,
             "mail": self.x.mail,
-            "coin": self.x.coin,
-            "currency": self.x.currency,
-            "timer_kind": match self.x.timer_kind { info::TimerKind::Countdown => "timer", info::TimerKind::Pomodoro => "pomodoro" },
-            "timer_minutes": self.x.timer_minutes,
-            "timer_started": self.x.timer_started,
             "animate": self.animate,
         })
         .to_string()
@@ -347,9 +256,12 @@ impl Job {
             .find(|t| Some(t.id) == v["theme"].as_str())?
             .id;
         Some(Job {
-            mode: *JobMode::ALL
+            // An unknown or removed mode falls back to the clock.
+            mode: JobMode::ALL
                 .iter()
-                .find(|m| Some(m.id()) == v["mode"].as_str())?,
+                .find(|m| Some(m.id()) == v["mode"].as_str())
+                .copied()
+                .unwrap_or(JobMode::Clock),
             theme,
             custom: v["custom"].as_str().and_then(themes::from_hex),
             inverted: v["inverted"].as_bool().unwrap_or(false),
@@ -382,17 +294,6 @@ impl Job {
                 Extra {
                     calendar: text("calendar", d.calendar),
                     mail: text("mail", d.mail),
-                    coin: text("coin", d.coin),
-                    currency: text("currency", d.currency),
-                    timer_kind: if v["timer_kind"].as_str() == Some("pomodoro") {
-                        info::TimerKind::Pomodoro
-                    } else {
-                        info::TimerKind::Countdown
-                    },
-                    timer_minutes: v["timer_minutes"]
-                        .as_u64()
-                        .map_or(d.timer_minutes, |m| m.clamp(1, 600) as u32),
-                    timer_started: v["timer_started"].as_i64(),
                 }
             },
             animate: v["animate"].as_bool().unwrap_or(false),
@@ -421,9 +322,6 @@ impl Job {
         self.mode == other.mode
             && match self.mode {
                 JobMode::Weather => self.location == other.location && self.unit == other.unit,
-                JobMode::Price => {
-                    self.x.coin == other.x.coin && self.x.currency == other.x.currency
-                }
                 _ => true,
             }
     }
@@ -496,9 +394,6 @@ pub struct ScreenTab {
     refetch_weather: bool,
 
     x: Extra,
-    price: PriceState,
-    price_rx: Option<Receiver<Result<sources::Price, String>>>,
-    push_after_price: bool,
     live: Live,
     live_at: Instant,
 
@@ -579,9 +474,6 @@ impl ScreenTab {
             push_after_weather: false,
             refetch_weather: false,
             x: Extra::default(),
-            price: PriceState::Idle,
-            price_rx: None,
-            push_after_price: false,
             live: Live::new(),
             live_at: Instant::now(),
             picture: None,
@@ -645,8 +537,7 @@ impl ScreenTab {
                 WeatherPage::Now
             },
             x: self.x.clone(),
-            animate: self.animate_send
-                && matches!(mode, JobMode::Clock | JobMode::Weather | JobMode::Price),
+            animate: self.animate_send && matches!(mode, JobMode::Clock | JobMode::Weather),
         }
     }
 
@@ -656,10 +547,8 @@ impl ScreenTab {
         let filled = |s: &str| !s.trim().is_empty();
         let ready = match mode {
             JobMode::Weather => self.place.is_some(),
-            JobMode::Timer => self.x.timer_started.is_some(),
             JobMode::Calendar => filled(&self.x.calendar),
             JobMode::Mail => filled(&self.x.mail),
-            JobMode::Price => filled(&self.x.coin),
             _ => true,
         };
         ready.then(|| self.job_for(mode))
@@ -687,10 +576,8 @@ impl ScreenTab {
 
     /// Fetch what the chosen mode needs from the network.
     fn start_fetch(&mut self, ctx: &Context) {
-        match self.mode {
-            Mode::Weather => self.start_weather(ctx, false),
-            Mode::Price => self.start_price(ctx, false),
-            _ => {}
+        if self.mode == Mode::Weather {
+            self.start_weather(ctx, false);
         }
     }
 
@@ -808,10 +695,7 @@ impl ScreenTab {
     fn animating(&self) -> bool {
         self.animate_send
             && self.animated()
-            && matches!(
-                self.mode,
-                Mode::Clock | Mode::Text | Mode::Weather | Mode::Price
-            )
+            && matches!(self.mode, Mode::Clock | Mode::Text | Mode::Weather)
     }
 
     /// What "Show on keyboard" sends: frames for a scroll or an animated
@@ -867,15 +751,10 @@ impl ScreenTab {
                 };
                 widgets::render_weather(view, c, self.page)
             }
-            Mode::Price => match &self.price {
-                PriceState::Ok(p) => info::render_price(p, c),
-                PriceState::Err(e) => info::message(c, "PRICE", e),
-                _ => info::message(c, "PRICE", "Loading"),
-            },
             Mode::Picture => return None,
             m => {
                 let job = self.job_for(m.job_mode()?);
-                self.live.render(&job, c, false)?
+                self.live.render(&job, c)?
             }
         })
     }
@@ -888,32 +767,9 @@ impl ScreenTab {
         self.status = Status::None;
         self.dirty = true;
         self.live = Live::new();
-        match mode {
-            Mode::Weather => self.start_weather(ctx, false),
-            Mode::Price => self.start_price(ctx, false),
-            _ => {}
+        if mode == Mode::Weather {
+            self.start_weather(ctx, false);
         }
-    }
-
-    // ---- price ---------------------------------------------------------
-
-    fn start_price(&mut self, ctx: &Context, push_after: bool) {
-        self.push_after_price |= push_after;
-        let coin = self.x.coin.trim().to_owned();
-        if coin.is_empty() {
-            self.push_after_price = false;
-            return;
-        }
-        if !matches!(self.price, PriceState::Ok(_)) {
-            self.price = PriceState::Loading;
-        }
-        let (tx, rx) = channel();
-        self.price_rx = Some(rx);
-        let (currency, ctx) = (self.x.currency.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(sources::fetch_price(&coin, &currency));
-            ctx.request_repaint();
-        });
     }
 
     // ---- weather -------------------------------------------------------
@@ -966,27 +822,6 @@ impl ScreenTab {
                 }
                 if std::mem::take(&mut self.refetch_weather) {
                     self.start_weather(ctx, false);
-                }
-            }
-        }
-        if let Some(rx) = &self.price_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.price_rx = None;
-                self.dirty = true;
-                let push = std::mem::take(&mut self.push_after_price);
-                match res {
-                    Ok(p) => {
-                        self.price = PriceState::Ok(p);
-                        if push && self.mode == Mode::Price {
-                            self.push_widget(send);
-                        }
-                    }
-                    Err(e) => {
-                        self.price = PriceState::Err(e.clone());
-                        if push {
-                            self.status = Status::Error(e);
-                        }
-                    }
                 }
             }
         }
@@ -1057,7 +892,6 @@ impl ScreenTab {
         let detail = match self.mode {
             Mode::Text => self.text.lines().next().unwrap_or("").to_owned(),
             Mode::Weather => self.location.trim().to_owned(),
-            Mode::Price => self.x.coin.trim().to_owned(),
             Mode::Picture => self
                 .picture
                 .as_ref()
@@ -1073,12 +907,8 @@ impl ScreenTab {
     }
 
     /// What it takes to show or select this again.
-    fn saved(&self, preset: bool) -> Saved {
-        let mut v: serde_json::Value =
-            serde_json::from_str(&self.settings_json()).unwrap_or_default();
-        if preset {
-            v["timer_started"] = serde_json::Value::Null;
-        }
+    fn saved(&self) -> Saved {
+        let v: serde_json::Value = serde_json::from_str(&self.settings_json()).unwrap_or_default();
         Saved {
             settings: v.to_string(),
             picture: self
@@ -1113,10 +943,6 @@ impl ScreenTab {
             return;
         };
         self.apply_saved(ctx, &item.saved, true);
-        // A timer counts from now, not from when it was first sent.
-        if self.x.timer_started.is_some() {
-            self.x.timer_started = Some(live::now_unix());
-        }
         if item.saved.picture.is_none() {
             self.show_on_keyboard(ctx, send);
         }
@@ -1135,7 +961,7 @@ impl ScreenTab {
                 );
                 let ok = !self.preset_name.trim().is_empty();
                 if theme::secondary(ui, "Save", ok).clicked() {
-                    let saved = self.saved(true);
+                    let saved = self.saved();
                     self.presets.put(&self.preset_name, saved);
                     self.preset_name.clear();
                 }
@@ -1249,7 +1075,7 @@ impl ScreenTab {
             return;
         };
         let thumb = f.rgba[thumb * W_BYTES..(thumb + 1) * W_BYTES].to_vec();
-        self.pending_history = Some((self.title(), self.saved(false), thumb));
+        self.pending_history = Some((self.title(), self.saved(), thumb));
         self.sending = Some((0, 0));
         self.status = Status::None;
         send(Cmd::Upload {
@@ -1263,7 +1089,7 @@ impl ScreenTab {
         let rgba = p.all_frames();
         let delays = p.delays.clone();
         let first = rgba[..W_BYTES].to_vec();
-        self.pending_history = Some((self.title(), self.saved(false), first));
+        self.pending_history = Some((self.title(), self.saved(), first));
         self.sending = Some((0, 0));
         self.status = Status::None;
         send(Cmd::Upload {
@@ -1278,7 +1104,6 @@ impl ScreenTab {
         self.keeping = None;
         match self.mode {
             Mode::Picture => self.push_picture(send),
-            Mode::Price => self.start_price(ctx, true),
             Mode::Weather => {
                 self.start_weather(ctx, true);
                 if self.weather_busy {
@@ -1290,7 +1115,7 @@ impl ScreenTab {
     }
 
     fn busy(&self) -> bool {
-        self.sending.is_some() || self.push_after_weather || self.push_after_price
+        self.sending.is_some() || self.push_after_weather
     }
 
     /// Called every frame, on every tab. The updates themselves run on the
@@ -1341,19 +1166,14 @@ impl ScreenTab {
         self.advance_animation(&ctx);
         self.update_preview(&ctx);
 
-        theme::page_header(
-            ui,
-            "Screen",
-            "Choose what the small screen on the keyboard shows.",
-            |_| {},
-        );
+        theme::page_header(ui, "Screen", "", |_| {});
         ui.add_space(14.0);
 
         let top = ui.cursor().min.y;
         let left_x = ui.cursor().min.x;
         let right = ui
             .horizontal_top(|ui| {
-                ui.add_space(LEFT_COL);
+                ui.add_space(left_col(ctx.pixels_per_point()));
                 ui.vertical(|ui| self.controls(ui, &ctx)).response
             })
             .inner;
@@ -1439,7 +1259,21 @@ impl ScreenTab {
             _ => self.render().map(|c| c.rgba),
         };
         let rgba = rgba.unwrap_or_else(|| [0u8, 0, 0, 255].repeat(SCREEN_WIDTH * SCREEN_HEIGHT));
-        let img = ColorImage::from_rgba_unmultiplied([SCREEN_WIDTH, SCREEN_HEIGHT], &rgba);
+        // The screen is only 135x240, so smooth it up for the preview.
+        let img = match image::RgbaImage::from_raw(SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32, rgba)
+        {
+            Some(small) => {
+                let big = image::imageops::resize(
+                    &small,
+                    SCREEN_WIDTH as u32 * PREVIEW_SUPERSAMPLE,
+                    SCREEN_HEIGHT as u32 * PREVIEW_SUPERSAMPLE,
+                    image::imageops::FilterType::Lanczos3,
+                );
+                let size = [big.width() as usize, big.height() as usize];
+                ColorImage::from_rgba_unmultiplied(size, big.as_raw())
+            }
+            None => return,
+        };
         match &mut self.tex {
             Some(t) => t.set(img, TextureOptions::LINEAR),
             None => {
@@ -1458,11 +1292,12 @@ impl ScreenTab {
         ctx: &Context,
         send: &dyn Fn(Cmd),
     ) {
-        let screen = vec2(SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32) * PREVIEW_SCALE;
+        let ppp = ctx.pixels_per_point();
+        let screen = preview_size(ppp);
         let bezel = screen + Vec2Ext::pad(BEZEL_PAD);
         let caption_w = bezel.x;
         let caption = ui.painter().layout(
-            "Preview. The keyboard only changes when you press the button below.".into(),
+            "Preview".into(),
             FontId::proportional(13.0),
             MUTED,
             caption_w,
@@ -1472,7 +1307,10 @@ impl ScreenTab {
         let view_top = ui.clip_rect().min.y + 6.0;
         let y = (view_top - col_top).clamp(0.0, room) + col_top;
         let outer = Rect::from_min_size(pos2(x, y), bezel);
-        let inner = Rect::from_min_size(outer.min + vec2(BEZEL_PAD, BEZEL_PAD), screen);
+        // Start on a whole physical pixel so no source pixel is smeared.
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let at = outer.min + vec2(BEZEL_PAD, BEZEL_PAD);
+        let inner = Rect::from_min_size(pos2(snap(at.x), snap(at.y)), screen);
         let p = ui.painter();
         p.rect_filled(outer, CornerRadius::same(8), BEZEL);
         p.rect_filled(inner, 0.0, Color32::BLACK);
@@ -1511,19 +1349,13 @@ impl ScreenTab {
         theme::panel(ui, |ui| {
             theme::heading(ui, "What to show");
             ui.add_space(4.0);
-            for (i, (group, modes)) in MODE_GROUPS.iter().enumerate() {
-                if i > 0 {
-                    ui.add_space(6.0);
-                }
-                ui.label(RichText::new(*group).color(MUTED));
-                ui.horizontal_wrapped(|ui| {
-                    for m in modes.iter().copied() {
-                        if theme::tile(ui, m.name(), self.mode == m, 130.0).clicked() {
-                            self.choose_mode(ctx, m);
-                        }
+            ui.horizontal_wrapped(|ui| {
+                for m in MODES {
+                    if theme::tile(ui, m.name(), self.mode == m, 130.0).clicked() {
+                        self.choose_mode(ctx, m);
                     }
-                });
-            }
+                }
+            });
         });
         ui.add_space(14.0);
         self.presets_section(ui, ctx);
@@ -1533,11 +1365,8 @@ impl ScreenTab {
             Mode::Weather => self.weather_section(ui, ctx),
             Mode::Picture => self.picture_section(ui, ctx),
             Mode::Clock => self.clock_section(ui),
-            Mode::Timer => self.timer_section(ui),
             Mode::Calendar => self.path_section(ui, "Calendar", "Path to an .ics file", true),
             Mode::Mail => self.path_section(ui, "Mail", "Path to a Maildir, e.g. ~/Mail", false),
-            Mode::Price => self.price_section(ui, ctx),
-            Mode::Load | Mode::Temps | Mode::Network | Mode::Workspace | Mode::Playing => {}
         }
         if self.mode != Mode::Picture {
             self.colours_section(ui);
@@ -1562,83 +1391,6 @@ impl ScreenTab {
             );
             if r.changed() {
                 self.dirty = true;
-            }
-        });
-        ui.add_space(14.0);
-    }
-
-    fn timer_section(&mut self, ui: &mut Ui) {
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "Timer");
-            ui.add_space(4.0);
-            let before = (self.x.timer_kind, self.x.timer_minutes);
-            theme::segmented(
-                ui,
-                "",
-                &mut self.x.timer_kind,
-                &[
-                    (info::TimerKind::Countdown, "Countdown"),
-                    (info::TimerKind::Pomodoro, "Pomodoro"),
-                ],
-            );
-            if self.x.timer_kind == info::TimerKind::Countdown {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Minutes").color(MUTED));
-                    ui.add(egui::DragValue::new(&mut self.x.timer_minutes).range(1..=600));
-                });
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if theme::secondary(ui, "Start", true).clicked() {
-                    self.x.timer_started = Some(live::now_unix());
-                    self.dirty = true;
-                }
-                if theme::secondary(ui, "Reset", self.x.timer_started.is_some()).clicked() {
-                    self.x.timer_started = None;
-                    self.dirty = true;
-                }
-            });
-            if before != (self.x.timer_kind, self.x.timer_minutes) {
-                self.dirty = true;
-            }
-        });
-        ui.add_space(14.0);
-    }
-
-    fn price_section(&mut self, ui: &mut Ui, ctx: &Context) {
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "Crypto price");
-            ui.label(RichText::new("From CoinGecko. Use the coin id, e.g. bitcoin.").color(MUTED));
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.x.coin)
-                        .hint_text("bitcoin")
-                        .desired_width(200.0),
-                );
-                if r.lost_focus() {
-                    self.start_price(ctx, false);
-                }
-            });
-            ui.add_space(6.0);
-            let before = self.x.currency.clone();
-            let mut cur = ["USD", "EUR", "SEK"]
-                .iter()
-                .position(|c| *c == before)
-                .unwrap_or(0);
-            theme::segmented(
-                ui,
-                "Currency",
-                &mut cur,
-                &[(0, "USD"), (1, "EUR"), (2, "SEK")],
-            );
-            self.x.currency = ["USD", "EUR", "SEK"][cur].to_owned();
-            if self.x.currency != before {
-                self.start_price(ctx, false);
-            }
-            if let PriceState::Err(e) = &self.price {
-                theme::note(ui, false, e);
             }
         });
         ui.add_space(14.0);
@@ -1917,10 +1669,7 @@ impl ScreenTab {
 
     /// Modes whose animated theme can go to the keyboard as frames.
     fn mode_can_animate(&self) -> bool {
-        matches!(
-            self.mode,
-            Mode::Clock | Mode::Text | Mode::Weather | Mode::Price
-        )
+        matches!(self.mode, Mode::Clock | Mode::Text | Mode::Weather)
     }
 
     fn colours_section(&mut self, ui: &mut Ui) {
@@ -2086,7 +1835,6 @@ impl ScreenTab {
             Mode::Weather => !self.location.trim().is_empty(),
             Mode::Calendar => !self.x.calendar.trim().is_empty(),
             Mode::Mail => !self.x.mail.trim().is_empty(),
-            Mode::Price => !self.x.coin.trim().is_empty(),
             _ => true,
         };
         if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
@@ -2102,7 +1850,7 @@ impl ScreenTab {
                 self.keeping = job;
                 self.status = Status::None;
                 if let Some(c) = self.render() {
-                    self.pending_history = Some((self.title(), self.saved(false), c.rgba));
+                    self.pending_history = Some((self.title(), self.saved(), c.rgba));
                 }
             }
             if running {
@@ -2137,8 +1885,6 @@ impl ScreenTab {
                 .checked_div(total)
                 .map_or(String::new(), |p| format!(" {p}%"));
             theme::note(ui, true, &format!("Sending…{pct}"));
-        } else if self.push_after_price {
-            theme::note(ui, true, "Getting the price…");
         } else if self.push_after_weather {
             theme::note(ui, true, "Getting the weather…");
         } else if self.picture_rx.is_some() {
@@ -2199,20 +1945,16 @@ mod tests {
                 x: Extra {
                     calendar: "~/cal.ics".into(),
                     mail: "~/Mail".into(),
-                    coin: "ethereum".into(),
-                    currency: "SEK".into(),
-                    timer_kind: info::TimerKind::Pomodoro,
-                    timer_minutes: 50,
-                    timer_started: Some(1_800_000_000),
                 },
                 ..job()
             };
             assert_eq!(Job::from_json(&j.to_json()), Some(j));
         }
-        assert_eq!(
-            Job::from_json(&format!(r#"{{"mode":"nope","theme":"{}"}}"#, THEMES[0].id)),
-            None
-        );
+        // A removed or unknown mode falls back to the clock.
+        for id in ["nope", "workspace", "timer", "price"] {
+            let old = Job::from_json(&format!(r#"{{"mode":"{id}","theme":"{}"}}"#, THEMES[0].id));
+            assert_eq!(old.map(|j| j.mode), Some(JobMode::Clock));
+        }
     }
 
     #[test]
@@ -2260,7 +2002,7 @@ mod tests {
         let ctx = Context::default();
         let dir = std::env::temp_dir().join(format!("nd75-tab-{}", std::process::id()));
         let mut a = ScreenTab::with_dir(dir.clone());
-        a.mode = Mode::Timer;
+        a.mode = Mode::Calendar;
         a.theme = 5;
         a.inverted = true;
         a.use_custom = true;
@@ -2275,12 +2017,10 @@ mod tests {
         a.page = WeatherPage::Forecast;
         a.unit = Unit::F;
         a.x.calendar = "~/c.ics".into();
-        a.x.coin = "solana".into();
-        a.x.timer_kind = info::TimerKind::Pomodoro;
         let json = a.settings_json();
         let mut b = ScreenTab::with_dir(dir.clone());
         b.restore(&ctx, &json);
-        assert!(b.mode == Mode::Timer);
+        assert!(b.mode == Mode::Calendar);
         assert_eq!((b.theme, b.inverted, b.use_custom), (5, true, true));
         assert_eq!(b.custom, a.custom);
         assert_eq!(b.text, "HI THERE");
@@ -2289,13 +2029,13 @@ mod tests {
         assert_eq!(b.x, a.x);
         assert_eq!(b.settings_json(), json);
         // Text and picture modes come back too; junk changes nothing.
-        for m in [Mode::Text, Mode::Picture, Mode::Clock, Mode::Load] {
+        for m in [Mode::Text, Mode::Picture, Mode::Clock, Mode::Mail] {
             a.mode = m;
             b.restore(&ctx, &a.settings_json());
             assert!(b.mode == m);
         }
         b.restore(&ctx, "not json");
-        assert!(b.mode == Mode::Load);
+        assert!(b.mode == Mode::Mail);
     }
 
     #[test]
@@ -2344,21 +2084,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nd75-tab-pre-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut a = ScreenTab::with_dir(dir.clone());
-        a.mode = Mode::Timer;
+        a.mode = Mode::Calendar;
         a.theme = 4;
-        a.x.timer_minutes = 50;
-        a.x.timer_started = Some(5);
-        let saved = a.saved(true);
+        a.x.calendar = "~/c.ics".into();
+        let saved = a.saved();
         a.presets.put("Focus", saved);
         a.mode = Mode::Clock;
         a.theme = 0;
-        a.x.timer_minutes = 25;
+        a.x.calendar.clear();
         let preset = a.presets.items[0].saved.clone();
         a.apply_saved(&ctx, &preset, false);
-        assert!(a.mode == Mode::Timer);
-        assert_eq!((a.theme, a.x.timer_minutes), (4, 50));
-        // A preset never carries a running timer.
-        assert_eq!(a.x.timer_started, None);
+        assert!(a.mode == Mode::Calendar);
+        assert_eq!((a.theme, a.x.calendar.as_str()), (4, "~/c.ics"));
         let b = ScreenTab::with_dir(dir.clone());
         assert_eq!(b.presets.items[0].name, "Focus");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2410,7 +2147,7 @@ mod tests {
             scroll: Scroll::Up,
         };
         a.animate_send = true;
-        let saved = a.saved(true);
+        let saved = a.saved();
         let mut b = ScreenTab::with_dir(dir);
         b.restore(&ctx, &saved.settings);
         assert_eq!(b.text, "ONE\nTWO");
@@ -2463,9 +2200,9 @@ mod tests {
         a.use_custom = false;
         a.theme = 0;
         assert_eq!(a.frames().unwrap().0.delays, [0]);
-        // Modes with live data stay single pictures.
+        // Modes with local data stay single pictures.
         a.theme = animated_theme();
-        a.mode = Mode::Load;
+        a.mode = Mode::Mail;
         assert_eq!(a.frames().unwrap().0.delays, [0]);
     }
 

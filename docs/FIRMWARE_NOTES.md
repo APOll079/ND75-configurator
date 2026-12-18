@@ -147,8 +147,9 @@ All five reads ACKed and returned the expected packet counts.
 * LED slot table at `0x1511c`: 83 slots, `[slot,R,G,B]` pages via 0x22/0x23.
   Slot 107 (the ISO `#` key in the official layout) has no LED entry; slot
   67 does and no ISO key claims it, so the app maps `#` to slot 67 as a
-  guess. Slots 95, 96, 110, 111 have LEDs but no key in either layout and
-  are preserved, unedited, on write.
+  guess. Slot 111 is the ISO `<` key's LED (LED 85, between Left Shift
+  and Z; the app colours it). Slot 110 (LED 75) probably belongs to `#`, not 67
+  (untested). Slots 95, 96, 110 are preserved, unedited, on write.
 * LED brightness: output stage `0xb164` multiplies every LED by a level
   from the table at `0x151ac` (`00 30 60 90 c0 ff ff ff`), indexed
   unclamped by settings-page byte `[9]`. `[9]=0` is dark in every mode,

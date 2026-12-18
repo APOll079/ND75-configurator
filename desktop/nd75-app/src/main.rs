@@ -12,6 +12,7 @@ mod keyboard;
 mod keymap;
 mod light_preview;
 mod lighting;
+mod lighting_tools;
 mod macros;
 mod paths;
 mod screen;
@@ -25,7 +26,7 @@ use std::sync::mpsc::Receiver;
 use eframe::egui::{self, RichText, Sense, Stroke, Vec2};
 use nd75_data::layout::{layout, LayoutDef, Variant};
 use nd75_data::legends::LegendSet;
-use theme::{medium, semibold, MUTED, TEXT, TEXT_2};
+use theme::{medium, semibold, MUTED, TEXT_2};
 use worker::{Cmd, Event, Worker};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +161,13 @@ impl App {
                 Event::Flags { wrote, result } => self.settings.on_flags(wrote, result),
                 Event::PerKey(r) => self.lighting.on_perkey(r),
                 Event::Rgb(r) => self.lighting.on_rgb(r),
+                Event::Lost => {
+                    self.battery = None;
+                    self.conn = Conn::Failed(
+                        "Keyboard unplugged. It reconnects when you plug it back in.".into(),
+                    );
+                    self.screen.forget_kept();
+                }
                 Event::Disconnected => {
                     self.battery = None;
                     self.conn = Conn::Disconnected;
@@ -206,19 +214,19 @@ impl App {
                 Variant::Iso => "ISO",
                 Variant::Ansi => "ANSI",
             };
-            ui.label(RichText::new(name).color(dim));
+            ui.label(RichText::new(name).font(semibold(15.0)).color(light));
             if let Conn::Connected { firmware, fake } = &self.conn {
                 let t = if *fake {
                     format!("Pretend keyboard \u{b7} firmware {firmware}")
                 } else {
                     format!("Connected by USB \u{b7} firmware {firmware}")
                 };
-                ui.label(RichText::new(t).color(dim).size(13.5));
+                ui.label(RichText::new(t).font(semibold(15.0)).color(light));
                 if let Some(b) = self.battery {
                     ui.label(
                         RichText::new(format!("Battery {b}/5"))
-                            .color(dim)
-                            .size(13.5),
+                            .font(semibold(15.0))
+                            .color(light),
                     );
                 }
             }
@@ -281,15 +289,15 @@ impl App {
                     ui.allocate_exact_size(Vec2::new(g.size().x + 32.0, 36.0), Sense::click());
                 let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let cr = egui::CornerRadius {
-                    nw: 6,
-                    ne: 6,
+                    nw: 8,
+                    ne: 8,
                     sw: 0,
                     se: 0,
                 };
                 let p = ui.painter();
                 let color = if on {
                     p.rect_filled(rect, cr, theme::BG);
-                    TEXT
+                    theme::ACCENT
                 } else if r.hovered() {
                     p.rect_filled(rect, cr, HEADER_HOVER);
                     light
@@ -338,8 +346,8 @@ impl App {
                 ui.label(RichText::new("Not found?").font(medium(16.0)));
                 ui.add_space(4.0);
                 for t in [
-                    "Bluetooth and 2.4 GHz don't work for this; it needs the cable and USB mode (Fn+T).",
-                    "Close the official configurator or a browser tab using the keyboard.",
+                    "Needs the cable and USB mode (Fn+T).",
+                    "Close the official configurator.",
                 ] {
                     ui.label(RichText::new(t).color(TEXT_2));
                 }
@@ -347,9 +355,9 @@ impl App {
                     let rule_installed = udev_install::rule_installed();
                     ui.label(
                         RichText::new(if rule_installed {
-                            "Your user needs access to the keyboard. The udev rule below is already installed; unplug and replug the keyboard."
+                            "The udev rule is installed. Unplug and replug the keyboard."
                         } else {
-                            "Your user needs access to the keyboard. Add this udev rule, then unplug and replug:"
+                            "Add this udev rule, then unplug and replug:"
                         })
                         .color(TEXT_2),
                     );
@@ -383,19 +391,19 @@ impl App {
                         ui.add_space(2.0);
                     }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Or save it yourself as /etc/udev/rules.d/70-nd75.rules, then run sudo udevadm control --reload.").color(MUTED).size(13.5));
+                        ui.label(RichText::new("Or save it as /etc/udev/rules.d/70-nd75.rules and run sudo udevadm control --reload.").color(MUTED).size(13.5));
                         if theme::link(ui, "Copy rule").clicked() {
                             ui.ctx().copy_text(rule.to_owned());
                         }
                     });
                 } else if cfg!(target_os = "macos") {
                     ui.label(
-                        RichText::new("If macOS blocks the keyboard, allow this app under System Settings → Privacy & Security → Input Monitoring.")
+                        RichText::new("If macOS blocks it, allow this app under Privacy & Security → Input Monitoring.")
                             .color(TEXT_2),
                     );
                 } else {
                     ui.label(
-                        RichText::new("On Windows no extra driver or permission should be needed.")
+                        RichText::new("No driver needed on Windows.")
                             .color(TEXT_2),
                     );
                 }
@@ -465,36 +473,51 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
+                    .scroll_source(
+                        egui::scroll_area::ScrollSource::SCROLL_BAR
+                            | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+                    )
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_max_width(1180.0);
-                        if !connected {
-                            self.connect_screen(ui);
-                            return;
-                        }
-                        self.keymap.macros = self.macros.summary();
-                        let send = |c: Cmd| self.worker.send(c);
-                        match self.tab {
-                            Tab::Keymap => self.keymap.ui(ui, &self.layout, self.legends, &send),
-                            Tab::Lighting => {
-                                self.lighting.ui(ui, &self.layout, self.legends, &send)
-                            }
-                            Tab::Macros => self.macros.ui(ui, self.legends, &send),
-                            Tab::Screen => self.screen.ui(ui, &send),
-                            Tab::Settings => {
-                                let before = self.variant;
-                                self.settings.ui(
-                                    ui,
-                                    &mut self.variant,
-                                    &mut self.legends,
-                                    &mut self.case,
-                                    &send,
-                                );
-                                if self.variant != before {
-                                    self.layout = layout(self.variant);
+                        // Centre the page column when the window is wider.
+                        let pad = ((ui.available_width() - 1180.0) / 2.0).max(0.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(pad);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.set_max_width(1180.0);
+                                if !connected {
+                                    self.connect_screen(ui);
+                                    return;
                                 }
-                            }
-                        }
+                                self.keymap.macros = self.macros.summary();
+                                let send = |c: Cmd| self.worker.send(c);
+                                match self.tab {
+                                    Tab::Keymap => {
+                                        self.keymap.ui(ui, &self.layout, self.legends, &send)
+                                    }
+                                    Tab::Lighting => {
+                                        self.lighting.ui(ui, &self.layout, self.legends, &send)
+                                    }
+                                    Tab::Macros => self.macros.ui(ui, self.legends, &send),
+                                    Tab::Screen => self.screen.ui(ui, &send),
+                                    Tab::Settings => {
+                                        let before = self.variant;
+                                        self.settings.ui(
+                                            ui,
+                                            &mut self.variant,
+                                            &mut self.legends,
+                                            &mut self.case,
+                                            &send,
+                                        );
+                                        if self.variant != before {
+                                            self.layout = layout(self.variant);
+                                        }
+                                    }
+                                }
+                            });
+                        });
                     });
             });
     }

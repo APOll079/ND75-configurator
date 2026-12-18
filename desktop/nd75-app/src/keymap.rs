@@ -287,7 +287,7 @@ impl KeymapTab {
                     .unwrap_or_default();
                 self.write = if !mismatch.is_empty() {
                     WriteStatus::Error(format!(
-                        "Written, but the keyboard reads back differently at slot(s) {}. The view now shows what the keyboard has.",
+                        "Written, but slot(s) {} read back differently. Showing what the keyboard has.",
                         mismatch.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")
                     ))
                 } else {
@@ -308,7 +308,7 @@ impl KeymapTab {
                             self.key_name(layout, legends, patches[1].0)
                         ),
                         Pending::Reset { patches } => format!(
-                            "Base layer reset: {} key{} back to stock. Checked by reading it back.",
+                            "Base layer reset: {} key{} back to stock.",
                             patches.len(),
                             if patches.len() == 1 { "" } else { "s" }
                         ),
@@ -402,8 +402,7 @@ impl KeymapTab {
         let patches = reset_patches(layout, &r.raw_base);
         self.config_note = None;
         if patches.is_empty() {
-            self.write =
-                WriteStatus::Ok("Every base-layer key is already stock. Nothing to reset.".into());
+            self.write = WriteStatus::Ok("Nothing to reset.".into());
             self.undo = None;
         } else {
             self.picker = None;
@@ -543,43 +542,38 @@ impl KeymapTab {
                 });
             }
         }
-        theme::page_header(
-            ui,
-            "Keymap",
-            "Click a key to change it. Drag one onto another to swap.",
-            |ui| {
-                if ok && theme::secondary(ui, "Reset base layer", !self.busy()).clicked() {
-                    do_reset = true;
-                }
-                if ok
-                    && theme::secondary(ui, "Load config", !self.busy() && self.file_rx.is_none())
-                        .clicked()
-                {
-                    do_load = true;
-                }
-                if ok
-                    && theme::secondary(
-                        ui,
-                        "Import official profile",
-                        !self.busy() && self.file_rx.is_none(),
-                    )
+        theme::page_header(ui, "Keymap", "", |ui| {
+            if ok && theme::secondary(ui, "Reset base layer", !self.busy()).clicked() {
+                do_reset = true;
+            }
+            if ok
+                && theme::secondary(ui, "Load config", !self.busy() && self.file_rx.is_none())
                     .clicked()
-                {
-                    do_official = true;
-                }
-                if ok && theme::secondary(ui, "Save config", true).clicked() {
-                    do_save = true;
-                }
-                let label = if ok {
-                    "Read again"
-                } else {
-                    "Read from keyboard"
-                };
-                if theme::secondary(ui, label, !self.busy()).clicked() {
-                    do_read = true;
-                }
-            },
-        );
+            {
+                do_load = true;
+            }
+            if ok
+                && theme::secondary(
+                    ui,
+                    "Import official profile",
+                    !self.busy() && self.file_rx.is_none(),
+                )
+                .clicked()
+            {
+                do_official = true;
+            }
+            if ok && theme::secondary(ui, "Save config", true).clicked() {
+                do_save = true;
+            }
+            let label = if ok {
+                "Read again"
+            } else {
+                "Read from keyboard"
+            };
+            if theme::secondary(ui, label, !self.busy()).clicked() {
+                do_read = true;
+            }
+        });
         if do_read {
             self.start_read(send);
         }
@@ -709,21 +703,6 @@ impl KeymapTab {
             }
         }
 
-        for f in &layout.fixed_keys {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "The dashed {} {} key isn't in the official configurator's data (left Shift is 4.9, Z is 4.10), so it can't be read or changed here. The keyboard sends the standard ISO {}{} key for it.",
-                    f.label,
-                    f.sublabel.unwrap_or(""),
-                    f.label,
-                    f.sublabel.unwrap_or("")
-                ))
-                .color(MUTED)
-                .size(13.5),
-            );
-        }
-
         self.picker_ui(ui.ctx(), layout, legends);
         self.confirm_ui(ui.ctx(), layout, legends, send);
     }
@@ -804,10 +783,10 @@ impl KeymapTab {
             let disabled: Option<String> = if self.layer == Layer::Fn && is_fn_locked(k.slot) {
                 Some(match fn_default(k.slot) {
                     Some(d) => format!(
-                        "Fn + this key is {}, built into the keyboard's firmware and tied to this position. Writing a key here has no effect, so it can't be changed. The base layer can still be changed.",
+                        "Fn + this key is {}, built into the keyboard and can't be changed. The base layer can.",
                         d.name
                     ),
-                    None => "Built into the keyboard's firmware on the Fn layer. The base layer can still be changed.".into(),
+                    None => "Built into the keyboard and can't be changed. The base layer can.".into(),
                 })
             } else if read.is_none() {
                 Some("Read from the keyboard first.".into())
@@ -1121,7 +1100,7 @@ impl KeymapTab {
                         });
                     }
                     ui.add_space(4.0);
-                    ui.label(RichText::new("There's no Undo for a load. Save the current config first if you might want it back.").color(MUTED).size(13.5));
+                    ui.label(RichText::new("No undo. Save the current config first.").color(MUTED).size(13.5));
                 } else if let Some(patches) = match &p {
                     Pending::Reset { patches } | Pending::Swap { patches, .. } => Some(patches),
                     _ => None,
@@ -1186,10 +1165,12 @@ impl KeymapTab {
                 }
                 ui.add_space(12.0);
                 let how = match p {
-                    Pending::Change { .. } => "The layer is read again first; if it changed since your last read, nothing is written. Only these 4 bytes change, and the result is read back to check. No firmware is flashed.",
-                    _ => "The layer is read again first; if it changed since your last read, nothing is written. The result is read back to check. No firmware is flashed.",
+                    Pending::Change { .. } => "Only these 4 bytes change.",
+                    _ => "",
                 };
-                ui.label(RichText::new(how).color(MUTED).size(13.5));
+                if !how.is_empty() {
+                    ui.label(RichText::new(how).color(MUTED).size(13.5));
+                }
                 match &self.write {
                     WriteStatus::Busy(step) => {
                         ui.add_space(6.0);

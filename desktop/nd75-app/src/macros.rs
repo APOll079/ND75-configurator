@@ -136,22 +136,17 @@ impl MacrosTab {
         }
 
         let mut open_confirm = false;
-        theme::page_header(
-            ui,
-            "Macros",
-            "Record a few key presses, write them to the keyboard, then put a macro on a key in Keymap.",
-            |ui| {
-                let can = !self.sending && self.recording.is_none();
-                if theme::primary(ui, "Write to keyboard", can).clicked() {
-                    open_confirm = true;
-                }
-                if theme::secondary(ui, "Read from keyboard", can && !self.reading).clicked() {
-                    self.reading = true;
-                    self.read_note = None;
-                    send(Cmd::ReadMacros);
-                }
-            },
-        );
+        theme::page_header(ui, "Macros", "", |ui| {
+            let can = !self.sending && self.recording.is_none();
+            if theme::primary(ui, "Write to keyboard", can).clicked() {
+                open_confirm = true;
+            }
+            if theme::secondary(ui, "Read from keyboard", can && !self.reading).clicked() {
+                self.reading = true;
+                self.read_note = None;
+                send(Cmd::ReadMacros);
+            }
+        });
         if open_confirm {
             self.status = None;
             self.confirm = true;
@@ -164,16 +159,8 @@ impl MacrosTab {
                 .collect::<Vec<_>>()
         });
         match &self.status {
-            Some(Ok(())) if !behind => theme::note(
-                ui,
-                true,
-                "Written. Every macro on the keyboard is now the list below.",
-            ),
-            Some(Ok(())) => theme::note(
-                ui,
-                true,
-                "Changed since the last write. Write again to update the keyboard.",
-            ),
+            Some(Ok(())) if !behind => theme::note(ui, true, "Saved to the keyboard."),
+            Some(Ok(())) => theme::note(ui, true, "Not written yet."),
             Some(Err(e)) => theme::note(ui, false, &format!("Couldn't write: {e}")),
             None => {}
         }
@@ -312,7 +299,7 @@ impl MacrosTab {
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new("A key plays a macro by its number, so deleting or adding one above moves the ones after it.")
+                RichText::new("Keys use macro numbers, so deleting one shifts the rest.")
                     .color(MUTED)
                     .size(13.0),
             );
@@ -413,7 +400,7 @@ impl MacrosTab {
                 .color(theme::ACCENT),
             );
         } else if m.steps.is_empty() {
-            ui.label(RichText::new("Click Record, then type. Each press and release is a step, with the time between them.").color(MUTED));
+            ui.label(RichText::new("Click Record, then type.").color(MUTED));
             return;
         }
         ui.add_space(8.0);
@@ -501,7 +488,7 @@ impl MacrosTab {
         let ups = m.steps.len() - downs;
         if !recording && downs != ups {
             ui.add_space(6.0);
-            theme::note(ui, false, "Some keys are pressed but not released (or the other way round). A key left down stays held after the macro.");
+            theme::note(ui, false, "Some keys are pressed but never released.");
         }
     }
 
@@ -528,9 +515,11 @@ impl MacrosTab {
         }
         ui.add_space(6.0);
         ui.label(
-            RichText::new("The run mode is stored on the key, not in the macro. After changing it, pick the macro for the key again in Keymap.")
-                .color(MUTED)
-                .size(13.0),
+            RichText::new(
+                "After changing the run mode, pick the macro for the key again in Keymap.",
+            )
+            .color(MUTED)
+            .size(13.0),
         );
     }
 
@@ -556,14 +545,18 @@ impl MacrosTab {
                     .color(TEXT_2),
                 );
                 ui.label(
-                    RichText::new("The keyboard can't send its macros back, so ones made elsewhere (for example in the official configurator) will be gone. Key assignments and the keymap aren't changed. No firmware is flashed.")
+                    RichText::new("Macros made elsewhere will be gone.")
                         .color(MUTED)
                         .size(13.5),
                 );
                 ui.add_space(8.0);
                 match &packets {
                     Ok(p) => {
-                        ui.label(RichText::new(format!("{} packets of 64 bytes.", p.len())).color(MUTED).size(13.5));
+                        ui.label(
+                            RichText::new(format!("{} packets of 64 bytes.", p.len()))
+                                .color(MUTED)
+                                .size(13.5),
+                        );
                     }
                     Err(e) => theme::note(ui, false, &format!("Can't write: {e}.")),
                 }

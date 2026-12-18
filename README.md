@@ -7,7 +7,7 @@ An app for configuring the Chilkey ND75 (ISO and ANSI) over USB. Built for Linux
 | Keymap | Remap keys on the base and Fn layers (search, drag to swap), undo, reset the base layer, save and load configs, import a profile from the official configurator |
 | Lighting | 19 effects, single colour or rainbow, brightness, speed, direction, per-key colours. Shows what the keyboard is set to when you connect |
 | Macros | Record, type text, edit and assign macros; read them back from the keyboard |
-| Screen | Show a clock, text (scrolling too), weather, picture/gif, or system info (CPU, RAM, temperatures, network and more) on the keyboard's screen |
+| Screen | Show a clock, text (scrolling too), weather, picture/gif, next calendar event or unread mail on the keyboard's screen |
 | Settings | Clock, sleep, key debounce, layout, key labels, case colour |
 
 ## Install
@@ -30,7 +30,7 @@ sudo cp 70-nd75.rules /etc/udev/rules.d/ && sudo udevadm control --reload
 
 Replug the keyboard, then switch it to USB mode with Fn+T.
 
-Windows and macOS: build with `cargo run --release` the same way, no rule needed. They compile and pass the tests, but haven't been tried on real machines. Some screen widgets (now playing, workspace) are Linux only there.
+Windows and macOS: build with `cargo run --release` the same way, no rule needed. They compile and pass the tests, but haven't been tried on real machines.
 
 To add it to your app launcher, from `desktop/`:
 

@@ -28,6 +28,8 @@ pub struct FixedKey {
     pub width: u16,
     pub usage: Option<u8>,
     pub note: &'static str,
+    /// Per-key LED slot (not a keymap slot), if the key has an LED.
+    pub led: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +306,8 @@ pub const HID_NON_US_HASH: u8 = 0x32;
 pub const HID_NON_US_BACKSLASH: u8 = 0x64;
 /// Slot of the ISO key between ' and Enter (page 6, pageNumber 11).
 pub const ISO_HASH_SLOT: usize = 6 * 16 + 11;
+/// Per-key slot of the ISO `<` key's LED (LED 85, between Left Shift and Z).
+pub const ISO_LESS_LED: usize = 7 * 16 - 1;
 /// Slot of the ANSI backslash (page 4, pageNumber 3), absent on ISO.
 pub const ANSI_BACKSLASH_SLOT: usize = 4 * 16 + 3;
 
@@ -323,8 +327,9 @@ pub fn layout(v: Variant) -> LayoutDef {
             col: 5,
             width: U,
             usage: Some(HID_NON_US_BACKSLASH),
-            note: "No key index in the official configurator data (left Shift is 4.9, Z is 4.10). \
-                   The firmware sends KEY_102ND (HID 0x64) for it; it cannot be read or remapped here.",
+            note: "This key can't be changed, because Chilkey sold an ISO keyboard and built \
+                   software with no entry for its ISO key. Total garbage, Chilkey.",
+            led: Some(ISO_LESS_LED),
         }]
     } else {
         Vec::new()

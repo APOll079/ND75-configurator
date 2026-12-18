@@ -72,6 +72,16 @@ fn pick<'a>(infos: &[&'a DeviceInfo], page: u16, usage: u16) -> Option<&'a Devic
         .or_else(|| infos.iter().copied().find(|d| d.usage_page() == page))
 }
 
+/// Whether an ND75 shows up on the USB bus right now.
+pub fn is_present() -> bool {
+    HidApi::new()
+        .map(|api| {
+            api.device_list()
+                .any(|d| d.vendor_id() == VENDOR_ID && d.product_id() == PRODUCT_ID)
+        })
+        .unwrap_or(false)
+}
+
 /// (control, screen if found).
 #[allow(clippy::type_complexity)]
 pub fn open_nd75() -> crate::Result<(Box<dyn Transport>, Option<Box<dyn Transport>>)> {

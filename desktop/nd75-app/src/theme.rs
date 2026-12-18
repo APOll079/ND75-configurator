@@ -7,15 +7,20 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-pub const BG: Color32 = Color32::from_rgb(0xf3, 0xf2, 0xee);
-pub const SURFACE: Color32 = Color32::from_rgb(0xfb, 0xfa, 0xf7);
-pub const LINE: Color32 = Color32::from_rgb(0xd8, 0xd4, 0xcb);
-pub const LINE_STRONG: Color32 = Color32::from_rgb(0xc4, 0xbf, 0xb4);
-pub const TEXT: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x19);
-pub const TEXT_2: Color32 = Color32::from_rgb(0x4a, 0x47, 0x41);
-pub const MUTED: Color32 = Color32::from_rgb(0x6f, 0x6b, 0x63);
-pub const FAINT: Color32 = Color32::from_rgb(0x9b, 0x96, 0x8c);
-pub const ACCENT: Color32 = Color32::from_rgb(0xc2, 0x41, 0x0c);
+pub const BG: Color32 = Color32::from_rgb(0xee, 0xf3, 0xf1);
+pub const SURFACE: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+pub const LINE: Color32 = Color32::from_rgb(0xd5, 0xe0, 0xdc);
+pub const LINE_STRONG: Color32 = Color32::from_rgb(0xb9, 0xcb, 0xc5);
+pub const TEXT: Color32 = Color32::from_rgb(0x17, 0x33, 0x2d);
+pub const TEXT_2: Color32 = Color32::from_rgb(0x34, 0x52, 0x4b);
+pub const MUTED: Color32 = Color32::from_rgb(0x5f, 0x7b, 0x74);
+pub const FAINT: Color32 = Color32::from_rgb(0x98, 0xae, 0xa8);
+/// The header's teal, used for the main button and the chosen item.
+pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0x8b, 0x77);
+/// Quiet fill for inactive tiles and the track behind a switch.
+pub const TRACK: Color32 = Color32::from_rgb(0xdb, 0xe7, 0xe3);
+pub const TILE: Color32 = Color32::from_rgb(0xf1, 0xf6, 0xf4);
+pub const HOVER: Color32 = Color32::from_rgb(0xe3, 0xed, 0xea);
 pub const DANGER: Color32 = Color32::from_rgb(0xb4, 0x23, 0x18);
 
 pub const SEMIBOLD: &str = "semibold";
@@ -88,25 +93,29 @@ pub fn install(ctx: &egui::Context) {
             (TextStyle::Monospace, FontId::monospace(13.5)),
         ]
         .into();
+        s.spacing.scroll.floating = false;
         s.spacing.item_spacing = Vec2::new(10.0, 8.0);
         s.spacing.button_padding = Vec2::new(14.0, 7.0);
         s.spacing.interact_size.y = 32.0;
         s.spacing.slider_width = 220.0;
         s.interaction.selectable_labels = false;
+        // Hover text comes up almost at once.
+        s.interaction.tooltip_delay = 0.05;
+        s.interaction.show_tooltips_only_when_still = false;
 
         let v = &mut s.visuals;
         *v = egui::Visuals::light();
         v.panel_fill = BG;
         v.window_fill = SURFACE;
         v.extreme_bg_color = SURFACE;
-        v.faint_bg_color = Color32::from_rgb(0xe9, 0xe7, 0xe1);
+        v.faint_bg_color = TILE;
         v.hyperlink_color = ACCENT;
-        v.selection.bg_fill = Color32::from_rgb(0xf6, 0xd8, 0xc6);
+        v.selection.bg_fill = Color32::from_rgb(0xbf, 0xe3, 0xdb);
         v.selection.stroke = Stroke::new(1.5_f32, ACCENT);
         v.slider_trailing_fill = true;
         v.handle_shape = egui::style::HandleShape::Circle;
         v.window_stroke = Stroke::new(1.0_f32, LINE);
-        v.window_corner_radius = CornerRadius::same(6);
+        v.window_corner_radius = CornerRadius::same(8);
         v.window_shadow = egui::Shadow {
             offset: [0, 8],
             blur: 24,
@@ -117,27 +126,19 @@ pub fn install(ctx: &egui::Context) {
         for (w, fill, stroke) in [
             (&mut v.widgets.noninteractive, BG, LINE),
             (&mut v.widgets.inactive, SURFACE, LINE_STRONG),
-            (
-                &mut v.widgets.hovered,
-                Color32::from_rgb(0xec, 0xe9, 0xe2),
-                MUTED,
-            ),
+            (&mut v.widgets.hovered, HOVER, MUTED),
             (
                 &mut v.widgets.active,
-                Color32::from_rgb(0xe2, 0xde, 0xd5),
+                Color32::from_rgb(0xd3, 0xe3, 0xde),
                 TEXT,
             ),
-            (
-                &mut v.widgets.open,
-                Color32::from_rgb(0xe9, 0xe7, 0xe1),
-                MUTED,
-            ),
+            (&mut v.widgets.open, TRACK, MUTED),
         ] {
             w.bg_fill = fill;
             w.weak_bg_fill = fill;
             w.bg_stroke = Stroke::new(1.0_f32, stroke);
             w.fg_stroke = Stroke::new(1.0_f32, TEXT);
-            w.corner_radius = CornerRadius::same(4);
+            w.corner_radius = CornerRadius::same(6);
             w.expansion = 0.0;
         }
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
@@ -146,15 +147,32 @@ pub fn install(ctx: &egui::Context) {
 
 /// Dark filled button: the one main action in a place.
 pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    let (fill, color) = if enabled { (TEXT, BG) } else { (LINE, FAINT) };
-    ui.add_enabled(
+    let (fill, color) = if enabled {
+        (ACCENT, Color32::WHITE)
+    } else {
+        (LINE, FAINT)
+    };
+    // The shadow goes under the button, so reserve its place first.
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let r = ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(text).color(color))
             .fill(fill)
             .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(6))
             .min_size(Vec2::new(0.0, 32.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    );
+    if enabled {
+        let shadow = egui::Shadow {
+            offset: [0, 3],
+            blur: 8,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0x00, 0x8b, 0x77, 60),
+        };
+        ui.painter()
+            .set(slot, shadow.as_shape(r.rect, CornerRadius::same(6)));
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Bordered button on a light fill.
@@ -164,6 +182,7 @@ pub fn secondary(ui: &mut Ui, text: &str, enabled: bool) -> Response {
         egui::Button::new(RichText::new(text).color(if enabled { TEXT } else { FAINT }))
             .fill(SURFACE)
             .stroke(Stroke::new(1.0_f32, LINE_STRONG))
+            .corner_radius(CornerRadius::same(6))
             .min_size(Vec2::new(0.0, 32.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -179,11 +198,7 @@ pub fn link(ui: &mut Ui, text: &str) -> Response {
     let size = galley.size() + Vec2::new(20.0, 0.0);
     let (rect, r) = ui.allocate_exact_size(Vec2::new(size.x, 32.0), Sense::click());
     if r.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(4),
-            Color32::from_rgb(0xe6, 0xe3, 0xdb),
-        );
+        ui.painter().rect_filled(rect, CornerRadius::same(6), HOVER);
     }
     let pos = rect.center() - galley.size() / 2.0;
     ui.painter().galley(pos, galley, TEXT_2);
@@ -212,57 +227,48 @@ pub fn segmented<T: PartialEq + Copy>(
             })
             .collect();
         let h = 30.0;
+        let pad = 4.0;
         let widths: Vec<f32> = galleys
             .iter()
             .map(|g| (g.size().x + 24.0).max(44.0))
             .collect();
         let total: f32 = widths.iter().sum();
         let base_id = ui.next_auto_id();
-        let (outer, _) = ui.allocate_exact_size(Vec2::new(total, h), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(outer, CornerRadius::same(5), SURFACE);
-        let mut x = outer.left();
-        let n = options.len();
+        let (outer, _) =
+            ui.allocate_exact_size(Vec2::new(total + pad * 2.0, h + pad * 2.0), Sense::hover());
+        ui.painter()
+            .rect_filled(outer, CornerRadius::same(8), TRACK);
+        let mut x = outer.left() + pad;
         for (i, ((v, _), g)) in options.iter().zip(galleys).enumerate() {
-            let rect =
-                egui::Rect::from_min_size(egui::pos2(x, outer.top()), Vec2::new(widths[i], h));
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(x, outer.top() + pad),
+                Vec2::new(widths[i], h),
+            );
             x += widths[i];
             let r = ui
                 .interact(rect, base_id.with(i), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             let on = *value == *v;
-            let cr = CornerRadius {
-                nw: if i == 0 { 5 } else { 0 },
-                sw: if i == 0 { 5 } else { 0 },
-                ne: if i + 1 == n { 5 } else { 0 },
-                se: if i + 1 == n { 5 } else { 0 },
-            };
             let p = ui.painter();
+            let cr = CornerRadius::same(6);
             if on {
-                p.rect_filled(rect, cr, TEXT);
-            } else if r.hovered() {
-                p.rect_filled(rect.shrink(1.0), cr, Color32::from_rgb(0xec, 0xe9, 0xe2));
-            }
-            if i > 0 && !on && *value != options[i - 1].0 {
-                p.vline(
-                    rect.left(),
-                    rect.y_range().shrink(6.0),
+                p.rect(
+                    rect,
+                    cr,
+                    SURFACE,
                     Stroke::new(1.0_f32, LINE),
+                    egui::StrokeKind::Inside,
                 );
+            } else if r.hovered() {
+                p.rect_filled(rect, cr, HOVER);
             }
-            let color = if on { BG } else { TEXT_2 };
+            let color = if on { ACCENT } else { TEXT_2 };
             p.galley(rect.center() - g.size() / 2.0, g, color);
             if r.clicked() && !on {
                 *value = *v;
                 changed = true;
             }
         }
-        ui.painter().rect_stroke(
-            outer,
-            CornerRadius::same(5),
-            Stroke::new(1.0_f32, LINE_STRONG),
-            egui::StrokeKind::Inside,
-        );
     });
     changed
 }
@@ -292,13 +298,23 @@ pub fn note(ui: &mut Ui, ok: bool, text: &str) {
     ui.label(RichText::new(text).color(if ok { TEXT_2 } else { DANGER }));
 }
 
+fn soft_shadow() -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 3],
+        blur: 12,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0x17, 0x33, 0x2d, 12),
+    }
+}
+
 /// A full-width bordered panel holding a group of controls.
 pub fn panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(20, 16))
+        .corner_radius(CornerRadius::same(8))
+        .shadow(soft_shadow())
+        .inner_margin(egui::Margin::symmetric(22, 18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
@@ -316,15 +332,15 @@ pub fn tile(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Response {
     let (rect, r) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
     let p = ui.painter();
     let (fill, stroke, color) = if selected {
-        (TEXT, TEXT, BG)
+        (ACCENT, ACCENT, Color32::WHITE)
     } else if r.hovered() {
-        (Color32::from_rgb(0xec, 0xe9, 0xe2), MUTED, TEXT)
+        (HOVER, HOVER, TEXT)
     } else {
-        (SURFACE, LINE_STRONG, TEXT_2)
+        (TILE, TILE, TEXT_2)
     };
     p.rect(
         rect,
-        CornerRadius::same(5),
+        CornerRadius::same(6),
         fill,
         Stroke::new(1.0_f32, stroke),
         egui::StrokeKind::Inside,
@@ -347,7 +363,8 @@ pub fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(8))
+        .shadow(soft_shadow())
         .inner_margin(egui::Margin::same(18))
 }
 
@@ -392,17 +409,17 @@ pub fn slider(
         );
         p.line_segment(
             [egui::pos2(rect.left() + 7.0, y), egui::pos2(x, y)],
-            Stroke::new(3.0_f32, TEXT),
+            Stroke::new(3.0_f32, ACCENT),
         );
         p.circle(
             egui::pos2(x, y),
             7.0,
             if r.hovered() || r.dragged() {
-                TEXT
+                ACCENT
             } else {
                 SURFACE
             },
-            Stroke::new(2.0_f32, TEXT),
+            Stroke::new(2.0_f32, ACCENT),
         );
         ui.label(RichText::new(text(*value)).color(TEXT_2));
         r.on_hover_cursor(egui::CursorIcon::PointingHand);

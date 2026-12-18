@@ -17,6 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
+/// How often to check that the keyboard is still on the USB bus.
+const WATCH_EVERY: Duration = Duration::from_secs(2);
 
 pub enum Change {
     /// Set one slot to these 4 bytes, keeping every other byte.
@@ -94,6 +96,8 @@ pub enum Event {
     },
     ConnectFailed(String),
     Disconnected,
+    /// The keyboard was unplugged; the worker reconnects by itself when it is back.
+    Lost,
     Read(Result<(Box<Layer9>, Box<Layer9>), String>),
     Step(Source, &'static str),
     Wrote(Source, Result<Written, String>),
@@ -163,10 +167,15 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
     let mut keep = Keeper::default();
     // When the battery is read next (only while connected).
     let mut battery_due: Option<Instant> = None;
+    // Watching a real keyboard: when to look again, and whether it went away.
+    let mut watch_due: Option<Instant> = None;
+    let mut lost = false;
+    let mut reconnecting = false;
     loop {
         let wait = [
             keep.wait(),
             battery_due.map(|t| t.saturating_duration_since(Instant::now())),
+            watch_due.map(|t| t.saturating_duration_since(Instant::now())),
         ]
         .into_iter()
         .flatten()
@@ -182,9 +191,41 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                 Err(RecvTimeoutError::Disconnected) => break,
             },
         };
+        let mut cmd = cmd;
+        if cmd.is_none() && watch_due.is_some_and(|t| Instant::now() >= t) {
+            watch_due = Some(Instant::now() + WATCH_EVERY);
+            let present = nd75_protocol::hid::is_present();
+            if lost && present {
+                cmd = Some(Cmd::Connect { fake: false });
+                reconnecting = true;
+            } else if !lost && dev.is_none() {
+                watch_due = None;
+            } else if !lost && !present {
+                dev = None;
+                keep.set(None);
+                battery_due = None;
+                lost = true;
+                emit(Event::Lost);
+            }
+        }
         if let Some(cmd) = cmd {
             let connecting = matches!(cmd, Cmd::Connect { .. });
+            match &cmd {
+                Cmd::Connect { fake } => {
+                    lost = false;
+                    watch_due = (!fake).then(|| Instant::now() + WATCH_EVERY);
+                }
+                Cmd::Disconnect => {
+                    lost = false;
+                    watch_due = None;
+                }
+                _ => {}
+            }
             handle(cmd, &mut dev, &mut keep, &emit);
+            if std::mem::take(&mut reconnecting) && dev.is_none() {
+                // Still can't open it: keep trying.
+                lost = true;
+            }
             match (&mut dev, connecting) {
                 (None, _) => battery_due = None,
                 (Some(d), true) => {

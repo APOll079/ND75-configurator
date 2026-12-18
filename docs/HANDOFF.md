@@ -140,10 +140,8 @@ desktop/
     paths.rs                 data_dir()/state_dir() via `directories`
     screen/mod.rs            Screen tab, Job, custom colours
     screen/{widgets,raster,themes,weather,picture}.rs
-    screen/info.rs, live.rs  system/other widget screens and their refresh
-    screen/sources.rs        /proc, /sys, hwmon (Linux) or `sysinfo` (other
-                             OSes), playerctl, hyprctl, .ics, Maildir,
-                             CoinGecko readers
+    screen/info.rs, live.rs  calendar and mail screens
+    screen/sources.rs        calendar (.ics) and Maildir readers
     screen/store.rs          history (last 20 sends) and presets
 docs/ND75_PROTOCOL_SPEC.md   protocol reference (updated with our findings)
 docs/FIRMWARE_NOTES.md       what the firmware itself does, per opcode
@@ -286,23 +284,19 @@ keyboard.
 4. Lighting brightness/speed ranges assumed 0–6 (manual: six levels).
 5. xdotool drags don't register in Xvfb; real drags (keymap swap, Per-key
    multi-select with Shift/Ctrl) weren't observed in testing, only coded.
-6. playerctl, hyprctl, hwmon and the CoinGecko price were never seen live
-   (parsers tested on samples).
-7. The Lighting tab reads the keyboard's current state (0x12) on connect and
+6. The Lighting tab reads the keyboard's current state (0x12) on connect and
    when first shown, unless a control was already changed (fake only; the
    real-board read matched the dump). Per-key colours are read (0x22) when
    entering Per key mode.
-8. Release packaging (`.github/workflows/release.yml`, tag `v*`) builds a
+7. Release packaging (`.github/workflows/release.yml`, tag `v*`) builds a
    Linux x86_64 tarball only. Windows/macOS binaries are not published.
-9. Windows/macOS: Ubuntu and Windows CI (fmt/clippy/test) pass; the macOS CI
+8. Windows/macOS: Ubuntu and Windows CI (fmt/clippy/test) pass; the macOS CI
    job (non-blocking in `ci.yml`) has never run because GitHub never gave it
    a runner. Nothing has been run on real Windows/macOS hardware. On those
-   OSes now-playing and the Hyprland workspace widget show "Linux only";
-   CPU/RAM/temps/network use `sysinfo`; the connect screen shows an OS hint
-   instead of the udev rule.
-10. Bluetooth / 2.4 GHz: USB only. The radio is a separate module; no HID
+   OSes the connect screen shows an OS hint instead of the udev rule.
+9. Bluetooth / 2.4 GHz: USB only. The radio is a separate module; no HID
    command switches mode or reports connection state.
-11. Per-key lighting, macro readback (0x14), Screen text options/scrolling,
+10. Per-key lighting, macro readback (0x14), Screen text options/scrolling,
     and animated themes sent as real frames are all new and tested against
     `FakeNd75` only. Per-key's ISO "#" key LED slot (67) is now confirmed
     against the firmware's own ROM table and the ISO layout (see
@@ -369,3 +363,31 @@ dark mode; packaging (AUR, Flatpak); diagnostics log; update checker; guided
 hardware test mode; support bundle (dump + logs); reset-to-factory button;
 several timestamped auto-backups; toast when background sends keep failing;
 `--self-check` flag; Windows/macOS release binaries.
+
+## Unplug handling
+
+The worker checks every 2 s that the ND75 is on the USB bus (`hid::is_present`).
+If it vanishes the app shows the connect screen ("Keyboard unplugged") and retries
+the connection by itself every 2 s. Never tried on a real unplug (the fake keyboard
+can't be unplugged). Fn-layer slots 2.10 and 2.9 are labelled USB and 2.4G (the
+manual and the firmware agree: Fn+Q/W/E = BT1-3, Fn+R = 2.4G, Fn+T = USB).
+
+## Per key tools
+
+Lighting → Per key. Paint tool: press and drag over keys to paint them with the
+brush colour (the selection is untouched). Select tool: drag to select; Shift/Ctrl-click
+toggles a key in either tool. Fill paints the selection, black ("Off") removes a
+key's colour, Clear selected / Clear all, Undo/Redo (one step per stroke), quick
+selects (Letters, F-row, Numbers, Arrows, Modifiers, Other) toggle and combine, Invert,
+Ctrl+A / Esc / Delete / Ctrl+Z / Ctrl+Y when no text box has focus. Right-click picks a
+key's colour into the brush. The brush colour is separate from the Effects colour.
+Gradients (left to right, top to bottom, diagonal) mix in linear light. Recent colours,
+groups and the last effect are stored with the lighting settings. The keyboard's
+per-key page is read once per connection and never replaces unwritten edits. "Not
+written yet" shows next to Write until a write succeeds.
+
+ISO `<` key: LED slot 111 (LED 85 by the firmware's ROM table, between Left Shift and
+Z). It is colourable in Per key but still not remappable (no keymap slot). Static
+analysis only; hardware test: paint it red and Write. Mirror left/right was left out.
+The ISO `#` key is still mapped to LED slot 67; the same analysis suggests slot 110
+(LED 75) is the real one. Not changed until tested on hardware.
