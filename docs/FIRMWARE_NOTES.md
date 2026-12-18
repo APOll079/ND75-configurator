@@ -141,3 +141,23 @@ All five reads ACKed and returned the expected packet counts.
 
 * 0x28 data handler `0x39dc`: acts only when byte `[2]` (`0x200012ec+0x16`) is `0x5A`; then copies `[3..8]` into the clock. The only code that reads byte `[3]` of the feature buffer is this handler. So the app's sleep (`[3]=0x10`), Win/Mac (`0x20`) and Win lock (`0x30`) packets do nothing on this firmware. The official tool never sends them; the format came from upstream.
 * RGB "Off": the app sends an all-zero state packet (byte0 = 0), which the firmware accepts as the per-key map mode (`0x3b9c`). With an empty 0x9C00 map that is dark. If per-key colours are ever written, "Off" would show them instead.
+
+## Per-key RGB and sleep (from a subagent's static RE, not re-checked by hand)
+
+* LED slot table at `0x1511c`: 83 slots, `[slot,R,G,B]` pages via 0x22/0x23.
+  Slot 107 (the ISO `#` key in the official layout) has no LED entry; slot
+  67 does and no ISO key claims it, so the app maps `#` to slot 67 as a
+  guess. Slots 95, 96, 110, 111 have LEDs but no key in either layout and
+  are preserved, unedited, on write.
+* LED brightness: output stage `0xb164` multiplies every LED by a level
+  from the table at `0x151ac` (`00 30 60 90 c0 ff ff ff`), indexed
+  unclamped by settings-page byte `[9]`. `[9]=0` is dark in every mode,
+  per-key included — this is why the app's "Off" now writes Static, black,
+  `[9]=0` instead of relying on an empty per-key map.
+* Sleep: settings-page byte `[6]` (write handler `0x4380`) is a 0/1/2/3
+  preset; 1/2/3 set a countdown of 600/3000/18000 "counts". One count is
+  20 SysTick ticks; reload is 23999. The clock feeding SysTick was not
+  established — 48 MHz gives 10 ms/count (6 s / 30 s / 3 min), 24 MHz gives
+  20 ms/count (12 s / 60 s / 6 min). Because this is unconfirmed, the
+  Settings UI labels the row "Off / 1 / 2 / 3", not minutes. Which
+  conditions pause the countdown (e.g. USB power) wasn't checked.
