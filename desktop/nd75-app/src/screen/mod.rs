@@ -24,7 +24,7 @@ use themes::{colors_at, Group, Theme, DEFAULT_THEME, THEMES};
 pub use weather::Place;
 use weather::Unit;
 pub use widgets::WeatherData;
-use widgets::WeatherView;
+use widgets::{ClockFace, ClockFont, ClockOpts, WeatherView};
 
 const PREVIEW_SCALE: f32 = 1.6;
 const BEZEL: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x19);
@@ -90,6 +90,7 @@ pub struct Job {
     inverted: bool,
     location: String,
     unit: Unit,
+    clock: ClockOpts,
 }
 
 impl Job {
@@ -101,6 +102,13 @@ impl Job {
             "inverted": self.inverted,
             "location": self.location,
             "unit": match self.unit { Unit::C => "C", Unit::F => "F" },
+            "hour12": self.clock.hour12,
+            "face": match self.clock.face { ClockFace::Digital => "digital", ClockFace::Analogue => "analogue" },
+            "font": match self.clock.font {
+                ClockFont::Mono => "mono",
+                ClockFont::Sans => "sans",
+                ClockFont::SansBold => "sansbold",
+            },
         })
         .to_string()
     }
@@ -126,6 +134,18 @@ impl Job {
             } else {
                 Unit::C
             },
+            clock: ClockOpts {
+                hour12: v["hour12"].as_bool().unwrap_or(false),
+                face: match v["face"].as_str() {
+                    Some("analogue") => ClockFace::Analogue,
+                    _ => ClockFace::Digital,
+                },
+                font: match v["font"].as_str() {
+                    Some("sans") => ClockFont::Sans,
+                    Some("sansbold") => ClockFont::SansBold,
+                    _ => ClockFont::Mono,
+                },
+            },
         })
     }
 
@@ -148,7 +168,7 @@ impl Job {
 }
 
 pub fn render_job_clock(job: &Job) -> Canvas {
-    widgets::render_clock(Local::now().naive_local(), &job.colors())
+    widgets::render_clock(Local::now().naive_local(), &job.colors(), &job.clock)
 }
 
 pub fn render_job_weather(job: &Job, data: &WeatherData) -> Canvas {
@@ -176,6 +196,7 @@ pub struct ScreenTab {
     phase: f32,
     last_phase: Instant,
 
+    clock: ClockOpts,
     location: String,
     unit: Unit,
     weather: WeatherState,
@@ -222,6 +243,7 @@ impl ScreenTab {
             inverted: false,
             phase: 0.0,
             last_phase: Instant::now(),
+            clock: ClockOpts::default(),
             location: String::new(),
             unit: Unit::C,
             weather: WeatherState::Idle,
@@ -286,6 +308,11 @@ impl ScreenTab {
             inverted: self.inverted,
             location,
             unit: self.unit,
+            clock: if mode == JobMode::Clock {
+                self.clock
+            } else {
+                ClockOpts::default()
+            },
         })
     }
 
@@ -302,6 +329,7 @@ impl ScreenTab {
         }
         self.location = job.location.clone();
         self.unit = job.unit;
+        self.clock = job.clock;
         self.mode = match job.mode {
             JobMode::Clock => Mode::Clock,
             JobMode::Weather => Mode::Weather,
@@ -349,7 +377,7 @@ impl ScreenTab {
     fn render(&self) -> Option<Canvas> {
         let c = self.colors();
         Some(match self.mode {
-            Mode::Clock => widgets::render_clock(Local::now().naive_local(), &c),
+            Mode::Clock => widgets::render_clock(Local::now().naive_local(), &c, &self.clock),
             Mode::Text => widgets::render_text(&self.text, &c),
             Mode::Weather => {
                 let view = match &self.weather {
@@ -718,7 +746,7 @@ impl ScreenTab {
             Mode::Text => self.text_section(ui),
             Mode::Weather => self.weather_section(ui, ctx),
             Mode::Picture => self.picture_section(ui, ctx),
-            Mode::Clock => {}
+            Mode::Clock => self.clock_section(ui),
         }
         if self.mode != Mode::Picture {
             self.colours_section(ui);
@@ -738,6 +766,47 @@ impl ScreenTab {
                     .desired_width(260.0),
             );
             if r.changed() {
+                self.dirty = true;
+            }
+        });
+        ui.add_space(14.0);
+    }
+
+    fn clock_section(&mut self, ui: &mut Ui) {
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "Clock");
+            ui.add_space(4.0);
+            let before = self.clock;
+            theme::segmented(
+                ui,
+                "Face",
+                &mut self.clock.face,
+                &[
+                    (ClockFace::Digital, "Digital"),
+                    (ClockFace::Analogue, "Analogue"),
+                ],
+            );
+            if self.clock.face == ClockFace::Digital {
+                ui.add_space(6.0);
+                theme::segmented(
+                    ui,
+                    "Hours",
+                    &mut self.clock.hour12,
+                    &[(false, "24"), (true, "12")],
+                );
+            }
+            ui.add_space(6.0);
+            theme::segmented(
+                ui,
+                "Font",
+                &mut self.clock.font,
+                &[
+                    (ClockFont::Mono, "Mono"),
+                    (ClockFont::Sans, "Sans"),
+                    (ClockFont::SansBold, "Sans bold"),
+                ],
+            );
+            if self.clock != before {
                 self.dirty = true;
             }
         });
@@ -1233,5 +1302,43 @@ struct Vec2Ext;
 impl Vec2Ext {
     fn pad(p: f32) -> egui::Vec2 {
         vec2(2.0 * p, 2.0 * p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job() -> Job {
+        Job {
+            mode: JobMode::Clock,
+            theme: THEMES[1].id,
+            custom: None,
+            inverted: true,
+            location: String::new(),
+            unit: Unit::C,
+            clock: ClockOpts {
+                hour12: true,
+                face: ClockFace::Analogue,
+                font: ClockFont::SansBold,
+            },
+        }
+    }
+
+    #[test]
+    fn job_round_trips() {
+        let j = job();
+        assert_eq!(Job::from_json(&j.to_json()), Some(j));
+    }
+
+    #[test]
+    fn old_job_file_still_reads() {
+        let old = format!(
+            r##"{{"mode":"clock","theme":"{}","custom":null,"inverted":false,"location":"","unit":"C"}}"##,
+            THEMES[0].id
+        );
+        let j = Job::from_json(&old).expect("old format");
+        assert_eq!(j.clock, ClockOpts::default());
+        assert_eq!(j.mode, JobMode::Clock);
     }
 }
