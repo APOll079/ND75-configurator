@@ -18,7 +18,7 @@ The Chilkey-supplied console left Chinese debug log strings in the production bu
 The keyboard exposes multiple HID interfaces. The configurator opens two:
 
 - `device` — control/config channel (commands begin with `0x04`)
-- `device3` — TFT raw pixel stream channel (no command prefix, used after the screen has been put into stream mode via `0x04 0x72`)
+- `device3` — TFT image channel (usage page `0xFF68`, usage `0x61`; no command prefix, used after `0x04 0x72`)
 
 Both must be `open()`'d. Connection only works over USB-C wired; Bluetooth and 2.4G dongle do not expose this interface.
 
@@ -45,7 +45,7 @@ Standard layout:
 
 Every interaction follows this dance:
 
-1. Send `0x04 0x18` (or `0x04 0x19` for RGB modes) — "begin transaction"
+1. Send `0x04 0x18` (or `0x04 0x19` for macros) — "begin transaction"
 2. Receive ACK
 3. Send the actual command (e.g. `0x04 0x11` to write keymap layer 0)
 4. Receive ACK
@@ -72,11 +72,11 @@ All commands start with byte `0x04`. The second byte is the opcode.
 | `0x13` | tx | WRITE_RGB_STATE | Write global RGB state. Payload (in a single 64-byte packet): `mode+1@[0], r, g, b, …, rainbow@[8], brightness@[9], speed@[10], dir@[11]`. See §5. |
 | `0x15` | tx | WRITE_MACROS | Write all macros. Variable packet count, terminator `[62]=0xAA, [63]=0x55`. See §5b. (Earlier versions of this spec guessed per-key RGB; the bundle's macro editor is what calls it.) |
 | `0x18` | tx + rx | BEGIN_TX | Standard transaction-begin handshake for most writes. |
-| `0x19` | tx + rx | BEGIN_TX_RGB | Alternate transaction-begin used by `WRITE_RGB_PERKEY`. |
+| `0x19` | tx + rx | BEGIN_TX_MACROS | Transaction-begin used before `WRITE_MACROS` (`0x15`). |
 | `0x26` | tx + rx | READ_KEYMAP_L1 | Read FN layer keymap. 9 packets. |
 | `0x27` | tx | WRITE_KEYMAP_L1 | Write FN layer keymap. 9 packets. |
 | `0x28` | tx | WRITE_CONFIG | Write misc settings byte-packet (sleep timer, system-mode, etc). Single 64-byte payload, last bytes `[62]=0xAA, [63]=0x55`. Used for the "Time Correction" feature among others. |
-| `0x72` | tx | TFT_BEGIN | Begin TFT image transmission. `[2]=0x02`. `[8]` = image byte length low byte, `[9]` = length high byte (little-endian 16-bit). After this, pixel data streams via `device3.sendReport(0, …)`. |
+| `0x72` | tx | TFT_BEGIN | Begin TFT image transmission. `[2]=0x02`. `[8]`/`[9]` = number of 4096-byte chunks (little-endian 16-bit). After this, the chunks go to the screen interface. See §6. |
 | `0xF0` | tx | SERIAL | Companion query to `DEVICE_INFO`, returns the device serial / extended ID. |
 
 ### Function ↔ opcode map (from the bundle's function names)
@@ -273,19 +273,21 @@ times, 2 stop when pressed again, 3 play while held, 4 click to play.
 ### Upload sequence
 
 1. Send `0x04 0x18` (BEGIN_TX)
-2. Send `0x04 0x72`, with `[2]=0x02`, `[8] = length & 0xFF`, `[9] = (length >> 8) & 0xFF` — total payload byte count
-3. Receive ACK
-4. Stream chunks via `device3.sendReport(0, chunk)` — pixel data, no `0x04` prefix on these
-5. UI tracks progress as `tftIndex / tftArr.length`
-6. On last chunk, fire `hid0402` (end transaction) on the control device
+2. Send `0x04 0x72` with `[2]=0x02`, `[8]`/`[9]` = chunk count (little-endian), and read the ACK
+3. Send chunk 0 as an output report on the screen interface
+4. For each chunk, wait for an input report from the screen interface, then send the next chunk
+5. Send `0x04 0x02` (END) on the control interface
 
-The bundle's chunking: it splits the image into 64-byte chunks of a `Uint8Array` and pushes them sequentially with no per-chunk header. The keyboard already knows how many bytes to expect from the `[8][9]` length field.
+### Chunk layout
+
+- Chunks are 4096 bytes. Unused space is `0xFF`.
+- Chunk 0 starts with a 256-byte header: `[0]` frame count, `[1..]` one delay byte per frame, rest `0xFF`.
+- Pixel data starts at byte 256 of chunk 0 and continues across chunks with no per-chunk header.
+- Frames are concatenated. The firmware does the frame timing from the header delays.
 
 ### Image format
 
-**RGB565** (2 bytes per pixel × 135 × 240 = 64,800 bytes per frame), which is what the desktop app sends.
-
-**Open question:** GIF frame timing — is the firmware doing frame timing autonomously, or does the host stream frames at the correct rate? From the `tftArr` pattern (one big array of all frames) it looks like firmware-side timing, but needs confirmation.
+**RGB565**, little-endian, 2 bytes per pixel: 135 × 240 × 2 = 64,800 bytes per frame. Up to 60 frames.
 
 ---
 
@@ -293,7 +295,7 @@ The bundle's chunking: it splits the image into 64-byte chunks of a `Uint8Array`
 
 These are bugs in Chilkey's own configurator we should fix:
 
-1. **"Time Correction" silently fails.** Confirmed in the Gadgetoid review (June 2025) via dev tools inspection — the button issues the command but the clock never updates. The command is presumably `0x04 0x28` (WRITE_CONFIG) with a time-bytes payload. We need to capture the actual packet format the keyboard expects (or experiment) and fix it.
+1. **"Time Correction" silently fails.** Confirmed in the Gadgetoid review (June 2025) — the button issues the command but the clock never updates. This app's version (`0x04 0x28`, payload in `config.rs`, Byte or BCD) doesn't work either on a real ISO board. Needs a USB capture.
 2. **macOS users report the web driver doesn't work** despite being marketed as cross-platform. Cause is unclear without live testing but likely either an HID permission issue or a timing issue on macOS's HID stack. We'll test directly.
 3. **Cycling RGB modes via `Fn+PgUp` flashes 3× at "max" but no software-side mode-set feedback** — we can show the named mode and a preview directly.
 4. **Mode-switch shortcuts (BT 1/2/3, 2.4G, USB) all require physical key combos held for 3s.** Per the review, the on-board software CAN switch modes — but the keys hide which mode you're in. We can show this in our UI with a single tap.
@@ -304,7 +306,7 @@ These are bugs in Chilkey's own configurator we should fix:
 
 To make the implementation rock-solid, we need to do a live USB HID capture (Wireshark on Windows or `usbmon` on Linux) during these flows:
 
-- Exact bytes the `0x28` config command expects for: time-sync, sleep timer, system mode (Win/Mac), Win-lock, screen language
+- Exact bytes the `0x28` config command expects for time sync (sleep timer, Win/Mac and Win lock work) and screen language
 - Whether `0x05` response includes battery percentage, and if so which byte
 - The unknown `0x04 0x01` command
 

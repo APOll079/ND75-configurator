@@ -1,6 +1,6 @@
 # Handoff: ND75-configurator
 
-State of the project as of 2026-12-18, written for whoever (person or AI
+State of the project as of 2026-12-18 (updated after hardware testing), written for whoever (person or AI
 session) picks this up next. Read this first, then `README.md` and
 `docs/ND75_PROTOCOL_SPEC.md`.
 
@@ -30,9 +30,9 @@ These were stated explicitly and still apply:
 1. **Never flash firmware.** Nothing in the app does, and nothing should.
 2. **Before any write to the real keyboard, tell the owner first** so they can
    back up their config (Keymap → Save config).
-3. **Design: no "stereotypical AI design".** No gradients, glows, emoji,
-   pills/badges, decorative icons, taglines or marketing copy. Plain, quiet,
-   structured. The owner reacts strongly to wordy text: keep UI copy and docs
+3. **Design: not flashy, not "AI-looking".** No gradients, glows, emoji,
+   pills/badges, decorative icons, taglines or marketing copy. It doesn't have
+   to be plain; it just can't be showy. The owner reacts strongly to wordy text: keep UI copy and docs
    short; don't explain what the GUI already shows.
 4. **Don't change things that weren't asked for**, especially in Settings.
 5. **Agents/subagents:** only when they actually speed things up, and only
@@ -134,8 +134,8 @@ lighting settings, settings-tab values.
 ## 5. Protocol facts we rely on (and how sure we are)
 
 Source: the official configurator bundle `index-B9pz2FVL.js` (downloaded from
-nd75.chilkey.com). **None of this has been verified on real hardware by this
-app yet.**
+nd75.chilkey.com). Everything except time sync works on the owner's ISO
+keyboard.
 
 | Thing | Fact | Confidence |
 |---|---|---|
@@ -148,7 +148,7 @@ app yet.**
 | Macro write | 04 19 (read reply) → 04 15 with [8]=packet count (read reply) → packets 20 ms apart → 04 02. Offset table of `[lo,hi,0,0]`, first macro at byte 400; per macro header `[steps*2,0…]`, per event `[0,0,usage,0xB0 down/0x30 up,delay(10 ms units),0,0,0x50]`; ≥7 packets + AA55 terminator packet; max 60 steps | Bundle |
 | Run modes | 0 once, 1 N times, 2 stop when pressed again, 3 release to stop, 4 click to play | Bundle |
 | Macros readable? | No read command found; the app keeps its own copy | Bundle |
-| Config 0x28 | `[3]`=0x10 sleep (l1,l2 minutes), 0x20 Win/Mac, 0x30 Win lock; time sync layout in config.rs | Upstream; **time sync unconfirmed** (Byte vs BCD toggle exists because nobody knows) |
+| Config 0x28 | `[3]`=0x10 sleep (l1,l2 minutes), 0x20 Win/Mac, 0x30 Win lock; time sync layout in config.rs | Sleep, Win/Mac, Win lock work on hardware. **Time sync doesn't work** in either encoding |
 | TFT | 135×240 RGB565, 4096-byte chunks on the screen interface, 256-byte header in chunk 0, frame delays per frame, max 60 frames | Upstream (worked in their web app) |
 | Fn+T/Q/W/E/R | USB / BT1-3 / 2.4 GHz (hold 3 s to pair) | Manual |
 | ISO key left of Z | **Has no slot** in the official data; firmware sends KEY_102ND. Drawn dashed, not remappable | Bundle + layout JSON |
@@ -179,8 +179,7 @@ app yet.**
   on start calls `stop_running()` (checks `/proc/<pid>/cmdline`, SIGTERM,
   waits ≤3 s), then `resume(job)`, then `clear_job()`. Helper exits when the
   job file disappears; single instance via pid file. Retries USB every 20 s.
-  **Stopping from the GUI and the whole handover were never tested on real
-  Hyprland.**
+  Works on the owner's Hyprland setup.
 - Only one process can drive the keyboard at a time: the app or the helper.
   The official web configurator open in a browser also conflicts.
 - Keymap writes always: re-read layer → refuse if it changed since the UI's
@@ -211,8 +210,9 @@ app yet.**
   own portal doesn't provide a file chooser; the user needs
   `xdg-desktop-portal-gtk` (or similar) running. A file-path text field
   exists on the Screen tab as a fallback for images, **not** for Load config.
-  Load config has never been tested end to end (no portal in Xvfb).
-- Settings → Clock has a Byte/BCD toggle because the encoding is unconfirmed.
+  Load config could not be tested in the cloud session (no portal in Xvfb).
+- Settings → Clock (Byte/BCD toggle) doesn't work on the owner's keyboard.
+  The owner wants it kept for now; to be fixed or removed later.
 - Screen language setting was deliberately removed (never worked upstream).
 - Config files keep the format string `control-room/...` for compatibility;
   don't rename it.
@@ -224,23 +224,20 @@ app yet.**
 
 ## 7. Known issues / unverified
 
-1. **Nothing has been tested on the owner's real keyboard** in this app —
-   keymap writes, lighting, macros, screen uploads, settings, background
-   helper. Everything was tested against `FakeNd75` only. First real test:
-   Save config, then one harmless key change + Undo.
-2. Time sync encoding unknown (Byte vs BCD).
+1. Tested on the owner's ISO keyboard: everything works except clock sync.
+   ANSI has only been tested against `FakeNd75`.
+2. **Clock sync doesn't work** (Settings → Clock, both Byte and BCD). Kept
+   for now; fix it (needs a USB capture of the official tool) or remove it.
 3. Lighting brightness/speed ranges assumed 0–6 (manual: six levels).
 4. Macro delays: unit assumed 10 ms; behaviour of very long macros unknown.
-5. Hidden-window updates on Hyprland: fixed in design (worker thread), not
-   confirmed on the owner's machine.
-6. xdotool drag tests in the colour picker didn't register; clicks did. Real
+5. xdotool drag tests in the colour picker didn't register; clicks did. Real
    mouse drags should work (egui `click_and_drag`) but weren't observed.
-7. Screen tab mode/theme selection resets on restart (only custom colours and
+6. Screen tab mode/theme selection resets on restart (only custom colours and
    the background job persist).
-8. Lighting tab doesn't read the current state from the keyboard (opcode 0x12
+7. Lighting tab doesn't read the current state from the keyboard (opcode 0x12
    READ_RGB_STATE exists but isn't used).
-9. No release binaries/packaging; users build with cargo.
-10. Bluetooth / 2.4 GHz: the app only works over USB cable.
+8. No release binaries/packaging; users build with cargo.
+9. Bluetooth / 2.4 GHz: the app only works over USB cable.
 
 ## 8. History (condensed)
 
@@ -270,7 +267,7 @@ app yet.**
 - Current connection mode and paired Bluetooth slots.
 - Switch USB/BT/2.4 GHz from the app.
 - Knob/encoder events (`r[0]==0x14` input reports) — the ISO board has no knob, but other variants may.
-- Confirm time sync encoding and add a "sync on connect" option.
+- Fix time sync (capture what the official tool sends), then add "sync on connect".
 - Screen: brightness, sleep/off timer, built-in screen modes, deleting/storing multiple images, current image readback.
 - Screen language (upstream said it never worked).
 - Fn-layer functions as assignable actions (BT switching, RGB controls, etc.) — unknown encodings.
