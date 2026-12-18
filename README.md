@@ -38,14 +38,6 @@ This puts `nd75` in `~/.cargo/bin`, which must be on your `PATH`.
 - Writing macros replaces all macros on the keyboard. The keyboard can't send them back, so the app keeps its own copy.
 - Save config writes both layers to `~/Documents/ND75 configs/`.
 
-## Screen updates
-
-"Keep it up to date" keeps running after the window closes. To stop it:
-
-```bash
-pkill -f "nd75 --background"
-```
-
 ## Development
 
 ```

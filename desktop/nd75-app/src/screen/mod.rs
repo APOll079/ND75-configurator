@@ -881,7 +881,7 @@ impl ScreenTab {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(format!(
-                    "Sends the {} again every {every}, also after you close the window.",
+                    "Sends the {} again every {every}, also after you close the window. Untick to stop.",
                     self.mode.name().to_lowercase()
                 ))
                 .color(MUTED),
