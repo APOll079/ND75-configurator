@@ -248,7 +248,9 @@ keyboard.
    that (clock fix, lighting favourites/preview, label sets, typed and long
    macros, all new Screen features) is tested against `FakeNd75` only.
    ANSI has only been tested against `FakeNd75`.
-2. Sleep timers / Win-Mac / Win lock rows probably do nothing (see §5).
+2. Sleep timers / Win-Mac / Win lock rows do nothing on firmware V1.01
+   (checked by hand, see FIRMWARE_NOTES.md). Kept until the owner decides.
+   Lighting "Off" relies on an empty per-key map.
 3. Long macro delays (> 2.55 s) are split into repeated events; unconfirmed
    on hardware.
 4. Lighting brightness/speed ranges assumed 0–6 (manual: six levels).
