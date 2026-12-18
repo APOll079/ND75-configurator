@@ -8,6 +8,7 @@ use crate::screen::{self, Job};
 use eframe::egui;
 use nd75_protocol::keymap::{changed_slots, patch_slot, raw_layer_problems, Layer9};
 use nd75_protocol::rgb::RgbState;
+use nd75_protocol::settings_page::{debounce_preset, sleep_preset};
 use nd75_protocol::tft::rgba_to_rgb565;
 use nd75_protocol::{Layer, Nd75Device, Packet};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -58,6 +59,16 @@ pub enum Cmd {
     WriteMacros(Vec<Packet>),
     /// Set the key debounce preset (1..=5): read, change that byte, write, read back.
     SetDebounce(u8),
+    /// Set the sleep preset (0 = off, 1..=3): same steps, byte `[6]`.
+    SetSleep(u8),
+    /// Read the per-key colour page.
+    ReadPerKey,
+    /// Change the listed per-key slots (read, patch, write, verify), then send
+    /// the RGB state (per key, brightness).
+    WritePerKey {
+        changes: Vec<(usize, Option<[u8; 3]>)>,
+        state: RgbState,
+    },
     /// Keep the clock or weather on the screen up to date (None stops).
     Keep(Option<Job>),
 }
@@ -88,6 +99,13 @@ pub enum Event {
         wrote: bool,
         result: Result<u8, String>,
     },
+    /// Sleep preset read from the keyboard; `wrote` when it follows a write.
+    Sleep {
+        wrote: bool,
+        result: Result<u8, String>,
+    },
+    /// The per-key colour page, as read.
+    PerKey(Result<Box<Layer9>, String>),
     Done {
         what: &'static str,
         result: Result<(), String>,
@@ -154,9 +172,14 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
             match (&mut dev, connecting) {
                 (None, _) => battery_due = None,
                 (Some(d), true) => {
+                    let page = d.read_settings_page().map_err(|e| e.to_string());
                     emit(Event::Debounce {
                         wrote: false,
-                        result: d.debounce().map_err(|e| e.to_string()),
+                        result: page.clone().map(|p| debounce_preset(&p)),
+                    });
+                    emit(Event::Sleep {
+                        wrote: false,
+                        result: page.map(|p| sleep_preset(&p)),
                     });
                     battery_due = Some(Instant::now());
                 }
@@ -267,6 +290,36 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 };
                 emit(Event::Debounce {
                     wrote: true,
+                    result,
+                });
+            }
+            Cmd::SetSleep(preset) => {
+                let result = match dev.as_mut() {
+                    Some(d) => d.set_sleep(preset).map_err(|e| e.to_string()),
+                    None => Err("Not connected".into()),
+                };
+                emit(Event::Sleep {
+                    wrote: true,
+                    result,
+                });
+            }
+            Cmd::ReadPerKey => {
+                let result = match dev.as_mut() {
+                    Some(d) => d.read_perkey().map(Box::new).map_err(|e| e.to_string()),
+                    None => Err("Not connected".into()),
+                };
+                emit(Event::PerKey(result));
+            }
+            Cmd::WritePerKey { changes, state } => {
+                let result = match dev.as_mut() {
+                    Some(d) => d
+                        .set_perkey(&changes)
+                        .and_then(|_| d.set_rgb_state(&state))
+                        .map_err(|e| e.to_string()),
+                    None => Err("Not connected".into()),
+                };
+                emit(Event::Done {
+                    what: "lighting",
                     result,
                 });
             }

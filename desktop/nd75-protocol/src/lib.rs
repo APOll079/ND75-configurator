@@ -14,6 +14,7 @@ pub mod keycodes;
 pub mod keymap;
 pub mod macros;
 pub mod packet;
+pub mod perkey;
 pub mod rgb;
 pub mod settings_page;
 pub mod tft;
