@@ -42,6 +42,8 @@ These were stated explicitly and still apply:
    after several iterations. Don't change it.
 8. ANSI must keep working; the app is for any ND75, not ISO-only. Don't
    remove the layout switch.
+9. **Never send** the bootloader magic report, opcode `0x38`, `0x20`, or a
+   macro write over 48 packets (see `docs/FIRMWARE_NOTES.md`, "risks").
 
 ## 3. Build, run, test
 
@@ -92,16 +94,20 @@ desktop/
                              mouse masks, MOUSE_WHEEL, SCROLL_UP/DOWN
     rgb.rs                   RgbState, LIGHTING_MODE_NAMES (official),
                              mode_uses_color, mode_directions
-    macros.rs                MacroStep, RunMode, encode_macros (MAX_STEPS 60)
-    config.rs                time sync (byte/BCD), sleep timers, Win/Mac, Win lock
+    macros.rs                MacroStep, RunMode, encode_macros (MAX_STEPS 60,
+                             MAX_PACKETS 48, long delays split at encode time)
+    config.rs                time sync, sleep timers, Win/Mac, Win lock
     tft.rs                   135×240 RGB565, 4096-byte chunks, 256-byte header
     device.rs                Nd75Device: read/write keymap, set_rgb_state,
-                             write_config, write_macros, upload_image
+                             write_config, write_macros, upload_image,
+                             read_raw (read-only probe)
     hid.rs                   hidapi: control iface usage page 0xFF13/usage 0x01,
                              screen iface 0xFF68/0x61
     fake.rs                  FakeNd75 in-memory keyboard for tests and ND75_FAKE
-  nd75-data/                 layouts (ISO/ANSI), legends (Swedish/US), key
-                             catalog for the picker, Fn built-ins, labels
+    examples/dump.rs         reads 0x05/0x12/0x14/0x16/0x22 and prints hex
+  nd75-data/                 layouts (ISO/ANSI), legends (8 sets, checked
+                             against xkb), key catalog, Fn built-ins, labels
+    typing.rs                text → macro steps for the chosen legend set
     tests/data/*.json        official configurator layout JSON (test fixtures)
   nd75-app/src/
     main.rs                  App, header/tabs, persistence keys, NativeOptions
@@ -114,15 +120,22 @@ desktop/
     config_file.rs           ~/Documents/ND75 configs/*.json (format
                              "control-room/nd75-config"; also loads old
                              "control-room/nd75-keymap-backup")
-    lighting.rs              Lighting tab
+    lighting.rs              Lighting tab (remembered settings, favourites)
+    light_preview.rs         per-key colours for the animated effect preview
+    colour_picker.rs         shared SV square + hue bar + hex picker
     macros.rs                Macros tab (record, edit, run mode, write)
     settings.rs              Settings tab
     theme.rs                 colours, fonts (IBM Plex), buttons, panels
     background.rs            `nd75 --background` helper (screen updates
                              after the window closes)
-    screen/mod.rs            Screen tab, Job, custom colours, picker
+    screen/mod.rs            Screen tab, Job, custom colours
     screen/{widgets,raster,themes,weather,picture}.rs
+    screen/info.rs, live.rs  system/other widget screens and their refresh
+    screen/sources.rs        /proc, /sys, hwmon, playerctl, hyprctl, .ics,
+                             Maildir, CoinGecko readers
+    screen/store.rs          history (last 20 sends) and presets
 docs/ND75_PROTOCOL_SPEC.md   protocol reference (updated with our findings)
+docs/FIRMWARE_NOTES.md       what the firmware itself does, per opcode
 docs/HANDOFF.md              this file
 ```
 
@@ -130,7 +143,8 @@ Persistence (eframe storage, `$XDG_DATA_HOME/nd75/`): keys `layout`,
 `legends`, `case`, `screen-colours`, `screen` (selected mode, theme and all Screen options as JSON), `tab`, `macros`.
 Screen history (last 20 sends, with thumbnails and copies of pictures) and presets are files in
 `$XDG_DATA_HOME/nd75/history/` and `presets.json`.
-Not persisted: lighting settings, settings-tab values.
+Lighting settings and favourites: key `lighting`. Not persisted:
+settings-tab values.
 
 ## 5. Protocol facts we rely on (and how sure we are)
 
@@ -148,8 +162,12 @@ keyboard.
 | 0x15 | **Macros**, not per-key RGB (upstream guessed wrong) | Bundle |
 | Macro write | 04 19 (read reply) → 04 15 with [8]=packet count (read reply) → packets 20 ms apart → 04 02. Offset table of `[lo,hi,0,0]`, first macro at byte 400; per macro header `[steps*2,0…]`, per event `[0,0,usage,0xB0 down/0x30 up,delay(10 ms units),0,0,0x50]`; ≥7 packets + AA55 terminator packet; max 60 steps | Bundle |
 | Run modes | 0 once, 1 N times, 2 stop when pressed again, 3 release to stop, 4 click to play | Bundle |
-| Macros readable? | No read command found; the app keeps its own copy | Bundle |
-| Config 0x28 | `[3]`=0x10 sleep (l1,l2 minutes), 0x20 Win/Mac, 0x30 Win lock; time sync layout in config.rs | Sleep, Win/Mac, Win lock work on hardware. **Time sync doesn't work** in either encoding |
+| Macros readable? | Firmware has `0x14` (48 packets, raw flash 0xA000); not used by the app yet | Firmware |
+| Macro size | ≤ 48 packets incl. terminator; a 49th lands on the Fn keymap page | Firmware |
+| Config 0x28 | Time sync: `[1]=01 [2]=5A`, then year-2000, month, day, hour, minute, second as plain numbers. Fixed 2026-12-18 to match the bundle; **untested on hardware** | Bundle + firmware |
+| Sleep / Win/Mac / Win lock | Sent as 0x28 `[3]`=0x10/0x20/0x30. The firmware ACKs and **ignores** these (only the clock is parsed). The owner reported "works"; unconfirmed which part. Real settings page is 0x16/0x17 | Firmware (high) |
+| Per-key RGB | 0x22/0x23, 9 packets, `[slot,R,G,B]` per slot; used when RGB state byte0 = 0x00/0x80 | Firmware (medium) |
+| Battery | `04 F6` ACK reply `[4]` = 0..5 bucket | Firmware (medium) |
 | TFT | 135×240 RGB565, 4096-byte chunks on the screen interface, 256-byte header in chunk 0, frame delays per frame, max 60 frames | Upstream (worked in their web app) |
 | Fn+T/Q/W/E/R | USB / BT1-3 / 2.4 GHz (hold 3 s to pair) | Manual |
 | ISO key left of Z | **Has no slot** in the official data; firmware sends KEY_102ND. Drawn dashed, not remappable | Bundle + layout JSON |
@@ -212,8 +230,8 @@ keyboard.
   `xdg-desktop-portal-gtk` (or similar) running. A file-path text field
   exists on the Screen tab as a fallback for images, **not** for Load config.
   Load config could not be tested in the cloud session (no portal in Xvfb).
-- Settings → Clock (Byte/BCD toggle) doesn't work on the owner's keyboard.
-  The owner wants it kept for now; to be fixed or removed later.
+- Settings → Clock: the old packet lacked `[1]=01 [2]=5A`, which the
+  firmware requires. Fixed; the Byte/BCD toggle is gone.
 - Screen language setting was deliberately removed (never worked upstream).
 - Config files keep the format string `control-room/...` for compatibility;
   don't rename it.
@@ -225,19 +243,21 @@ keyboard.
 
 ## 7. Known issues / unverified
 
-1. Tested on the owner's ISO keyboard: everything works except clock sync.
+1. Tested on the owner's ISO keyboard before 2026-12-18; everything after
+   that (clock fix, lighting favourites/preview, label sets, typed and long
+   macros, all new Screen features) is tested against `FakeNd75` only.
    ANSI has only been tested against `FakeNd75`.
-2. **Clock sync doesn't work** (Settings → Clock, both Byte and BCD). Kept
-   for now; fix it (needs a USB capture of the official tool) or remove it.
-3. Lighting brightness/speed ranges assumed 0–6 (manual: six levels).
-4. Macro delays: unit assumed 10 ms; behaviour of very long macros unknown.
-5. xdotool drag tests in the colour picker didn't register; clicks did. Real
-   mouse drags should work (egui `click_and_drag`) but weren't observed.
-6. Screen widgets that fetch (weather, crypto price) need the network; price uses CoinGecko's keyless endpoint (untested live from the dev sandbox).
-7. Lighting tab doesn't read the current state from the keyboard (opcode 0x12
-   READ_RGB_STATE exists but isn't used).
+2. Sleep timers / Win-Mac / Win lock rows probably do nothing (see §5).
+3. Long macro delays (> 2.55 s) are split into repeated events; unconfirmed
+   on hardware.
+4. Lighting brightness/speed ranges assumed 0–6 (manual: six levels).
+5. xdotool drags don't register in Xvfb; real drags weren't observed.
+6. playerctl, hyprctl, hwmon and the CoinGecko price were never seen live
+   (parsers tested on samples).
+7. Lighting tab doesn't read the current state (0x12) from the keyboard.
 8. No release binaries/packaging; users build with cargo.
-9. Bluetooth / 2.4 GHz: the app only works over USB cable.
+9. Bluetooth / 2.4 GHz: USB only. The radio is a separate module; no HID
+   command switches mode or reports connection state.
 
 ## 8. History (condensed)
 
@@ -255,83 +275,45 @@ keyboard.
    repo renamed to ND75-configurator; docs and protocol spec rewritten.
 7. Screen: Keep updated/Stop moved to the worker thread with a header
    indicator; custom colours with a hand-drawn picker; "Image or GIF".
+8. Firmware analysis (Sonix updater, read only), clock fix, 48-packet macro
+   cap, dump tool. Lighting favourites/preview/hex, 8 label sets, text to
+   macro, long delays, Screen widgets/clock/weather/editing/history/presets.
 
 ## 9. Feature ideas
 
-### Needs reverse engineering (protocol work, USB captures or bundle reading)
+Done items were removed. See `docs/FIRMWARE_NOTES.md` for what the firmware
+offers.
 
-- Read current lighting state (0x12) so the Lighting tab opens with the real values.
-- Per-key RGB, if the firmware supports it at all (0x15 turned out to be macros; look for another opcode).
-- Read macros back from the keyboard (no read command found yet).
-- Battery level (does 0x05 or another reply carry it?).
-- Current connection mode and paired Bluetooth slots.
-- Switch USB/BT/2.4 GHz from the app.
-- Knob/encoder events (`r[0]==0x14` input reports) — the ISO board has no knob, but other variants may.
-- Fix time sync (capture what the official tool sends), then add "sync on connect".
-- Screen: brightness, sleep/off timer, built-in screen modes, deleting/storing multiple images, current image readback.
-- Screen language (upstream said it never worked).
-- Fn-layer functions as assignable actions (BT switching, RGB controls, etc.) — unknown encodings.
-- Power / Sleep / Wake keys (unconfirmed wire format).
-- Factory reset of keymap/lighting via a firmware command (instead of rewriting slots).
-- Unknown opcode 0x01 and 0x04 0x01.
-- Debounce / polling rate / NKRO settings, if exposed.
-- Other ND75 firmware versions and variants (detect and adapt).
-- Lighting: side/underglow zones, if present.
-- Macro features the official tool lacks: mouse events, modifiers as separate events, longer delays.
+### Needs protocol work
+
+- Per-key RGB editor (0x22/0x23; layout known, untested).
+- Read macros back (0x14).
+- Read current lighting state (0x12) when the Lighting tab opens.
+- Settings page 0x16/0x17: sleep preset `[6]`, debounce `[8]`, other bits unclear.
+- Fn-layer functions as assignable actions; Power/Sleep/Wake keys.
+- Other ND75 firmware versions and variants.
 - Exact behaviour of run modes and repeat counts.
-- Import the official configurator's profile export (needs rowList mapping).
+- Import the official configurator's profile export.
+- Not possible over USB HID (per firmware): connection mode, switching
+  USB/BT/2.4 GHz, screen language/brightness, polling rate, NKRO toggle,
+  current screen image readback.
 
-### No reverse engineering needed (uses what already works)
+### No protocol work needed
 
-Keymap
-- Search box in the key picker.
-- Drag a key onto another to swap.
-- Remap several keys in one write (batch with one confirm).
-- Presets: "Swap Caps and Ctrl", "Caps as Esc", Mac layout, gaming layer, etc.
-- Show a diff between the keyboard and a saved config before loading.
-- Config library: list saved configs with names and dates, rename, delete.
-- Auto-save a config before every write (rolling backups).
-- Highlight changed keys versus stock.
-- Export/print a cheat sheet of the Fn layer.
-- More legend sets (Nordic variants, German, UK, French…).
-- Keyboard shortcut navigation in the picker.
+Keymap: search in the picker; drag to swap; batch remaps; presets (Caps as
+Esc/Ctrl, Mac, gaming); diff against a saved config; config library;
+auto-backup before writes; highlight changes; Fn cheat sheet; keyboard
+navigation.
 
-Lighting
-- Remember last lighting settings; favourites/presets.
-- Live preview animations per effect on the drawn board.
-- Colour picker same as Screen's (hex field).
-- Schedules: dim at night, off when idle.
+Lighting: schedules (dim at night, off when idle).
 
-Macros
-- Import/export macros as JSON.
-- Text-to-macro (type a string, generate key events).
-- Insert delay / edit timing in bulk (e.g. set all delays to 20 ms).
-- Duplicate a macro.
-- Show which keys a macro is assigned to.
+Macros: import/export; bulk delay edit; duplicate; show which keys use a
+macro.
 
-Screen
-- More widgets: date only, CPU/RAM/GPU usage, temperatures, now playing (MPRIS), calendar next event, countdown/timer, Pomodoro, unread mail count, stock/crypto ticker, notification count, Hyprland workspace, network speed, battery of other devices.
-- Text: multiple lines, font size, alignment, scrolling marquee (as GIF).
-- Clock: 12/24 h, seconds-less styles, analogue face, different fonts.
-- Image editing: crop/zoom/position, rotate, dither, brightness/contrast.
-- Image library with history of what was sent.
-- Animated themes rendered to GIF for a static push.
-- Save screen setups as presets.
-- Persist the selected mode/theme between launches.
-- Weather: more fields (wind, rain chance), forecast pages.
+Screen: text options (lines, size, alignment, marquee); animated themes as
+GIF; stocks (needs a keyless source).
 
-Settings / app
-- Profiles: one file holding keymap + lighting + macros + screen, switchable in one click.
-- Per-application profiles (watch the focused Hyprland window via IPC and switch).
-- Tray icon / Waybar module showing status and Stop.
-- Start helper on login (systemd user service) instead of only after closing.
-- `nd75` CLI: `nd75 screen clock`, `nd75 light static ff0000`, `nd75 config save` — scriptable from Hyprland binds.
-- Auto-reconnect when the keyboard is replugged.
-- Dark mode for the app itself.
-- Keyboard-only navigation and accessibility pass.
-- Packaging: AUR package, Flatpak, release binaries via GitHub Actions.
-- First-run check for the udev rule with a one-click install command.
-- Logs/diagnostics view (last N HID transactions) for bug reports.
-- Translations (Swedish UI).
-- Update checker.
-- Hardware test checklist mode that walks through each feature safely.
+App: profiles; per-app profiles via Hyprland IPC; tray/Waybar module; start
+helper at login; `nd75` CLI; auto-reconnect; dark mode; packaging (AUR,
+Flatpak, releases); udev first-run check; diagnostics log; Swedish UI;
+update checker; guided hardware test mode.
