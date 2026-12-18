@@ -1708,6 +1708,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "ureq",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

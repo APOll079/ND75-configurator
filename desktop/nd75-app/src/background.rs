@@ -7,10 +7,8 @@
 //! (what to show) and `background.pid`.
 //!
 //! The detach/stop machinery below (`spawn`, `running_pid`, `stop_running`)
-//! is POSIX-only (`setsid`, signal 0 to probe, `SIGTERM` to stop); on
-//! Windows `spawn` returns an error and the rest are no-ops, so the app
-//! still runs, it just can't keep the screen updated after its window
-//! closes there yet.
+//! uses `setsid`, signal 0 and `SIGTERM` on Unix, and `DETACHED_PROCESS`,
+//! `OpenProcess` and `taskkill` on Windows. Other OSes get an error/no-ops.
 
 use crate::screen::{self, Job};
 use nd75_protocol::tft::rgba_to_rgb565;
@@ -66,7 +64,23 @@ pub fn spawn() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn spawn() -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let exe = std::env::current_exe()?;
+    std::process::Command::new(exe)
+        .arg("--background")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn spawn() -> std::io::Result<()> {
     Err(std::io::Error::other(
         "the background screen-update helper isn't available on this OS yet",
@@ -99,7 +113,36 @@ fn running_pid() -> Option<i32> {
     (unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
 }
 
-#[cfg(not(unix))]
+/// Windows: the pid file's process is alive (exit code `STILL_ACTIVE`).
+#[cfg(windows)]
+fn running_pid() -> Option<u32> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    let pid: u32 = std::fs::read_to_string(pid_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if pid == std::process::id() {
+        return None;
+    }
+    // SAFETY: plain query on a pid; the handle is closed before returning.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        (ok && code == STILL_ACTIVE).then_some(pid)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn running_pid() -> Option<i32> {
     None
 }
@@ -123,7 +166,27 @@ pub fn stop_running() -> bool {
     true
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn stop_running() -> bool {
+    use std::os::windows::process::CommandExt;
+    let Some(pid) = running_pid() else {
+        return false;
+    };
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until && running_pid().is_some() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(pid_path());
+    true
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn stop_running() -> bool {
     false
 }

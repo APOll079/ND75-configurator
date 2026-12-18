@@ -151,12 +151,14 @@ impl App {
                     self.keymap = keymap::KeymapTab::new();
                     self.screen.forget_kept();
                     self.lighting.need_read = true;
+                    self.lighting.on_connect();
                 }
                 Event::ConnectFailed(m) => self.conn = Conn::Failed(m),
                 Event::Battery(b) => self.battery = b,
                 Event::Debounce { wrote, result } => self.settings.on_debounce(wrote, result),
                 Event::Sleep { wrote, result } => self.settings.on_sleep(wrote, result),
                 Event::PerKey(r) => self.lighting.on_perkey(r),
+                Event::Rgb(r) => self.lighting.on_rgb(r),
                 Event::Disconnected => {
                     self.battery = None;
                     self.conn = Conn::Disconnected;
