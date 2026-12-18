@@ -157,6 +157,7 @@ impl App {
                 Event::Battery(b) => self.battery = b,
                 Event::Debounce { wrote, result } => self.settings.on_debounce(wrote, result),
                 Event::Sleep { wrote, result } => self.settings.on_sleep(wrote, result),
+                Event::Flags { wrote, result } => self.settings.on_flags(wrote, result),
                 Event::PerKey(r) => self.lighting.on_perkey(r),
                 Event::Rgb(r) => self.lighting.on_rgb(r),
                 Event::Disconnected => {

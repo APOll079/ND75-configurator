@@ -205,3 +205,46 @@ All five reads ACKed and returned the expected packet counts.
   the on-screen indicator 3 per the old note), but ran out of budget
   tracing which settings-page byte feeds the `r2` value it tests. No
   change from the previous L-confidence note.
+
+## Settings page bytes [1]-[5] (round 3, subagent static RE; spot-checked only partly)
+
+Page 0x9000 is read and written by opcodes 0x16/0x17. Confidence H for the code
+path, M where marked. Full trace was in the agent's scratch notes.
+
+Bytes [0..4] are folded into RAM byte 0x200000b1 (with 0/1 values: [0] bits 0-3,
+[1] bit 4, [2] bit 5, [3] bit 6, [4] bit 7). Its only reader is the key handler at
+0x3258, which tests bits 5 and 6.
+
+| Byte | Effect |
+|---|---|
+| [1] | Nothing. The owner's `01` is a dead field. Writing 2 or 4 would set bit 5/6, so don't. |
+| [2] | Block Alt+Tab (bit 5). |
+| [3] | Block Alt+F4 (bit 6). |
+| [4] bit 0 | Win-key lock: drops Left Win, Right Win and Menu. Only while OS mode (0x2000004c) is Windows. Persistence M: boot state comes from a separate flash page at 0x800e. |
+| [5] | Latching Fn: keycode 0xAF toggles a latch (0x200000d8) that the keymap lookup at 0x24de uses. LED 0x73 blinks while latched (M). |
+
+[2] and [3] are not loaded at boot (boot code reads only [5], [6], [8]), so they
+last only until power-off unless the radio module re-sends settings. [0] bits 5/6
+would trigger the same blocks; leave [0] at 0.
+
+Hardware test, one byte at a time: read page with 0x16, change one byte, write with
+0x17 (other 63 bytes and the AA 55 terminator unchanged), read back, restore the
+same way. Back up first (Keymap, Save config).
+
+## Fn-layer built-ins (subagent static RE; full notes were in its scratch file)
+
+The built-ins cannot be assigned to other keys (H). The ROM scancode table at
+0x146d4 gives each position a code; with Fn held, 0x2fea swaps it for the Fn byte
+from a ROM table (0x1477c, 0x147c0, 0x14804, 0x1483a by layout). Handlers 0x2cd8
+and 0x2798 act on those codes before the flash keymap (0x24de) is consulted, and a
+flash type-2 entry writes its code after both have run. So flash entries on
+built-in positions are dead, and no base-layer code equals a built-in code.
+
+Codes by Fn position (values H, names M): EA/EB/EC = BT1/2/3 (Fn+Q/W/E), F6 = 2.4G
+(Fn+R), F5 = USB (Fn+T), D2 = Reset (long press), D3 = RGB effect (PgUp), DA =
+colour (PgDn), D4/D5 = brightness, D7/D6 = speed (arrows), D1 = Win lock toggle,
+DF on the ISO "#" key (L). The firmware has only three BT slots; the app's BT4/BT5
+labels probably are 2.4G and USB (M).
+
+Entry types: 1 mouse, 2 keyboard, 3 consumer, 5 vendor report, 6 macro, 8+ swallowed;
+type 0 or a bad validity word keeps the ROM code.

@@ -9,7 +9,7 @@ use eframe::egui;
 use nd75_protocol::keymap::{changed_slots, patch_slot, raw_layer_problems, Layer9};
 use nd75_protocol::macros::{decode_macros, MacroStep};
 use nd75_protocol::rgb::RgbState;
-use nd75_protocol::settings_page::{debounce_preset, sleep_preset};
+use nd75_protocol::settings_page::{debounce_preset, flags, sleep_preset, Flag};
 use nd75_protocol::tft::rgba_to_rgb565;
 use nd75_protocol::{Layer, Nd75Device, Packet};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -66,6 +66,8 @@ pub enum Cmd {
     SetDebounce(u8),
     /// Set the sleep preset (0 = off, 1..=3): same steps, byte `[6]`.
     SetSleep(u8),
+    /// Switch one settings-page flag (Windows lock, Fn latch, Alt+Tab/F4 block).
+    SetFlag(Flag, bool),
     /// Read the per-key colour page.
     ReadPerKey,
     /// Change the listed per-key slots (read, patch, write, verify), then send
@@ -108,6 +110,11 @@ pub enum Event {
     Sleep {
         wrote: bool,
         result: Result<u8, String>,
+    },
+    /// Settings-page flags in `Flag::ALL` order; `wrote` when it follows a write.
+    Flags {
+        wrote: bool,
+        result: Result<[bool; 4], String>,
     },
     /// The per-key colour page, as read.
     PerKey(Result<Box<Layer9>, String>),
@@ -188,7 +195,11 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
                     });
                     emit(Event::Sleep {
                         wrote: false,
-                        result: page.map(|p| sleep_preset(&p)),
+                        result: page.clone().map(|p| sleep_preset(&p)),
+                    });
+                    emit(Event::Flags {
+                        wrote: false,
+                        result: page.map(|p| flags(&p)),
                     });
                     battery_due = Some(Instant::now());
                 }
@@ -305,6 +316,16 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                     None => Err("Not connected".into()),
                 };
                 emit(Event::Debounce {
+                    wrote: true,
+                    result,
+                });
+            }
+            Cmd::SetFlag(flag, on) => {
+                let result = match dev.as_mut() {
+                    Some(d) => d.set_flag(flag, on).map_err(|e| e.to_string()),
+                    None => Err("Not connected".into()),
+                };
+                emit(Event::Flags {
                     wrote: true,
                     result,
                 });

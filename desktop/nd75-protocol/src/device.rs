@@ -7,7 +7,9 @@ use crate::packet::{
 };
 use crate::perkey::patch_perkey;
 use crate::rgb::{decode_rgb_state, encode_rgb_state, RgbState};
-use crate::settings_page::{debounce_preset, sleep_preset, with_debounce, with_sleep};
+use crate::settings_page::{
+    debounce_preset, flags, sleep_preset, with_debounce, with_flag, with_sleep, Flag,
+};
 use crate::tft::{chunk_image, tft_begin_packet};
 use crate::{Error, Layer, Packet, Result, Transport};
 use std::thread::sleep;
@@ -138,6 +140,21 @@ impl Nd75Device {
             ));
         }
         Ok(sleep_preset(&after))
+    }
+
+    /// Read, change only one flag's byte, write, read again and compare.
+    /// Returns the flags read back.
+    pub fn set_flag(&mut self, flag: Flag, on: bool) -> Result<[bool; 4]> {
+        let current = self.read_settings_page()?;
+        let target = with_flag(&current, flag, on)?;
+        self.write_settings_page(&target)?;
+        let after = self.read_settings_page()?;
+        if after != target {
+            return Err(Error::Unexpected(
+                "the keyboard's settings differ from what was written".into(),
+            ));
+        }
+        Ok(flags(&after))
     }
 
     /// The per-key colour page (`04 18`, `04 22` `[8]=9`, ACK, 9 packets, `04 02`).

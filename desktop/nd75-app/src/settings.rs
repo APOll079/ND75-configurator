@@ -7,18 +7,18 @@ use chrono::{Datelike, Timelike};
 use eframe::egui::{self, RichText, Ui};
 use nd75_data::layout::Variant;
 use nd75_data::legends::LegendSet;
-use nd75_protocol::config::{
-    system_mode_payload, time_sync_payload, win_lock_payload, ClockTime, SystemMode,
-};
+use nd75_protocol::config::{system_mode_payload, time_sync_payload, ClockTime, SystemMode};
+use nd75_protocol::settings_page::Flag;
 use std::collections::HashMap;
 
 pub struct SettingsTab {
     os: SystemMode,
     /// Sleep preset 0 (off) or 1..=3 as last read from the keyboard.
     sleep: u8,
-    win_locked: bool,
-    /// What was last sent, for the result text.
-    win_sent: bool,
+    /// Settings-page flags as last read, in `Flag::ALL` order.
+    flags: [bool; 4],
+    /// Which flag row was changed last, so only it shows the result.
+    last_flag: Option<usize>,
     /// Debounce preset 1..=5 as last read from the keyboard.
     debounce: u8,
     /// Result per action ("clock", "os", ...).
@@ -30,8 +30,8 @@ impl SettingsTab {
         Self {
             os: SystemMode::Windows,
             sleep: 2,
-            win_locked: false,
-            win_sent: false,
+            flags: [false; 4],
+            last_flag: None,
             debounce: 2,
             results: HashMap::new(),
         }
@@ -63,6 +63,21 @@ impl SettingsTab {
             }
             Err(e) => {
                 self.results.insert("sleep", Err(e));
+            }
+        }
+    }
+
+    /// The settings-page flags, after a read (on connect) or a write.
+    pub fn on_flags(&mut self, wrote: bool, r: Result<[bool; 4], String>) {
+        match r {
+            Ok(v) => {
+                self.flags = v;
+                if wrote {
+                    self.results.insert("flags", Ok(()));
+                }
+            }
+            Err(e) => {
+                self.results.insert("flags", Err(e));
             }
         }
     }
@@ -152,27 +167,35 @@ impl SettingsTab {
                 },
             );
 
-            row(ui, "Windows key", "Same as Fn+Win.", |ui| {
-                theme::segmented(
-                    ui,
-                    "",
-                    &mut self.win_locked,
-                    &[(false, "On"), (true, "Off")],
-                );
-                if theme::secondary(ui, "Apply", true).clicked() {
-                    self.win_sent = self.win_locked;
-                    config("win", win_lock_payload(self.win_locked), &mut self.results);
-                }
-                self.result(
-                    ui,
-                    "win",
-                    if self.win_sent {
-                        "Applied. The Windows key is off."
-                    } else {
-                        "Applied. The Windows key is on."
-                    },
-                );
-            });
+            for (i, flag) in Flag::ALL.into_iter().enumerate() {
+                let (title, body) = match flag {
+                    Flag::WinLock => (
+                        "Windows key lock",
+                        "Turns off the Windows and Menu keys. Windows mode only.",
+                    ),
+                    Flag::FnLatch => ("Fn lock", "Pressing Fn switches it on and off."),
+                    Flag::BlockAltTab => (
+                        "Block Alt+Tab",
+                        "Lasts until the keyboard loses power; apply again after replugging.",
+                    ),
+                    Flag::BlockAltF4 => (
+                        "Block Alt+F4",
+                        "Lasts until the keyboard loses power; apply again after replugging.",
+                    ),
+                };
+                row(ui, title, body, |ui| {
+                    let mut on = self.flags[i];
+                    if theme::segmented(ui, "", &mut on, &[(false, "Off"), (true, "On")]) {
+                        self.results.remove("flags");
+                        self.last_flag = Some(i);
+                        send(Cmd::SetFlag(flag, on));
+                    }
+                    self.flags[i] = on;
+                    if self.last_flag == Some(i) {
+                        self.result(ui, "flags", "Applied.");
+                    }
+                });
+            }
 
             row(
                 ui,

@@ -361,9 +361,10 @@ impl KeymapTab {
         }
     }
 
-    /// Whether a key may be dragged: not Fn, and not locked on the Fn layer.
+    /// Whether a key may be dragged: not the built-in Fn-layer functions, whose
+    /// flash entries the firmware never reads.
     fn can_swap(layer: Layer, slot: usize) -> bool {
-        slot != FN_SLOT && !(layer == Layer::Fn && is_fn_locked(slot))
+        !(layer == Layer::Fn && is_fn_locked(slot))
     }
 
     fn open_picker(&mut self, slot: usize) {
@@ -383,7 +384,7 @@ impl KeymapTab {
         self.pending = None;
         self.write = WriteStatus::Idle;
         self.config_note = None;
-        if slot == FN_SLOT || (self.layer == Layer::Fn && is_fn_locked(slot)) {
+        if self.layer == Layer::Fn && is_fn_locked(slot) {
             return;
         }
         if matches!(self.read, ReadState::Ok(_)) {
@@ -742,7 +743,11 @@ impl KeymapTab {
                     RichText::new(format!(
                         "{}{}",
                         printed.label,
-                        printed.sublabel.as_deref().map(|s| format!(" {s}")).unwrap_or_default()
+                        printed
+                            .sublabel
+                            .as_deref()
+                            .map(|s| format!(" {s}"))
+                            .unwrap_or_default()
                     ))
                     .font(semibold(17.0)),
                 );
@@ -761,54 +766,60 @@ impl KeymapTab {
                 });
             });
             ui.add_space(6.0);
-            egui::Grid::new("key-details").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
-                for (name, layer, built) in [
-                    ("Base layer", Layer::Base, None),
-                    ("Fn layer", Layer::Fn, fn_default(k.slot).map(|d| d.name)),
-                ] {
-                    ui.label(RichText::new(name).color(MUTED));
-                    match read.map(|r| (r.map(layer).get(k.slot).copied(), r.raw(layer))) {
-                        None => {
-                            ui.label(RichText::new("not read").color(theme::FAINT));
-                        }
-                        Some((b, raw)) => {
-                            let bytes = hex(read_slot_bytes(raw, k.slot));
-                            ui.horizontal(|ui| {
-                                match b {
-                                    Some(b) if !is_unbound(&b) => {
-                                        ui.label(binding_label(&b, legends));
+            egui::Grid::new("key-details")
+                .num_columns(2)
+                .spacing([24.0, 6.0])
+                .show(ui, |ui| {
+                    for (name, layer, built) in [
+                        ("Base layer", Layer::Base, None),
+                        ("Fn layer", Layer::Fn, fn_default(k.slot).map(|d| d.name)),
+                    ] {
+                        ui.label(RichText::new(name).color(MUTED));
+                        match read.map(|r| (r.map(layer).get(k.slot).copied(), r.raw(layer))) {
+                            None => {
+                                ui.label(RichText::new("not read").color(theme::FAINT));
+                            }
+                            Some((b, raw)) => {
+                                let bytes = hex(read_slot_bytes(raw, k.slot));
+                                ui.horizontal(|ui| {
+                                    match b {
+                                        Some(b) if !is_unbound(&b) => {
+                                            ui.label(binding_label(&b, legends));
+                                        }
+                                        _ => {
+                                            let t = built
+                                                .map(|n| format!("{n} (built in)"))
+                                                .unwrap_or_else(|| "default".into());
+                                            ui.label(RichText::new(t).color(TEXT_2));
+                                        }
                                     }
-                                    _ => {
-                                        let t = built
-                                            .map(|n| format!("{n} (built in)"))
-                                            .unwrap_or_else(|| "default".into());
-                                        ui.label(RichText::new(t).color(TEXT_2));
-                                    }
-                                }
-                                ui.label(RichText::new(bytes).monospace().color(theme::FAINT));
-                            });
+                                    ui.label(RichText::new(bytes).monospace().color(theme::FAINT));
+                                });
+                            }
                         }
+                        ui.end_row();
                     }
-                    ui.end_row();
-                }
-            });
+                });
             ui.add_space(10.0);
-            let disabled: Option<String> = if k.slot == FN_SLOT {
-                Some("The Fn key can't be changed here, so you can't lose the Fn layer.".into())
-            } else if self.layer == Layer::Fn && is_fn_locked(k.slot) {
+            let disabled: Option<String> = if self.layer == Layer::Fn && is_fn_locked(k.slot) {
                 Some(match fn_default(k.slot) {
                     Some(d) => format!(
-                        "Fn + this key is {}, built into the keyboard. It's locked on the Fn layer, as in the official configurator, because the app can't put it back once overwritten. The base layer can still be changed.",
+                        "Fn + this key is {}, built into the keyboard's firmware and tied to this position. Writing a key here has no effect, so it can't be changed. The base layer can still be changed.",
                         d.name
                     ),
-                    None => "Locked on the Fn layer, as in the official configurator. The base layer can still be changed.".into(),
+                    None => "Built into the keyboard's firmware on the Fn layer. The base layer can still be changed.".into(),
                 })
             } else if read.is_none() {
                 Some("Read from the keyboard first.".into())
             } else {
-                let problems = read.map(|r| raw_layer_problems(r.raw(self.layer))).unwrap_or_default();
+                let problems = read
+                    .map(|r| raw_layer_problems(r.raw(self.layer)))
+                    .unwrap_or_default();
                 (!problems.is_empty()).then(|| {
-                    format!("Changes are off: the layer read looks wrong ({}).", problems.join("; "))
+                    format!(
+                        "Changes are off: the layer read looks wrong ({}).",
+                        problems.join("; ")
+                    )
                 })
             };
             match disabled {
@@ -816,7 +827,8 @@ impl KeymapTab {
                     ui.label(RichText::new(t).color(MUTED));
                 }
                 None => {
-                    let label = format!("Change on {} layer", layer_name(self.layer).to_lowercase());
+                    let label =
+                        format!("Change on {} layer", layer_name(self.layer).to_lowercase());
                     if theme::primary(ui, &label, true).clicked() {
                         change = true;
                     }
@@ -1268,7 +1280,9 @@ fn official_target(
     let mut skipped = Vec::new();
     let mut taken = std::collections::HashSet::new();
     for k in &layout.keys {
-        if !KeymapTab::can_swap(layer, k.slot) {
+        // Importing a file never touches the Fn key (the official file stores
+        // it differently) or the built-in Fn-layer keys.
+        if k.slot == FN_SLOT || !KeymapTab::can_swap(layer, k.slot) {
             continue;
         }
         taken.insert(k.slot);
@@ -1318,7 +1332,7 @@ fn swap_patches(
 ) -> Option<Vec<Patch>> {
     let key = |slot| layout.keys.iter().find(|k| k.slot == slot);
     let (ka, kb) = (key(a)?, key(b)?);
-    if a == b || a == FN_SLOT || b == FN_SLOT {
+    if a == b {
         return None;
     }
     let (now_a, now_b) = (read_slot_bytes(raw, a), read_slot_bytes(raw, b));
@@ -1350,7 +1364,6 @@ fn reset_patches(layout: &LayoutDef, raw: &Layer9) -> Vec<(usize, [u8; 4], [u8; 
     layout
         .keys
         .iter()
-        .filter(|k| k.slot != FN_SLOT)
         .filter_map(|k| {
             let old = read_slot_bytes(raw, k.slot);
             let new = default_bytes(&k.default_base);
@@ -1477,14 +1490,17 @@ mod tests {
     }
 
     #[test]
-    fn swap_refuses_fn_same_and_unknown_slots() {
+    fn swap_refuses_same_and_unknown_slots_but_allows_fn() {
         let l = layout(Variant::Iso);
         let a = slot_of(&l, "A");
         let raw = default_base_layer();
-        assert!(swap_patches(&l, Layer::Base, &raw, a, FN_SLOT).is_none());
+        assert!(swap_patches(&l, Layer::Base, &raw, a, FN_SLOT).is_some());
         assert!(swap_patches(&l, Layer::Base, &raw, a, a).is_none());
         assert!(swap_patches(&l, Layer::Base, &raw, a, 143).is_none());
-        assert!(!KeymapTab::can_swap(Layer::Base, FN_SLOT));
+        assert!(KeymapTab::can_swap(Layer::Base, FN_SLOT));
+        let bt1 = (0..143).find(|s| is_fn_locked(*s)).unwrap();
+        assert!(!KeymapTab::can_swap(Layer::Fn, bt1));
+        assert!(KeymapTab::can_swap(Layer::Base, bt1));
     }
 
     #[test]
@@ -1499,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_lists_only_differing_slots_and_never_fn() {
+    fn reset_lists_only_differing_slots_including_fn() {
         for v in [Variant::Ansi, Variant::Iso] {
             let l = layout(v);
             let ins = slot_of(&l, "INS");
@@ -1509,14 +1525,13 @@ mod tests {
                 [1, 2, 3, 4],
             );
             let p = reset_patches(&l, &dirty);
-            assert!(p.iter().all(|c| c.0 != FN_SLOT));
+            assert!(p.iter().any(|c| c.0 == FN_SLOT));
             assert!(p.iter().any(|c| c.0 == ins));
             let mut fixed = dirty;
             for c in &p {
                 fixed = patch_slot(&fixed, c.0, c.2);
             }
             assert!(reset_patches(&l, &fixed).is_empty());
-            assert_eq!(read_slot_bytes(&fixed, FN_SLOT), [1, 2, 3, 4]);
         }
     }
 

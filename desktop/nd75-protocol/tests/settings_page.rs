@@ -138,3 +138,17 @@ fn sleep_blank_pages_start_from_factory_and_values_above_three_read_as_default()
         assert_eq!(sleep_preset(&p), shown);
     }
 }
+
+#[test]
+fn set_flag_changes_only_its_byte() {
+    let (mut d, st) = device();
+    let before = st.lock().unwrap().settings;
+    let got = d.set_flag(Flag::FnLatch, true).unwrap();
+    assert_eq!(got, [false, true, false, false]);
+    let s = st.lock().unwrap();
+    let mut want = before;
+    want[5] = 1;
+    assert_eq!(s.settings, want);
+    assert_eq!(s.settings_writes, 1);
+    assert!(!s.ops.contains(&0x28) && !s.ops.contains(&0x38) && !s.ops.contains(&0x20));
+}

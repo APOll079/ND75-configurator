@@ -62,6 +62,52 @@ pub fn with_sleep(read: &Packet, preset: u8) -> Result<Packet> {
     Ok(page)
 }
 
+/// On/off options kept in single bytes of the settings page (static RE of
+/// firmware V1.01, see docs/FIRMWARE_NOTES.md; not seen on hardware).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flag {
+    /// `[2]`: block Alt+Tab (lasts until the keyboard loses power).
+    BlockAltTab,
+    /// `[3]`: block Alt+F4 (lasts until the keyboard loses power).
+    BlockAltF4,
+    /// `[4]`: drop the Windows and Menu keys (Windows mode only).
+    WinLock,
+    /// `[5]`: a press of Fn latches it on and off.
+    FnLatch,
+}
+
+impl Flag {
+    pub const ALL: [Flag; 4] = [
+        Flag::WinLock,
+        Flag::FnLatch,
+        Flag::BlockAltTab,
+        Flag::BlockAltF4,
+    ];
+
+    pub fn byte(self) -> usize {
+        match self {
+            Flag::BlockAltTab => 2,
+            Flag::BlockAltF4 => 3,
+            Flag::WinLock => 4,
+            Flag::FnLatch => 5,
+        }
+    }
+}
+
+/// Which flags a page has switched on.
+pub fn flags(page: &Packet) -> [bool; 4] {
+    Flag::ALL.map(|f| page[f.byte()] != 0)
+}
+
+/// The page to write with `flag` set to `on`, from the page just read.
+/// Writes exactly 0 or 1 so no other bit of the byte is touched.
+pub fn with_flag(read: &Packet, flag: Flag, on: bool) -> Result<Packet> {
+    let mut page = editable_page(read)?;
+    page[flag.byte()] = on as u8;
+    apply_terminator(&mut page);
+    Ok(page)
+}
+
 fn editable_page(read: &Packet) -> Result<Packet> {
     let page = if read.iter().all(|&b| b == 0xff) || read.iter().all(|&b| b == 0) {
         factory_settings_page()
@@ -73,4 +119,43 @@ fn editable_page(read: &Packet) -> Result<Packet> {
         ));
     };
     Ok(page)
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+
+    #[test]
+    fn flag_changes_only_its_byte() {
+        let mut read = factory_settings_page();
+        read[1] = 1;
+        let w = with_flag(&read, Flag::WinLock, true).unwrap();
+        for i in 0..64 {
+            if i == 4 {
+                assert_eq!(w[i], 1);
+            } else {
+                assert_eq!(w[i], read[i], "byte {i}");
+            }
+        }
+        assert_eq!(flags(&w), [true, false, false, false]);
+        let back = with_flag(&w, Flag::WinLock, false).unwrap();
+        assert_eq!(back, read);
+    }
+
+    #[test]
+    fn each_flag_has_its_byte() {
+        let base = factory_settings_page();
+        for f in Flag::ALL {
+            let w = with_flag(&base, f, true).unwrap();
+            assert_eq!(w[f.byte()], 1);
+            assert_eq!(flags(&w).iter().filter(|&&b| b).count(), 1);
+        }
+    }
+
+    #[test]
+    fn bad_page_is_refused() {
+        let mut bad = factory_settings_page();
+        bad[63] = 0;
+        assert!(with_flag(&bad, Flag::FnLatch, true).is_err());
+    }
 }

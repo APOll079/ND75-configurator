@@ -223,10 +223,17 @@ keyboard.
 - Keymap writes always: re-read layer → refuse if it changed since the UI's
   read → patch only the target slots (unknown bytes preserved) → write →
   read back. Undo restores the whole layer. Reset base layer skips slots
-  stored as 00000000 and the Fn key.
+  stored as 00000000; it now includes the Fn key.
 - Fn layer: the official tool stores plain keys on the Fn layer too (Fn+A
   sends A); the board shows built-in Fn functions (red) only where the Fn slot
   is empty.
+- Every key can be edited or dragged except the built-in Fn-layer
+  functions (BT, RGB effect/colour, brightness, speed, Reset, X). Static RE
+  (FIRMWARE_NOTES.md, "Fn-layer built-ins"): they are tied to the physical
+  position through a ROM table, flash entries there are never read, and they
+  work only while Fn is held, so no key can be given them. The Fn key itself
+  is editable; whether the firmware honours that entry is unconfirmed.
+  Official-profile import skips those keys and the Fn key.
 - Macro run-mode/count live in the **key binding** (`[6,idx,mode,count]`),
   not in the macro data. Writing macros replaces **all** macros.
 - Macro recording handles egui `Event::Copy/Cut/Paste` (otherwise Ctrl+C
@@ -266,13 +273,14 @@ keyboard.
    that (clock fix, lighting favourites/preview, label sets, typed and long
    macros, all new Screen features) is tested against `FakeNd75` only.
    ANSI has only been tested against `FakeNd75`.
-2. Win-Mac / Win lock rows do nothing on firmware V1.01 (checked by hand,
-   see FIRMWARE_NOTES.md). Kept until the owner decides. Sleep now uses the
-   real settings-page mechanism (see the protocol table) instead of the
-   ignored 0x28 packet; its time unit is still not H-confidence (the UI
-   keeps the Off/1/2/3 labels, not minutes), but tracing SysTick's actual
-   init narrowed it to most likely 6 s / 30 s / 3 min (see
-   FIRMWARE_NOTES.md, "round 2").
+2. The Operating system row (Fn+A / Fn+S) sends the 0x28 packet, which
+   firmware V1.01 ignores; no working mechanism is known. Settings has four
+   rows built on settings-page bytes (static RE only, never on hardware):
+   Windows key lock `[4]`, Fn lock `[5]`, Block Alt+Tab `[2]`, Block Alt+F4
+   `[3]` (`Flag` in `settings_page.rs`, one read-modify-write each, applied on
+   click). `[2]`/`[3]` are not loaded at boot, so they reset on power loss.
+   `[1]` is a dead field and is never written. Sleep uses `[6]`; its time
+   unit is probably 6 s / 30 s / 3 min (FIRMWARE_NOTES.md, "round 2").
 3. Long macro delays (> 2.55 s) are split into repeated events; unconfirmed
    on hardware.
 4. Lighting brightness/speed ranges assumed 0–6 (manual: six levels).
