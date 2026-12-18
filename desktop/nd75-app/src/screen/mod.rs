@@ -467,6 +467,9 @@ pub struct ScreenTab {
     live_at: Instant,
 
     picture: Option<Picture>,
+    /// An edit to put on the picture being loaded.
+    pending_edit: Option<picture::Edit>,
+    push_after_picture: bool,
     picture_rx: Option<Receiver<Result<Picture, String>>>,
     file_rx: Option<Receiver<Option<PathBuf>>>,
     path_input: String,
@@ -520,6 +523,8 @@ impl ScreenTab {
             live: Live::new(),
             live_at: Instant::now(),
             picture: None,
+            pending_edit: None,
+            push_after_picture: false,
             picture_rx: None,
             file_rx: None,
             path_input: String::new(),
@@ -836,9 +841,15 @@ impl ScreenTab {
                 self.frame_at = Instant::now();
                 self.dirty = true;
                 match res {
-                    Ok(p) => {
+                    Ok(mut p) => {
+                        if let Some(e) = self.pending_edit.take() {
+                            p.set_edit(e);
+                        }
                         self.picture = Some(p);
                         self.status = Status::None;
+                        if std::mem::take(&mut self.push_after_picture) {
+                            self.push_picture(send);
+                        }
                     }
                     Err(e) => self.status = Status::Error(e),
                 }
@@ -893,13 +904,14 @@ impl ScreenTab {
     }
 
     fn push_picture(&mut self, send: &dyn Fn(Cmd)) {
-        let Some(p) = &self.picture else { return };
-        let rgba: Vec<u8> = p.frames.iter().flatten().copied().collect();
+        let Some(p) = &mut self.picture else { return };
+        let rgba = p.all_frames();
+        let delays = p.delays.clone();
         self.sending = Some((0, 0));
         self.status = Status::None;
         send(Cmd::Upload {
             rgb565: rgba_to_rgb565(&rgba),
-            frame_delays: p.delays.clone(),
+            frame_delays: delays,
         });
     }
 
@@ -1003,10 +1015,10 @@ impl ScreenTab {
         }
         if self.mode == Mode::Picture {
             if let Some(p) = &self.picture {
-                if p.frames.len() > 1 {
+                if p.len() > 1 {
                     let delay = Duration::from_millis((p.delays[self.frame] as u64).max(40));
                     if now.duration_since(self.frame_at) >= delay {
-                        self.frame = (self.frame + 1) % p.frames.len();
+                        self.frame = (self.frame + 1) % p.len();
                         self.frame_at = now;
                         self.dirty = true;
                     }
@@ -1039,7 +1051,10 @@ impl ScreenTab {
         }
         self.dirty = false;
         let rgba = match self.mode {
-            Mode::Picture => self.picture.as_ref().map(|p| p.frames[self.frame].clone()),
+            Mode::Picture => {
+                let i = self.frame;
+                self.picture.as_mut().map(|p| p.frame(i).to_vec())
+            }
             _ => self.render().map(|c| c.rgba),
         };
         let rgba = rgba.unwrap_or_else(|| [0u8, 0, 0, 255].repeat(SCREEN_WIDTH * SCREEN_HEIGHT));
@@ -1388,14 +1403,15 @@ impl ScreenTab {
                     self.pick_file(ctx);
                 }
                 if let Some(p) = &self.picture {
-                    let frames = if p.frames.len() > 1 {
-                        format!(", {} frames", p.frames.len())
+                    let frames = if p.len() > 1 {
+                        format!(", {} frames", p.len())
                     } else {
                         String::new()
                     };
                     ui.label(RichText::new(format!("{}{frames}", p.name)).color(TEXT_2));
                 }
             });
+            self.edit_controls(ui);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Or paste a path:").color(MUTED));
                 let r = ui.add(
@@ -1412,6 +1428,48 @@ impl ScreenTab {
                 }
             });
         });
+    }
+
+    /// Zoom, position, turn and tone for the loaded picture.
+    fn edit_controls(&mut self, ui: &mut Ui) {
+        let Some(p) = &mut self.picture else { return };
+        let mut e = p.edit;
+        ui.add_space(8.0);
+        let pct = |v: f32| format!("{v:+.0}");
+        theme::slider(ui, "Zoom", &mut e.zoom, 1.0..=4.0, &|v| format!("{v:.1}×"));
+        theme::slider(ui, "Left, right", &mut e.pan_x, -1.0..=1.0, &|_| {
+            String::new()
+        });
+        theme::slider(ui, "Up, down", &mut e.pan_y, -1.0..=1.0, &|_| String::new());
+        let (mut b, mut c) = (e.brightness as f32, e.contrast as f32);
+        theme::slider(ui, "Brightness", &mut b, -100.0..=100.0, &pct);
+        theme::slider(ui, "Contrast", &mut c, -100.0..=100.0, &pct);
+        (e.brightness, e.contrast) = (b.round() as i32, c.round() as i32);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(92.0, 22.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_size(vec2(92.0, 22.0));
+                    ui.label(RichText::new("Rotate").color(MUTED))
+                },
+            );
+            if theme::secondary(ui, "Left", true).clicked() {
+                e.turns = (e.turns + 3) % 4;
+            }
+            if theme::secondary(ui, "Right", true).clicked() {
+                e.turns = (e.turns + 1) % 4;
+            }
+            if theme::secondary(ui, "Reset", e != picture::Edit::default()).clicked() {
+                e = picture::Edit::default();
+            }
+        });
+        if e != p.edit {
+            p.set_edit(e);
+            self.dirty = true;
+        }
+        ui.add_space(6.0);
     }
 
     fn colours_section(&mut self, ui: &mut Ui) {
