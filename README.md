@@ -1,4 +1,4 @@
-# control-room-iso
+# ND75-configurator
 
 A native Linux app for the **Chilkey ND75**, ISO and ANSI, written in Rust, so
 you don't need the official web configurator. Keymap, lighting, macros, the keyboard's
