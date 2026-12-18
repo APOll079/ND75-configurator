@@ -291,6 +291,19 @@ times, 2 stop when pressed again, 3 play while held, 4 click to play.
 
 ---
 
+## 6b. What the firmware says
+
+The firmware (SN32F290, V1.01) was read statically; details per opcode are in
+`FIRMWARE_NOTES.md`. In short:
+
+- `0x14` reads macros back (≤ 48 packets). `0x15` must never exceed 48 packets.
+- `0x22`/`0x23`: per-key RGB, 144 × `[slot, R, G, B]`.
+- `0x16`/`0x17`: 1-packet settings page (sleep preset `[6]`, debounce `[8]`).
+- `0x28` only parses the clock (`[2]=0x5A`). The `[3]`=0x10/0x20/0x30 packets are ignored.
+- `0x05` is static (VID/PID/version). `0xF0` saves state to flash; it is not a serial query.
+- `0xF6`: ACK `[4]` = battery bucket 0..5.
+- Dangerous: the bootloader magic report, `0x38` (writes external flash from 0), `0x20`.
+
 ## 7. Known broken / quirky behavior in the official driver
 
 These are bugs in Chilkey's own configurator we should fix:

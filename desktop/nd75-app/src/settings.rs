@@ -20,6 +20,8 @@ pub struct SettingsTab {
     win_locked: bool,
     /// What was last sent, for the result text.
     win_sent: bool,
+    /// Debounce preset 1..=5 as last read from the keyboard.
+    debounce: u8,
     /// Result per action ("clock", "os", ...).
     pub results: HashMap<&'static str, Result<(), String>>,
 }
@@ -32,7 +34,23 @@ impl SettingsTab {
             sleep2: 30,
             win_locked: false,
             win_sent: false,
+            debounce: 2,
             results: HashMap::new(),
+        }
+    }
+
+    /// The keyboard's debounce preset, after a read (on connect) or a write.
+    pub fn on_debounce(&mut self, wrote: bool, r: Result<u8, String>) {
+        match r {
+            Ok(v) => {
+                self.debounce = v;
+                if wrote {
+                    self.results.insert("debounce", Ok(()));
+                }
+            }
+            Err(e) => {
+                self.results.insert("debounce", Err(e));
+            }
         }
     }
 
@@ -138,6 +156,25 @@ impl SettingsTab {
                     },
                 );
             });
+
+            row(
+                ui,
+                "Key debounce",
+                "1 is fastest, 2 the default, 5 the slowest.",
+                |ui| {
+                    theme::segmented(
+                        ui,
+                        "",
+                        &mut self.debounce,
+                        &[(1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")],
+                    );
+                    if theme::secondary(ui, "Apply", true).clicked() {
+                        self.results.remove("debounce");
+                        send(Cmd::SetDebounce(self.debounce));
+                    }
+                    self.result(ui, "debounce", "Applied.");
+                },
+            );
         });
 
         ui.add_space(22.0);

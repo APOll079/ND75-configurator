@@ -14,6 +14,8 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError}
 use std::thread;
 use std::time::{Duration, Instant};
 
+const BATTERY_EVERY: Duration = Duration::from_secs(60);
+
 pub enum Change {
     /// Set one slot to these 4 bytes, keeping every other byte.
     Slot { slot: usize, bytes: [u8; 4] },
@@ -54,6 +56,8 @@ pub enum Cmd {
     },
     /// Replace every macro on the keyboard (macros::encode_macros output).
     WriteMacros(Vec<Packet>),
+    /// Set the key debounce preset (1..=5): read, change that byte, write, read back.
+    SetDebounce(u8),
     /// Keep the clock or weather on the screen up to date (None stops).
     Keep(Option<Job>),
 }
@@ -77,6 +81,13 @@ pub enum Event {
     Wrote(Source, Result<Written, String>),
     /// Screen upload progress: chunks sent, total chunks.
     UploadProgress(usize, usize),
+    /// Battery bucket 0..=5; None when the keyboard didn't answer.
+    Battery(Option<u8>),
+    /// Debounce preset read from the keyboard; `wrote` when it follows a write.
+    Debounce {
+        wrote: bool,
+        result: Result<u8, String>,
+    },
     Done {
         what: &'static str,
         result: Result<(), String>,
@@ -116,8 +127,17 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
     };
 
     let mut keep = Keeper::default();
+    // When the battery is read next (only while connected).
+    let mut battery_due: Option<Instant> = None;
     loop {
-        let cmd = match keep.wait() {
+        let wait = [
+            keep.wait(),
+            battery_due.map(|t| t.saturating_duration_since(Instant::now())),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let cmd = match wait {
             None => match rx.recv() {
                 Ok(c) => Some(c),
                 Err(_) => break,
@@ -129,9 +149,27 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context) {
             },
         };
         if let Some(cmd) = cmd {
+            let connecting = matches!(cmd, Cmd::Connect { .. });
             handle(cmd, &mut dev, &mut keep, &emit);
+            match (&mut dev, connecting) {
+                (None, _) => battery_due = None,
+                (Some(d), true) => {
+                    emit(Event::Debounce {
+                        wrote: false,
+                        result: d.debounce().map_err(|e| e.to_string()),
+                    });
+                    battery_due = Some(Instant::now());
+                }
+                _ => {}
+            }
         }
         keep.run(dev.as_mut(), &emit);
+        if let (Some(d), Some(t)) = (dev.as_mut(), battery_due) {
+            if Instant::now() >= t {
+                emit(Event::Battery(d.battery_level().unwrap_or(None)));
+                battery_due = Some(Instant::now() + BATTERY_EVERY);
+            }
+        }
     }
 }
 
@@ -221,6 +259,16 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                     None => Err("Not connected".into()),
                 };
                 emit(Event::Done { what, result });
+            }
+            Cmd::SetDebounce(preset) => {
+                let result = match dev.as_mut() {
+                    Some(d) => d.set_debounce(preset).map_err(|e| e.to_string()),
+                    None => Err("Not connected".into()),
+                };
+                emit(Event::Debounce {
+                    wrote: true,
+                    result,
+                });
             }
             Cmd::WriteMacros(packets) => {
                 let result = match dev.as_mut() {

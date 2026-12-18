@@ -25,6 +25,9 @@ pub mod op {
     pub const WRITE_RGB_STATE: u8 = 0x13;
     /// Write every macro (after BEGIN_TX_MACROS); `[8]` = packet count.
     pub const WRITE_MACROS: u8 = 0x15;
+    /// Settings page (1 packet): read / write.
+    pub const READ_SETTINGS: u8 = 0x16;
+    pub const WRITE_SETTINGS: u8 = 0x17;
     pub const BEGIN_TX: u8 = 0x18;
     pub const BEGIN_TX_RGB: u8 = 0x19;
     /// The official configurator opens a macro write with this.
@@ -34,6 +37,8 @@ pub mod op {
     pub const WRITE_CONFIG: u8 = 0x28;
     pub const TFT_BEGIN: u8 = 0x72;
     pub const SERIAL: u8 = 0xf0;
+    /// Battery bucket in the ACK's `[4]`; needs no END.
+    pub const READ_BATTERY: u8 = 0xf6;
 }
 
 /// Payload packets after a keymap write opcode.
