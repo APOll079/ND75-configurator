@@ -15,32 +15,20 @@ fn sample() -> ClockTime {
 }
 
 #[test]
-fn time_sync_payload_matches_official_bundle_byte_for_byte() {
-    let p = time_sync_payload(&sample(), true);
+fn time_sync_payload_matches_official_bundle() {
+    let p = time_sync_payload(&sample());
     assert_eq!(p.len(), 64);
-    assert_eq!(p[3], 0x26);
-    assert_eq!(p[4], 0x05);
-    assert_eq!(p[5], 0x24);
-    assert_eq!(p[6], 0x13);
-    assert_eq!(p[7], 0x05);
-    assert_eq!(p[8], 0x30);
-    assert_eq!(p[10], 0x00);
+    assert_eq!((p[0], p[1], p[2]), (0x00, 0x01, 0x5a));
+    assert_eq!(
+        (p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10]),
+        (26, 5, 24, 13, 5, 30, 0, 0)
+    );
     assert_eq!(p[62], TERMINATOR_HI);
     assert_eq!(p[63], TERMINATOR_LO);
 }
 
 #[test]
-fn time_sync_plain_variant_uses_plain_numbers() {
-    let p = time_sync_payload(&sample(), false);
-    assert_eq!(
-        (p[3], p[4], p[5], p[6], p[7], p[8], p[10]),
-        (26, 5, 24, 13, 5, 30, 0)
-    );
-    assert_eq!((p[62], p[63]), (0xaa, 0x55));
-}
-
-#[test]
-fn bcd_packs_decimal_digits() {
+fn time_sync_uses_plain_numbers() {
     let t = ClockTime {
         year: 2026,
         month: 12,
@@ -50,10 +38,10 @@ fn bcd_packs_decimal_digits() {
         second: 59,
         weekday: 6,
     };
-    let p = time_sync_payload(&t, true);
+    let p = time_sync_payload(&t);
     assert_eq!(
         (p[3], p[4], p[5], p[6], p[7], p[8], p[10]),
-        (0x26, 0x12, 0x31, 0x23, 0x47, 0x59, 0x06)
+        (26, 12, 31, 23, 47, 59, 6)
     );
 }
 

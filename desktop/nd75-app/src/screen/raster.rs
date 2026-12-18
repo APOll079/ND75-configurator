@@ -10,17 +10,38 @@ pub type Rgb = [u8; 3];
 pub const W: usize = SCREEN_WIDTH;
 pub const H: usize = SCREEN_HEIGHT;
 
-fn font() -> &'static FontRef<'static> {
-    static F: OnceLock<FontRef<'static>> = OnceLock::new();
-    F.get_or_init(|| {
-        FontRef::try_from_slice(include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf"))
-            .expect("embedded font is valid")
-    })
+/// The bundled typefaces a screen can use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Face {
+    Mono,
+    Sans,
+    SansBold,
 }
 
-fn scale_for(size: f32) -> PxScale {
+fn font_in(face: Face) -> &'static FontRef<'static> {
+    static MONO: OnceLock<FontRef<'static>> = OnceLock::new();
+    static SANS: OnceLock<FontRef<'static>> = OnceLock::new();
+    static SANS_BOLD: OnceLock<FontRef<'static>> = OnceLock::new();
+    let (cell, bytes): (_, &'static [u8]) = match face {
+        Face::Mono => (
+            &MONO,
+            include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf"),
+        ),
+        Face::Sans => (
+            &SANS,
+            include_bytes!("../../assets/fonts/IBMPlexSans-Medium.ttf"),
+        ),
+        Face::SansBold => (
+            &SANS_BOLD,
+            include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+        ),
+    };
+    cell.get_or_init(|| FontRef::try_from_slice(bytes).expect("embedded font is valid"))
+}
+
+fn scale_for(face: Face, size: f32) -> PxScale {
     // ab_glyph scales by ascent+descent; canvas font sizes are em sizes.
-    let f = font();
+    let f = font_in(face);
     let k = f.height_unscaled() / f.units_per_em().unwrap_or(1000.0);
     PxScale::from(size * k)
 }
@@ -40,9 +61,18 @@ pub enum VAlign {
 
 /// Width of a line of text, in pixels.
 pub fn text_width(s: &str, size: f32, bold: bool) -> f32 {
-    let sf = font().as_scaled(scale_for(size));
+    text_width_in(Face::Mono, s, size, bold)
+}
+
+/// Width in a chosen typeface. Only the mono face is thickened by "bold".
+pub fn text_width_in(face: Face, s: &str, size: f32, bold: bool) -> f32 {
+    let sf = font_in(face).as_scaled(scale_for(face, size));
     let w: f32 = s.chars().map(|c| sf.h_advance(sf.glyph_id(c))).sum();
-    w + if bold { size / 28.0 } else { 0.0 }
+    w + if bold && face == Face::Mono {
+        size / 28.0
+    } else {
+        0.0
+    }
 }
 
 /// Greedy word wrap, like the web's `wrapText`.
@@ -207,9 +237,27 @@ impl Canvas {
         c: Rgb,
         alpha: f32,
     ) {
-        let f = font();
-        let sf = f.as_scaled(scale_for(size));
-        let w = text_width(s, size, bold);
+        self.text_in(Face::Mono, s, x, y, size, bold, h, v, c, alpha);
+    }
+
+    /// Like [`Canvas::text`] in a chosen typeface.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_in(
+        &mut self,
+        face: Face,
+        s: &str,
+        x: f32,
+        y: f32,
+        size: f32,
+        bold: bool,
+        h: HAlign,
+        v: VAlign,
+        c: Rgb,
+        alpha: f32,
+    ) {
+        let f = font_in(face);
+        let sf = f.as_scaled(scale_for(face, size));
+        let w = text_width_in(face, s, size, bold);
         let x0 = match h {
             HAlign::Left => x,
             HAlign::Center => x - w / 2.0,
@@ -220,7 +268,11 @@ impl Canvas {
             VAlign::Middle => y + (sf.ascent() + sf.descent()) / 2.0,
         };
         let mut mask = vec![0f32; W * H];
-        let offsets: &[f32] = if bold { &[0.0, size / 28.0] } else { &[0.0] };
+        let offsets: &[f32] = if bold && face == Face::Mono {
+            &[0.0, size / 28.0]
+        } else {
+            &[0.0]
+        };
         for off in offsets {
             let mut cx = x0 + off;
             for ch in s.chars() {

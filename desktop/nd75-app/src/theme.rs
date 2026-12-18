@@ -350,3 +350,62 @@ pub fn card_frame() -> egui::Frame {
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::same(18))
 }
+
+/// A labelled slider: thin track, round handle, the value written after it.
+pub fn slider(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    text: &dyn Fn(f32) -> String,
+) -> bool {
+    let (lo, hi) = (*range.start(), *range.end());
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(92.0, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(Vec2::new(92.0, 22.0));
+                ui.label(RichText::new(label).color(MUTED))
+            },
+        );
+        let (rect, r) = ui.allocate_exact_size(Vec2::new(220.0, 22.0), Sense::click_and_drag());
+        if let Some(p) = r.interact_pointer_pos() {
+            let t = ((p.x - rect.left() - 7.0) / (rect.width() - 14.0)).clamp(0.0, 1.0);
+            let v = lo + t * (hi - lo);
+            if v != *value {
+                *value = v;
+                changed = true;
+            }
+        }
+        let t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let x = rect.left() + 7.0 + t * (rect.width() - 14.0);
+        let y = rect.center().y;
+        let p = ui.painter();
+        p.line_segment(
+            [
+                egui::pos2(rect.left() + 7.0, y),
+                egui::pos2(rect.right() - 7.0, y),
+            ],
+            Stroke::new(3.0_f32, LINE_STRONG),
+        );
+        p.line_segment(
+            [egui::pos2(rect.left() + 7.0, y), egui::pos2(x, y)],
+            Stroke::new(3.0_f32, TEXT),
+        );
+        p.circle(
+            egui::pos2(x, y),
+            7.0,
+            if r.hovered() || r.dragged() {
+                TEXT
+            } else {
+                SURFACE
+            },
+            Stroke::new(2.0_f32, TEXT),
+        );
+        ui.label(RichText::new(text(*value)).color(TEXT_2));
+        r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    });
+    changed
+}

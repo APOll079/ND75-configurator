@@ -6,11 +6,18 @@ use crate::worker::Cmd;
 use eframe::egui::{self, Key, Modifiers, RichText, Ui};
 use nd75_data::labels::binding_label;
 use nd75_data::legends::LegendSet;
-use nd75_protocol::macros::{encode_macros, MacroStep, RunMode, MAX_MACROS, MAX_STEPS};
+use nd75_data::typing::text_to_steps;
+use nd75_protocol::macros::{
+    encode_macros, encoded_len, MacroStep, RunMode, MAX_MACROS, MAX_STEPS,
+};
 use nd75_protocol::KeyBinding;
 use std::time::Instant;
 
 pub const STORAGE_KEY: &str = "macros";
+
+/// Longest wait the editor takes for one step, in ms. Over 2.55 s the
+/// protocol crate splits it into extra events.
+const MAX_DELAY_MS: u32 = 300_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Macro {
@@ -31,6 +38,8 @@ pub struct MacrosTab {
     selected: usize,
     recording: Option<Recording>,
     confirm: bool,
+    text: String,
+    text_note: Option<(bool, String)>,
     pub sending: bool,
     pub status: Option<Result<(), String>>,
     /// The list as last written, to tell whether the keyboard is behind.
@@ -45,6 +54,8 @@ impl MacrosTab {
             selected: 0,
             recording: None,
             confirm: false,
+            text: String::new(),
+            text_note: None,
             sending: false,
             status: None,
             written: None,
@@ -146,6 +157,8 @@ impl MacrosTab {
             );
             ui.add_space(12.0);
             ui.vertical(|ui| {
+                theme::panel(ui, |ui| self.text_ui(ui, legends));
+                ui.add_space(12.0);
                 theme::panel(ui, |ui| self.data_ui(ui, legends));
                 ui.add_space(12.0);
                 theme::panel(ui, |ui| self.mode_ui(ui));
@@ -205,6 +218,52 @@ impl MacrosTab {
                     .color(MUTED)
                     .size(13.0),
             );
+        }
+    }
+
+    /// Type text, add it as key steps for the chosen label set.
+    fn text_ui(&mut self, ui: &mut Ui, legends: LegendSet) {
+        theme::heading(ui, "Type text");
+        ui.add_space(6.0);
+        let idle = self.recording.is_none() && self.list.get(self.selected).is_some();
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                idle,
+                egui::TextEdit::singleline(&mut self.text)
+                    .desired_width(ui.available_width() - 90.0),
+            );
+            if theme::secondary(ui, "Add", idle && !self.text.is_empty()).clicked() {
+                let typed = text_to_steps(&self.text, legends);
+                let m = &mut self.list[self.selected];
+                let free = MAX_STEPS.saturating_sub(encoded_len(&m.steps));
+                let mut msg = Vec::new();
+                if typed.steps.len() > free {
+                    self.text_note = Some((
+                        false,
+                        format!(
+                            "Too long: needs {} steps, {free} of {MAX_STEPS} free.",
+                            typed.steps.len()
+                        ),
+                    ));
+                    return;
+                }
+                if !typed.skipped.is_empty() {
+                    let list: String = typed.skipped.iter().collect();
+                    msg.push(format!(
+                        "Not on the {} layout, left out: {list}",
+                        legends.name()
+                    ));
+                }
+                m.steps.extend(typed.steps);
+                self.text.clear();
+                self.text_note = Some((msg.is_empty(), msg.join(" ")));
+            }
+        });
+        if let Some((ok, t)) = &self.text_note {
+            if !t.is_empty() {
+                ui.add_space(4.0);
+                theme::note(ui, *ok, t);
+            }
         }
     }
 
@@ -294,13 +353,13 @@ impl MacrosTab {
                                 .add_enabled(
                                     !recording,
                                     egui::DragValue::new(&mut ms)
-                                        .range(10..=2550)
+                                        .range(10..=MAX_DELAY_MS)
                                         .speed(10)
                                         .suffix(" ms"),
                                 )
                                 .changed()
                             {
-                                s.delay = (ms / 10).clamp(1, 255) as u8;
+                                s.delay = (ms / 10).clamp(1, MAX_DELAY_MS / 10) as u16;
                             }
                             ui.horizontal(|ui| {
                                 ui.add_enabled_ui(!recording && i > 0, |ui| {
@@ -330,6 +389,15 @@ impl MacrosTab {
             Some((i, -1)) => m.steps.swap(i, i - 1),
             Some((i, _)) => m.steps.swap(i, i + 1),
             None => {}
+        }
+        let used = encoded_len(&m.steps);
+        if used > m.steps.len() || used > MAX_STEPS {
+            ui.add_space(6.0);
+            theme::note(
+                ui,
+                used <= MAX_STEPS,
+                &format!("{used} of {MAX_STEPS} steps, long waits take extra steps."),
+            );
         }
         let downs = m.steps.iter().filter(|s| s.down).count();
         let ups = m.steps.len() - downs;
@@ -439,7 +507,7 @@ impl MacrosTab {
                 return;
             }
             let now = Instant::now();
-            let ticks = ((now - rec.last).as_millis() / 10).clamp(1, 255) as u8;
+            let ticks = ((now - rec.last).as_millis() / 10).clamp(1, 255) as u16;
             if let Some(prev) = m.steps.last_mut() {
                 prev.delay = ticks;
             }
@@ -506,7 +574,7 @@ fn from_json(s: &str) -> Vec<Macro> {
                     Some(MacroStep {
                         usage: s[0].as_u64()? as u8,
                         down: s[1].as_bool()?,
-                        delay: s[2].as_u64()? as u8,
+                        delay: s[2].as_u64()?.min(MAX_DELAY_MS as u64 / 10) as u16,
                     })
                 })
                 .take(MAX_STEPS)

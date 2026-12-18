@@ -6,9 +6,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod background;
+mod colour_picker;
 mod config_file;
 mod keyboard;
 mod keymap;
+mod light_preview;
 mod lighting;
 mod macros;
 mod screen;
@@ -64,6 +66,7 @@ const K_LEGENDS: &str = "legends";
 const K_CASE: &str = "case";
 const K_SCREEN_COLOURS: &str = "screen-colours";
 const K_TAB: &str = "tab";
+const K_SCREEN: &str = "screen";
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -73,10 +76,10 @@ impl App {
             Some("ansi") => Variant::Ansi,
             _ => Variant::Iso,
         };
-        let legends = match get(K_LEGENDS).as_deref() {
-            Some("us") => LegendSet::Us,
-            _ => LegendSet::Swedish,
-        };
+        let legends = get(K_LEGENDS)
+            .as_deref()
+            .and_then(LegendSet::from_key)
+            .unwrap_or_default();
         let tab = match get(K_TAB).as_deref() {
             Some("lighting") => Tab::Lighting,
             Some("settings") => Tab::Settings,
@@ -90,6 +93,9 @@ impl App {
         let mut screen = screen::ScreenTab::new();
         if let Some(c) = get(K_SCREEN_COLOURS) {
             screen.set_custom_colours(&c);
+        }
+        if let Some(j) = get(K_SCREEN) {
+            screen.restore(&cc.egui_ctx, &j);
         }
         if !want_fake && background::stop_running() {
             if let Some(job) = background::load_job() {
@@ -108,7 +114,7 @@ impl App {
             case: keyboard::CaseColor::from_key(&get(K_CASE).unwrap_or_default()),
             layout: layout(variant),
             keymap: keymap::KeymapTab::new(),
-            lighting: lighting::LightingTab::new(),
+            lighting: lighting::LightingTab::new(get(lighting::STORAGE_KEY)),
             macros: macros::MacrosTab::new(get(macros::STORAGE_KEY)),
             settings: settings::SettingsTab::new(),
             screen,
@@ -414,6 +420,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(K_SCREEN_COLOURS, self.screen.custom_colours());
+        storage.set_string(K_SCREEN, self.screen.settings_json());
         storage.set_string(
             K_VARIANT,
             match self.variant {
@@ -422,16 +429,10 @@ impl eframe::App for App {
             }
             .into(),
         );
-        storage.set_string(
-            K_LEGENDS,
-            match self.legends {
-                LegendSet::Swedish => "sv",
-                LegendSet::Us => "us",
-            }
-            .into(),
-        );
+        storage.set_string(K_LEGENDS, self.legends.key().into());
         storage.set_string(K_CASE, self.case.key().into());
         storage.set_string(macros::STORAGE_KEY, self.macros.to_json());
+        storage.set_string(lighting::STORAGE_KEY, self.lighting.to_json());
         storage.set_string(
             K_TAB,
             match self.tab {
