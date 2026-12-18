@@ -1,7 +1,7 @@
 # control-room-iso
 
-A native Linux app for the **Chilkey ND75 ISO**, written in Rust, so you don't
-need the official web configurator. Keymap, lighting, macros, the keyboard's
+A native Linux app for the **Chilkey ND75**, ISO and ANSI, written in Rust, so
+you don't need the official web configurator. Keymap, lighting, macros, the keyboard's
 screen and settings. See [desktop/README.md](desktop/README.md) for what each
 tab does.
 
@@ -35,5 +35,5 @@ MIT. See `LICENSE`.
 A fork of [cbrwe/control-room](https://github.com/cbrwe/control-room) by HVW8
 Labs, which reverse-engineered the ND75 protocol from Chilkey's web
 configurator. This fork replaces its web app with the Rust app, adds the ISO
-layout, and takes macros, mouse scroll and lighting details from the official
+layout next to ANSI, and takes macros, mouse scroll and lighting details from the official
 configurator's code.

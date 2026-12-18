@@ -1,7 +1,7 @@
 # ND75 desktop app (Rust)
 
-A native Linux app for the Chilkey ND75, made for the ISO board (ANSI works
-too). It talks to the keyboard over USB with
+A native Linux app for the Chilkey ND75, ISO and ANSI (pick yours under
+Settings → Layout). It talks to the keyboard over USB with
 [hidapi](https://crates.io/crates/hidapi) and draws its window with
 [egui](https://github.com/emilk/egui); no browser needed.
 
