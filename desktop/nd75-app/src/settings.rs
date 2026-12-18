@@ -1,22 +1,21 @@
 //! Settings tab. Port of `SettingsView.tsx` (without screen language).
 
 use crate::keyboard::CaseColor;
-use crate::theme::{self, medium, MUTED, TEXT_2};
+use crate::theme::{self, medium, MUTED};
 use crate::worker::Cmd;
 use chrono::{Datelike, Timelike};
 use eframe::egui::{self, RichText, Ui};
 use nd75_data::layout::Variant;
 use nd75_data::legends::LegendSet;
 use nd75_protocol::config::{
-    sleep_timer_payload, system_mode_payload, time_sync_payload, win_lock_payload, ClockTime,
-    SystemMode,
+    system_mode_payload, time_sync_payload, win_lock_payload, ClockTime, SystemMode,
 };
 use std::collections::HashMap;
 
 pub struct SettingsTab {
     os: SystemMode,
-    sleep1: u8,
-    sleep2: u8,
+    /// Sleep preset 0 (off) or 1..=3 as last read from the keyboard.
+    sleep: u8,
     win_locked: bool,
     /// What was last sent, for the result text.
     win_sent: bool,
@@ -30,8 +29,7 @@ impl SettingsTab {
     pub fn new() -> Self {
         Self {
             os: SystemMode::Windows,
-            sleep1: 5,
-            sleep2: 30,
+            sleep: 2,
             win_locked: false,
             win_sent: false,
             debounce: 2,
@@ -50,6 +48,21 @@ impl SettingsTab {
             }
             Err(e) => {
                 self.results.insert("debounce", Err(e));
+            }
+        }
+    }
+
+    /// The keyboard's sleep preset, after a read (on connect) or a write.
+    pub fn on_sleep(&mut self, wrote: bool, r: Result<u8, String>) {
+        match r {
+            Ok(v) => {
+                self.sleep = v;
+                if wrote {
+                    self.results.insert("sleep", Ok(()));
+                }
+            }
+            Err(e) => {
+                self.results.insert("sleep", Err(e));
             }
         }
     }
@@ -120,20 +133,24 @@ impl SettingsTab {
                 },
             );
 
-            row(ui, "Sleep timers", "After the first time the backlight turns off. After the second, Bluetooth disconnects and the keyboard goes into deep standby. Defaults: 5 and 30 minutes.", |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Backlight off after").color(TEXT_2));
-                ui.add(egui::DragValue::new(&mut self.sleep1).range(1..=60).suffix(" min"));
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Standby after").color(TEXT_2));
-                ui.add(egui::DragValue::new(&mut self.sleep2).range(1..=240).suffix(" min"));
-            });
-            if theme::secondary(ui, "Apply", true).clicked() {
-                config("sleep", sleep_timer_payload(self.sleep1, self.sleep2), &mut self.results);
-            }
-            self.result(ui, "sleep", "Applied.");
-        });
+            row(
+                ui,
+                "Sleep",
+                "Idle time before the keyboard sleeps. 1 is shortest, 2 the default.",
+                |ui| {
+                    theme::segmented(
+                        ui,
+                        "",
+                        &mut self.sleep,
+                        &[(0, "Off"), (1, "1"), (2, "2"), (3, "3")],
+                    );
+                    if theme::secondary(ui, "Apply", true).clicked() {
+                        self.results.remove("sleep");
+                        send(Cmd::SetSleep(self.sleep));
+                    }
+                    self.result(ui, "sleep", "Applied.");
+                },
+            );
 
             row(ui, "Windows key", "Same as Fn+Win.", |ui| {
                 theme::segmented(

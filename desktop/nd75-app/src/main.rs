@@ -127,7 +127,10 @@ impl App {
             case: keyboard::CaseColor::from_key(&get(K_CASE).unwrap_or_default()),
             layout: layout(variant),
             keymap: keymap::KeymapTab::new(),
-            lighting: lighting::LightingTab::new(get(lighting::STORAGE_KEY)),
+            lighting: lighting::LightingTab::new(
+                get(lighting::STORAGE_KEY),
+                get(lighting::PERKEY_KEY),
+            ),
             macros: macros::MacrosTab::new(get(macros::STORAGE_KEY)),
             settings: settings::SettingsTab::new(),
             screen,
@@ -146,10 +149,13 @@ impl App {
                     self.battery = None;
                     self.keymap = keymap::KeymapTab::new();
                     self.screen.forget_kept();
+                    self.lighting.need_read = true;
                 }
                 Event::ConnectFailed(m) => self.conn = Conn::Failed(m),
                 Event::Battery(b) => self.battery = b,
                 Event::Debounce { wrote, result } => self.settings.on_debounce(wrote, result),
+                Event::Sleep { wrote, result } => self.settings.on_sleep(wrote, result),
+                Event::PerKey(r) => self.lighting.on_perkey(r),
                 Event::Disconnected => {
                     self.battery = None;
                     self.conn = Conn::Disconnected;
@@ -165,6 +171,7 @@ impl App {
                     what: "screen",
                     result,
                 } => self.screen.on_done(result),
+                Event::MacrosRead(r) => self.macros.on_read(r),
                 Event::Done {
                     what: "macros",
                     result,
@@ -503,6 +510,7 @@ impl eframe::App for App {
         storage.set_string(K_CASE, self.case.key().into());
         storage.set_string(macros::STORAGE_KEY, self.macros.to_json());
         storage.set_string(lighting::STORAGE_KEY, self.lighting.to_json());
+        storage.set_string(lighting::PERKEY_KEY, self.lighting.perkey_json());
         storage.set_string(
             K_TAB,
             match self.tab {

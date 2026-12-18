@@ -101,3 +101,31 @@ fn upload_image_of_one_frame_completes() {
     assert_eq!(s.screen_chunks.len(), 16);
     assert_eq!(s.ops, vec![op::BEGIN_TX, op::TFT_BEGIN, op::END]);
 }
+
+#[test]
+fn read_macros_returns_what_was_written() {
+    use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep};
+    let (mut d, st) = device();
+    let empty = d.read_macros().unwrap();
+    assert_eq!(empty.len(), 48);
+    assert!(decode_macros(&empty).unwrap().is_empty());
+    let m = vec![vec![
+        MacroStep {
+            usage: 4,
+            down: true,
+            delay: 5,
+        },
+        MacroStep {
+            usage: 4,
+            down: false,
+            delay: 300,
+        },
+    ]];
+    d.write_macros(&encode_macros(&m).unwrap()).unwrap();
+    let back = d.read_macros().unwrap();
+    assert_eq!(back.len(), 48);
+    assert_eq!(decode_macros(&back).unwrap(), m);
+    let ops = st.lock().unwrap().ops.clone();
+    assert!(ops.contains(&0x14));
+    assert!(!ops.contains(&0x20) && !ops.contains(&0x38));
+}

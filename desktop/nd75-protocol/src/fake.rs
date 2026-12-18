@@ -46,6 +46,9 @@ pub struct FakeState {
     /// The 1-packet settings page (0x16/0x17).
     pub settings: Packet,
     pub settings_writes: usize,
+    /// The per-key colour page (0x22/0x23) and how often it was written.
+    pub perkey: Layer9,
+    pub perkey_writes: usize,
     responses: VecDeque<Packet>,
     screen_inputs: VecDeque<Vec<u8>>,
     payload: Option<Payload>,
@@ -58,6 +61,7 @@ enum PayloadKind {
     Config,
     Macros,
     Settings,
+    Perkey,
 }
 
 struct Payload {
@@ -197,6 +201,8 @@ impl FakeState {
             battery: 4,
             settings: factory_settings_page(),
             settings_writes: 0,
+            perkey: std::array::from_fn(|_| empty_packet()),
+            perkey_writes: 0,
             responses: VecDeque::new(),
             screen_inputs: VecDeque::new(),
             payload: None,
@@ -253,6 +259,15 @@ impl FakeState {
                 self.responses.push_back(ack_packet());
                 self.expect(PayloadKind::Keymap(layer), KEYMAP_PACKET_COUNT);
             }
+            op::READ_PERKEY => {
+                self.responses.push_back(ack_packet());
+                let page = self.perkey;
+                self.responses.extend(page);
+            }
+            op::WRITE_PERKEY => {
+                self.responses.push_back(ack_packet());
+                self.expect(PayloadKind::Perkey, KEYMAP_PACKET_COUNT);
+            }
             op::WRITE_RGB_STATE => {
                 self.responses.push_back(ack_packet());
                 self.expect(PayloadKind::Rgb, 1);
@@ -273,6 +288,14 @@ impl FakeState {
             op::WRITE_SETTINGS => {
                 self.responses.push_back(ack_packet());
                 self.expect(PayloadKind::Settings, 1);
+            }
+            op::READ_MACROS => {
+                self.responses.push_back(ack_packet());
+                let n = (data[8] as usize).min(crate::macros::MAX_PACKETS);
+                for i in 0..n {
+                    self.responses
+                        .push_back(self.macros.get(i).copied().unwrap_or_else(empty_packet));
+                }
             }
             op::WRITE_MACROS => {
                 self.responses.push_back(ack_packet());
@@ -317,6 +340,10 @@ impl FakeState {
             PayloadKind::Rgb => self.last_rgb = pl.packets.first().copied(),
             PayloadKind::Config => self.configs.extend(pl.packets),
             PayloadKind::Macros => self.macros = pl.packets,
+            PayloadKind::Perkey => {
+                self.perkey.copy_from_slice(&pl.packets);
+                self.perkey_writes += 1;
+            }
             PayloadKind::Settings => {
                 self.settings = pl.packets[0];
                 self.settings_writes += 1;

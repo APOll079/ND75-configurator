@@ -19,10 +19,11 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, ColorImage, Context, CornerRadius, FontId, Layout,
     Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
 };
-pub use live::{fetch_remote, is_remote, render_local, render_remote, Live, Remote};
+pub use live::{fetch_remote, is_remote, job_frames, Frames, Live, Remote};
+use live::{ANIM_DELAY, ANIM_FRAMES};
 use nd75_protocol::tft::{rgba_to_rgb565, SCREEN_HEIGHT, SCREEN_WIDTH};
 use picture::Picture;
-use raster::Canvas;
+use raster::{Canvas, HAlign, VAlign};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -32,13 +33,14 @@ use themes::{colors_at, Group, Theme, DEFAULT_THEME, THEMES};
 pub use weather::Place;
 use weather::Unit;
 pub use widgets::WeatherData;
-use widgets::{ClockFace, ClockFont, ClockOpts, WeatherPage, WeatherView};
+use widgets::{
+    ClockFace, ClockFont, ClockOpts, Scroll, TextOpts, TextSize, WeatherPage, WeatherView,
+};
 
 const PREVIEW_SCALE: f32 = 1.6;
 const BEZEL: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x19);
 const BEZEL_PAD: f32 = 12.0;
 const LEFT_COL: f32 = 216.0 + 2.0 * BEZEL_PAD + 28.0;
-const MAX_TEXT: usize = 12;
 const W_BYTES: usize = SCREEN_WIDTH * SCREEN_HEIGHT * 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,6 +307,8 @@ pub struct Job {
     clock: ClockOpts,
     page: WeatherPage,
     x: Extra,
+    /// Send an animated theme as frames (clock, weather and price only).
+    animate: bool,
 }
 
 impl Job {
@@ -331,6 +335,7 @@ impl Job {
             "timer_kind": match self.x.timer_kind { info::TimerKind::Countdown => "timer", info::TimerKind::Pomodoro => "pomodoro" },
             "timer_minutes": self.x.timer_minutes,
             "timer_started": self.x.timer_started,
+            "animate": self.animate,
         })
         .to_string()
     }
@@ -390,6 +395,7 @@ impl Job {
                     timer_started: v["timer_started"].as_i64(),
                 }
             },
+            animate: v["animate"].as_bool().unwrap_or(false),
         })
     }
 
@@ -422,6 +428,26 @@ impl Job {
             }
     }
 
+    /// Whether the job goes out as the frames of an animated theme.
+    pub fn animating(&self) -> bool {
+        self.animate && self.custom.is_none() && self.theme_def().animate.is_some()
+    }
+
+    fn theme_def(&self) -> &'static Theme {
+        THEMES
+            .iter()
+            .find(|t| t.id == self.theme)
+            .unwrap_or(&THEMES[DEFAULT_THEME])
+    }
+
+    /// The colours at a point (0..1) of the theme's animation.
+    pub fn colors_at(&self, phase: f32) -> themes::Colors {
+        match self.custom {
+            Some(_) => self.colors(),
+            None => colors_at(self.theme_def(), self.inverted, phase),
+        }
+    }
+
     fn colors(&self) -> themes::Colors {
         let t = THEMES
             .iter()
@@ -438,6 +464,12 @@ impl Job {
 pub struct ScreenTab {
     mode: Mode,
     text: String,
+    text_opts: TextOpts,
+    /// Send an animated theme as frames.
+    animate_send: bool,
+    /// Preview position of a scrolling text.
+    scroll_frame: usize,
+    scroll_at: Instant,
     theme: usize,
     /// Your own colours; `use_custom` picks them over the theme.
     custom: themes::Colors,
@@ -523,6 +555,10 @@ impl ScreenTab {
             preset_name: String::new(),
             mode: Mode::Clock,
             text: "HELLO".into(),
+            text_opts: TextOpts::default(),
+            animate_send: false,
+            scroll_frame: 0,
+            scroll_at: Instant::now(),
             theme: DEFAULT_THEME,
             custom: THEMES[DEFAULT_THEME].colors,
             use_custom: false,
@@ -609,6 +645,8 @@ impl ScreenTab {
                 WeatherPage::Now
             },
             x: self.x.clone(),
+            animate: self.animate_send
+                && matches!(mode, JobMode::Clock | JobMode::Weather | JobMode::Price),
         }
     }
 
@@ -643,6 +681,7 @@ impl ScreenTab {
         self.clock = job.clock;
         self.page = job.page;
         self.x = job.x.clone();
+        self.animate_send = job.animate;
         self.dirty = true;
     }
 
@@ -674,6 +713,11 @@ impl ScreenTab {
         let mut v: serde_json::Value = serde_json::from_str(&job.to_json()).unwrap_or_default();
         v["ui_mode"] = self.mode.id().into();
         v["text"] = self.text.clone().into();
+        v["text_size"] = self.text_opts.size.id().into();
+        v["text_h"] = widgets::halign_id(self.text_opts.h).into();
+        v["text_v"] = widgets::valign_id(self.text_opts.v).into();
+        v["text_scroll"] = self.text_opts.scroll.id().into();
+        v["animate"] = self.animate_send.into();
         v.to_string()
     }
 
@@ -685,8 +729,28 @@ impl ScreenTab {
         let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
         self.apply(&job);
         if let Some(t) = v["text"].as_str() {
-            self.text = t.chars().take(MAX_TEXT).collect();
+            self.text = t.chars().take(widgets::MAX_TEXT_CHARS).collect();
         }
+        let o = &mut self.text_opts;
+        let d = TextOpts::default();
+        o.size = v["text_size"]
+            .as_str()
+            .and_then(TextSize::from_id)
+            .unwrap_or(d.size);
+        o.h = v["text_h"]
+            .as_str()
+            .and_then(widgets::halign_from_id)
+            .unwrap_or(d.h);
+        o.v = v["text_v"]
+            .as_str()
+            .and_then(widgets::valign_from_id)
+            .unwrap_or(d.v);
+        o.scroll = v["text_scroll"]
+            .as_str()
+            .and_then(Scroll::from_id)
+            .unwrap_or(d.scroll);
+        self.animate_send = v["animate"].as_bool().unwrap_or(false);
+        self.scroll_frame = 0;
         if let Some(m) = v["ui_mode"].as_str().and_then(Mode::from_id) {
             self.mode = m;
         }
@@ -729,25 +793,89 @@ impl ScreenTab {
     /// Draw the current widget screen (not for pictures).
     fn render(&mut self) -> Option<Canvas> {
         let c = self.colors();
+        self.render_with(&c)
+    }
+
+    /// The scroll of the Text screen, when it is on.
+    fn scroll_plan(&self) -> Option<widgets::ScrollPlan> {
+        if self.mode != Mode::Text {
+            return None;
+        }
+        widgets::scroll_plan(&self.text, &self.text_opts)
+    }
+
+    /// Whether the animated theme goes to the keyboard as frames.
+    fn animating(&self) -> bool {
+        self.animate_send
+            && self.animated()
+            && matches!(
+                self.mode,
+                Mode::Clock | Mode::Text | Mode::Weather | Mode::Price
+            )
+    }
+
+    /// What "Show on keyboard" sends: frames for a scroll or an animated
+    /// theme, else the one picture. Also the index of the frame to file in
+    /// the history.
+    fn frames(&mut self) -> Option<(Frames, usize)> {
+        if let Some(plan) = self.scroll_plan() {
+            let n = plan.frames;
+            let list: Vec<Canvas> = (0..n)
+                .map(|i| {
+                    let c = self.colors_for_frame(i, n);
+                    widgets::render_scroll(&plan, &self.text_opts, &c, i)
+                })
+                .collect();
+            return Some((Frames::from_canvases(list, widgets::SCROLL_DELAY), n / 2));
+        }
+        if self.animating() {
+            let mut list = Vec::with_capacity(ANIM_FRAMES);
+            for i in 0..ANIM_FRAMES {
+                let c = self.colors_for_frame(i, ANIM_FRAMES);
+                list.push(self.render_with(&c)?);
+            }
+            return Some((Frames::from_canvases(list, ANIM_DELAY), 0));
+        }
+        self.render().map(|c| (Frames::one(c), 0))
+    }
+
+    /// Colours for frame `i` of `n`: going round once when animating.
+    fn colors_for_frame(&self, i: usize, n: usize) -> themes::Colors {
+        if self.animating() {
+            colors_at(self.theme(), self.inverted, i as f32 / n as f32)
+        } else {
+            self.colors()
+        }
+    }
+
+    fn render_with(&mut self, c: &themes::Colors) -> Option<Canvas> {
         Some(match self.mode {
-            Mode::Text => widgets::render_text(&self.text, &c),
+            Mode::Text => match self.scroll_plan() {
+                Some(plan) => widgets::render_scroll(
+                    &plan,
+                    &self.text_opts,
+                    c,
+                    self.scroll_frame % plan.frames,
+                ),
+                None => widgets::render_text(&self.text, c, &self.text_opts),
+            },
             Mode::Weather => {
                 let view = match &self.weather {
                     WeatherState::Ok(d) => WeatherView::Data(d),
                     WeatherState::Err(e) => WeatherView::Error(e),
                     _ => WeatherView::Loading,
                 };
-                widgets::render_weather(view, &c, self.page)
+                widgets::render_weather(view, c, self.page)
             }
             Mode::Price => match &self.price {
-                PriceState::Ok(p) => info::render_price(p, &c),
-                PriceState::Err(e) => info::message(&c, "PRICE", e),
-                _ => info::message(&c, "PRICE", "Loading"),
+                PriceState::Ok(p) => info::render_price(p, c),
+                PriceState::Err(e) => info::message(c, "PRICE", e),
+                _ => info::message(c, "PRICE", "Loading"),
             },
             Mode::Picture => return None,
             m => {
                 let job = self.job_for(m.job_mode()?);
-                self.live.render(&job, &c, false)?
+                self.live.render(&job, c, false)?
             }
         })
     }
@@ -927,7 +1055,7 @@ impl ScreenTab {
     /// A short name for what is shown, for the history.
     fn title(&self) -> String {
         let detail = match self.mode {
-            Mode::Text => self.text.clone(),
+            Mode::Text => self.text.lines().next().unwrap_or("").to_owned(),
             Mode::Weather => self.location.trim().to_owned(),
             Mode::Price => self.x.coin.trim().to_owned(),
             Mode::Picture => self
@@ -1117,13 +1245,16 @@ impl ScreenTab {
     // ---- sending -------------------------------------------------------
 
     fn push_widget(&mut self, send: &dyn Fn(Cmd)) {
-        let Some(canvas) = self.render() else { return };
-        self.pending_history = Some((self.title(), self.saved(false), canvas.rgba.clone()));
+        let Some((f, thumb)) = self.frames() else {
+            return;
+        };
+        let thumb = f.rgba[thumb * W_BYTES..(thumb + 1) * W_BYTES].to_vec();
+        self.pending_history = Some((self.title(), self.saved(false), thumb));
         self.sending = Some((0, 0));
         self.status = Status::None;
         send(Cmd::Upload {
-            rgb565: rgba_to_rgb565(&canvas.rgba),
-            frame_delays: vec![0],
+            rgb565: rgba_to_rgb565(&f.rgba),
+            frame_delays: f.delays,
         });
     }
 
@@ -1266,6 +1397,15 @@ impl ScreenTab {
                     ctx.request_repaint_after(Duration::from_millis(40));
                 }
             }
+        }
+        if let Some(plan) = self.scroll_plan() {
+            let every = Duration::from_millis(widgets::SCROLL_DELAY as u64);
+            if now.duration_since(self.scroll_at) >= every {
+                self.scroll_frame = (self.scroll_frame + 1) % plan.frames;
+                self.scroll_at = now;
+                self.dirty = true;
+            }
+            ctx.request_repaint_after(every);
         }
         if self.mode == Mode::Clock {
             let minute = Local::now().minute();
@@ -1506,17 +1646,77 @@ impl ScreenTab {
 
     fn text_section(&mut self, ui: &mut Ui) {
         theme::panel(ui, |ui| {
-            ui.horizontal(|ui| {
-                theme::heading(ui, "Message");
-                ui.label(RichText::new("up to 12 characters").color(MUTED));
-            });
+            theme::heading(ui, "Message");
+            ui.add_space(4.0);
             let r = ui.add(
-                egui::TextEdit::singleline(&mut self.text)
-                    .char_limit(MAX_TEXT)
-                    .desired_width(260.0),
+                egui::TextEdit::multiline(&mut self.text)
+                    .desired_rows(3)
+                    .desired_width(300.0),
             );
             if r.changed() {
+                self.text = self.text.chars().take(widgets::MAX_TEXT_CHARS).collect();
+                self.scroll_frame = 0;
                 self.dirty = true;
+            }
+            ui.add_space(6.0);
+            let before = self.text_opts;
+            let o = &mut self.text_opts;
+            theme::segmented(
+                ui,
+                "Size",
+                &mut o.size,
+                &[
+                    (TextSize::Auto, "Auto"),
+                    (TextSize::Small, "S"),
+                    (TextSize::Medium, "M"),
+                    (TextSize::Large, "L"),
+                    (TextSize::Huge, "XL"),
+                ],
+            );
+            ui.add_space(6.0);
+            theme::segmented(
+                ui,
+                "Scroll",
+                &mut o.scroll,
+                &[
+                    (Scroll::Off, "Off"),
+                    (Scroll::Sideways, "Sideways"),
+                    (Scroll::Up, "Up"),
+                ],
+            );
+            if o.scroll != Scroll::Sideways {
+                ui.add_space(6.0);
+                theme::segmented(
+                    ui,
+                    "Align",
+                    &mut o.h,
+                    &[
+                        (HAlign::Left, "Left"),
+                        (HAlign::Center, "Center"),
+                        (HAlign::Right, "Right"),
+                    ],
+                );
+            }
+            if o.scroll != Scroll::Up {
+                ui.add_space(6.0);
+                theme::segmented(
+                    ui,
+                    "Place",
+                    &mut o.v,
+                    &[
+                        (VAlign::Top, "Top"),
+                        (VAlign::Middle, "Middle"),
+                        (VAlign::Bottom, "Bottom"),
+                    ],
+                );
+            }
+            if self.text_opts != before {
+                self.scroll_frame = 0;
+                self.dirty = true;
+            }
+            if self.scroll_plan().is_some_and(|p| p.cut) {
+                ui.add_space(6.0);
+                theme::note(ui, false, "Too long to scroll, the end is left out.");
             }
         });
         ui.add_space(14.0);
@@ -1715,6 +1915,14 @@ impl ScreenTab {
         ui.add_space(6.0);
     }
 
+    /// Modes whose animated theme can go to the keyboard as frames.
+    fn mode_can_animate(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Clock | Mode::Text | Mode::Weather | Mode::Price
+        )
+    }
+
     fn colours_section(&mut self, ui: &mut Ui) {
         theme::panel(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1728,6 +1936,10 @@ impl ScreenTab {
                     }
                 });
             });
+            if self.mode_can_animate() && self.animated() {
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.animate_send, "Send the animation to the keyboard");
+            }
             ui.add_space(6.0);
             ui.label(RichText::new("Your own").color(MUTED));
             ui.horizontal(|ui| {
@@ -1969,6 +2181,7 @@ mod tests {
             },
             page: WeatherPage::Forecast,
             x: Extra::default(),
+            animate: true,
         }
     }
 
@@ -2033,10 +2246,11 @@ mod tests {
         for mode in JobMode::ALL {
             let j = Job { mode, ..job() };
             if is_remote(&j) {
-                assert!(render_local(&mut live, &j).is_none());
+                assert!(job_frames(&mut live, &j, None).is_none());
             } else {
-                let cv = render_local(&mut live, &j).unwrap();
-                assert_eq!(cv.rgba.len(), raster::W * raster::H * 4);
+                let f = job_frames(&mut live, &j, None).unwrap();
+                assert_eq!(f.rgba.len(), raster::W * raster::H * 4);
+                assert_eq!(f.delays, [0]);
             }
         }
     }
@@ -2174,5 +2388,101 @@ mod tests {
         assert_eq!(j.clock, ClockOpts::default());
         assert_eq!(j.page, WeatherPage::Now);
         assert_eq!(j.mode, JobMode::Clock);
+    }
+
+    const _: () = assert!(ANIM_FRAMES <= 60);
+
+    fn animated_theme() -> usize {
+        THEMES.iter().position(|t| t.animate.is_some()).unwrap()
+    }
+
+    #[test]
+    fn text_options_survive_a_restart_and_reach_presets() {
+        let ctx = Context::default();
+        let dir = std::env::temp_dir().join(format!("nd75-tab-text-{}", std::process::id()));
+        let mut a = ScreenTab::with_dir(dir.clone());
+        a.mode = Mode::Text;
+        a.text = "ONE\nTWO".into();
+        a.text_opts = TextOpts {
+            size: TextSize::Large,
+            h: HAlign::Right,
+            v: VAlign::Bottom,
+            scroll: Scroll::Up,
+        };
+        a.animate_send = true;
+        let saved = a.saved(true);
+        let mut b = ScreenTab::with_dir(dir);
+        b.restore(&ctx, &saved.settings);
+        assert_eq!(b.text, "ONE\nTWO");
+        assert_eq!(b.text_opts, a.text_opts);
+        assert!(b.animate_send);
+        // Old saved settings without the new keys give the defaults.
+        b.restore(
+            &ctx,
+            &format!(r#"{{"mode":"clock","theme":"{}"}}"#, THEMES[0].id),
+        );
+        assert_eq!(b.text_opts, TextOpts::default());
+        assert!(!b.animate_send);
+    }
+
+    #[test]
+    fn scrolling_text_goes_out_as_frames() {
+        let mut a = ScreenTab::with_dir(std::env::temp_dir().join("nd75-tab-scroll"));
+        a.mode = Mode::Text;
+        a.text = "HELLO WORLD".into();
+        a.text_opts.scroll = Scroll::Sideways;
+        let (f, thumb) = a.frames().unwrap();
+        let n = f.delays.len();
+        assert!((2..=60).contains(&n));
+        assert_eq!(f.rgba.len(), n * W_BYTES);
+        assert!(f.delays.iter().all(|d| *d == widgets::SCROLL_DELAY));
+        assert!(thumb < n);
+        a.text_opts.scroll = Scroll::Off;
+        let (f, _) = a.frames().unwrap();
+        assert_eq!(f.delays, [0]);
+    }
+
+    #[test]
+    fn animated_theme_is_sent_only_when_asked() {
+        let mut a = ScreenTab::with_dir(std::env::temp_dir().join("nd75-tab-anim"));
+        a.theme = animated_theme();
+        for mode in [Mode::Clock, Mode::Text] {
+            a.mode = mode;
+            a.animate_send = false;
+            assert_eq!(a.frames().unwrap().0.delays, [0]);
+            a.animate_send = true;
+            let (f, _) = a.frames().unwrap();
+            assert_eq!(f.delays.len(), ANIM_FRAMES);
+            assert_eq!(f.rgba.len(), ANIM_FRAMES * W_BYTES);
+            // The colours change over the frames.
+            assert_ne!(f.rgba[..W_BYTES], f.rgba[W_BYTES * 20..W_BYTES * 21]);
+        }
+        // Your own colours don't animate; a flat theme neither.
+        a.use_custom = true;
+        assert_eq!(a.frames().unwrap().0.delays, [0]);
+        a.use_custom = false;
+        a.theme = 0;
+        assert_eq!(a.frames().unwrap().0.delays, [0]);
+        // Modes with live data stay single pictures.
+        a.theme = animated_theme();
+        a.mode = Mode::Load;
+        assert_eq!(a.frames().unwrap().0.delays, [0]);
+    }
+
+    #[test]
+    fn kept_clock_job_animates_when_asked() {
+        let mut live = Live::new();
+        let mut j = Job {
+            mode: JobMode::Clock,
+            theme: THEMES[animated_theme()].id,
+            animate: true,
+            ..job()
+        };
+        let f = job_frames(&mut live, &j, None).unwrap();
+        assert_eq!(f.delays.len(), ANIM_FRAMES);
+        assert!(j.animating());
+        assert_eq!(Job::from_json(&j.to_json()), Some(j.clone()));
+        j.animate = false;
+        assert_eq!(job_frames(&mut live, &j, None).unwrap().delays, [0]);
     }
 }

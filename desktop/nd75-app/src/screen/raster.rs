@@ -46,17 +46,18 @@ fn scale_for(face: Face, size: f32) -> PxScale {
     PxScale::from(size * k)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HAlign {
     Left,
     Center,
     Right,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VAlign {
     Top,
     Middle,
+    Bottom,
 }
 
 /// Width of a line of text, in pixels.
@@ -161,7 +162,7 @@ pub struct Canvas {
 impl Canvas {
     pub fn new(bg: Rgb) -> Self {
         let mut rgba = vec![255u8; W * H * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[..3].copy_from_slice(&bg);
         }
         Self { rgba }
@@ -266,6 +267,7 @@ impl Canvas {
         let baseline = match v {
             VAlign::Top => y + sf.ascent(),
             VAlign::Middle => y + (sf.ascent() + sf.descent()) / 2.0,
+            VAlign::Bottom => y + sf.descent(),
         };
         let mut mask = vec![0f32; W * H];
         let offsets: &[f32] = if bold && face == Face::Mono {

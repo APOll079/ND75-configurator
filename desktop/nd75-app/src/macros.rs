@@ -1,6 +1,6 @@
 //! Macros tab: record key presses, edit them, write them to the keyboard.
-//! Works like the official configurator's Macro tab. The keyboard can't send
-//! its macros back, so the list lives here (saved with the app's settings).
+//! Works like the official configurator's Macro tab. The list is kept here
+//! (saved with the app's settings); names aren't stored on the keyboard.
 use crate::theme::{self, medium, semibold, MUTED, TEXT_2};
 use crate::worker::Cmd;
 use eframe::egui::{self, Key, Modifiers, RichText, Ui};
@@ -44,6 +44,10 @@ pub struct MacrosTab {
     pub status: Option<Result<(), String>>,
     /// The list as last written, to tell whether the keyboard is behind.
     written: Option<Vec<Vec<MacroStep>>>,
+    pub reading: bool,
+    read_note: Option<Result<(), String>>,
+    /// Read from the keyboard, waiting for the OK to replace the list.
+    pending: Option<Vec<Vec<MacroStep>>>,
 }
 
 impl MacrosTab {
@@ -59,6 +63,9 @@ impl MacrosTab {
             sending: false,
             status: None,
             written: None,
+            reading: false,
+            read_note: None,
+            pending: None,
         }
     }
 
@@ -94,6 +101,34 @@ impl MacrosTab {
         self.status = Some(result);
     }
 
+    pub fn on_read(&mut self, result: Result<Vec<Vec<MacroStep>>, String>) {
+        self.reading = false;
+        match result {
+            Err(e) => self.read_note = Some(Err(e)),
+            Ok(steps) => {
+                let same = steps.len() == self.list.len()
+                    && steps.iter().zip(&self.list).all(|(s, m)| *s == m.steps);
+                if self.list.is_empty() || same {
+                    self.load(steps);
+                } else {
+                    self.pending = Some(steps);
+                }
+            }
+        }
+    }
+
+    /// Replace the list. Names, run modes and counts stay when the number of
+    /// macros is the same (the keyboard stores none of them).
+    fn load(&mut self, steps: Vec<Vec<MacroStep>>) {
+        let list = merge_read(&self.list, steps);
+        self.written = Some(list.iter().map(|m| m.steps.clone()).collect());
+        self.read_note = Some(Ok(()));
+        self.list = list;
+        self.selected = self.selected.min(self.list.len().saturating_sub(1));
+        self.status = None;
+        self.pending = None;
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, legends: LegendSet, send: &dyn Fn(Cmd)) {
         self.record_input(ui.ctx());
         if self.recording.is_some() {
@@ -109,6 +144,11 @@ impl MacrosTab {
                 let can = !self.sending && self.recording.is_none();
                 if theme::primary(ui, "Write to keyboard", can).clicked() {
                     open_confirm = true;
+                }
+                if theme::secondary(ui, "Read from keyboard", can && !self.reading).clicked() {
+                    self.reading = true;
+                    self.read_note = None;
+                    send(Cmd::ReadMacros);
                 }
             },
         );
@@ -136,6 +176,25 @@ impl MacrosTab {
             ),
             Some(Err(e)) => theme::note(ui, false, &format!("Couldn't write: {e}")),
             None => {}
+        }
+        match &self.read_note {
+            Some(Ok(())) => theme::note(
+                ui,
+                true,
+                &match self.list.len() {
+                    0 => "No macros on the keyboard.".to_string(),
+                    1 => "Read 1 macro from the keyboard.".to_string(),
+                    n => format!("Read {n} macros from the keyboard."),
+                },
+            ),
+            Some(Err(e)) => theme::note(ui, false, &format!("Couldn't read: {e}")),
+            None => {}
+        }
+        if self.reading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Reading macros…").color(MUTED));
+            });
         }
         if self.sending {
             ui.horizontal(|ui| {
@@ -166,6 +225,45 @@ impl MacrosTab {
         });
 
         self.confirm_ui(ui.ctx(), send);
+        self.replace_ui(ui.ctx());
+    }
+
+    fn replace_ui(&mut self, ctx: &egui::Context) {
+        let Some(read) = &self.pending else {
+            return;
+        };
+        let (n_read, n_here) = (read.len(), self.list.len());
+        let mut yes = false;
+        let mut no = false;
+        egui::Modal::new(egui::Id::new("replace-macros"))
+            .frame(theme::card_frame().inner_margin(egui::Margin::same(26)))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new("Replace the list?").font(semibold(20.0)));
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "The keyboard has {n_read}, the list here has {n_here}. The ones here that aren't on the keyboard will be lost."
+                    ))
+                    .color(TEXT_2),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, "Replace", true).clicked() {
+                        yes = true;
+                    }
+                    if theme::link(ui, "Cancel").clicked() {
+                        no = true;
+                    }
+                });
+            });
+        if yes {
+            if let Some(r) = self.pending.take() {
+                self.load(r);
+            }
+        } else if no {
+            self.pending = None;
+        }
     }
 
     fn list_ui(&mut self, ui: &mut Ui) {
@@ -560,6 +658,24 @@ impl MacrosTab {
     }
 }
 
+/// The macros read from the keyboard, with local names, run modes and counts
+/// when there are as many as before, else "Macro N" and the defaults.
+fn merge_read(local: &[Macro], read: Vec<Vec<MacroStep>>) -> Vec<Macro> {
+    let keep = local.len() == read.len();
+    read.into_iter()
+        .enumerate()
+        .map(|(i, steps)| match local.get(i).filter(|_| keep) {
+            Some(l) => Macro { steps, ..l.clone() },
+            None => Macro {
+                name: format!("Macro {}", i + 1),
+                steps,
+                mode: RunMode::PlayOnce,
+                count: 1,
+            },
+        })
+        .collect()
+}
+
 fn from_json(s: &str) -> Vec<Macro> {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str(s) else {
         return Vec::new();
@@ -668,6 +784,63 @@ mod tests {
         });
         let back = MacrosTab::new(Some(t.to_json()));
         assert_eq!(back.list, t.list);
+    }
+
+    fn step(usage: u8, down: bool) -> MacroStep {
+        MacroStep {
+            usage,
+            down,
+            delay: 5,
+        }
+    }
+
+    #[test]
+    fn read_keeps_names_when_the_count_matches() {
+        let mut t = MacrosTab::new(None);
+        t.list.push(Macro {
+            name: "Mine".into(),
+            steps: vec![step(4, true)],
+            mode: RunMode::PlayTimes,
+            count: 3,
+        });
+        t.reading = true;
+        t.on_read(Ok(vec![vec![step(5, true), step(5, false)]]));
+        assert!(t.pending.is_some(), "differs, so ask first");
+        assert_eq!(t.list[0].steps.len(), 1);
+        t.load(t.pending.clone().unwrap());
+        assert_eq!(t.list[0].name, "Mine");
+        assert_eq!(t.list[0].mode, RunMode::PlayTimes);
+        assert_eq!(t.list[0].steps.len(), 2);
+    }
+
+    #[test]
+    fn read_renames_when_the_count_differs_and_skips_asking_when_empty() {
+        let mut t = MacrosTab::new(None);
+        t.on_read(Ok(vec![vec![step(4, true)], vec![step(5, true)]]));
+        assert!(t.pending.is_none());
+        let names: Vec<_> = t.list.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Macro 1", "Macro 2"]);
+        // Same steps as here: no question.
+        let same: Vec<_> = t.list.iter().map(|m| m.steps.clone()).collect();
+        t.list[0].name = "A".into();
+        t.on_read(Ok(same));
+        assert!(t.pending.is_none());
+        assert_eq!(t.list[0].name, "A");
+        // A different count asks, then renames.
+        t.on_read(Ok(vec![vec![step(9, true)]]));
+        assert!(t.pending.is_some());
+        t.load(t.pending.clone().unwrap());
+        assert_eq!(t.list[0].name, "Macro 1");
+        assert_eq!(t.list.len(), 1);
+    }
+
+    #[test]
+    fn read_error_keeps_the_list() {
+        let mut t = MacrosTab::new(None);
+        t.on_read(Ok(vec![vec![step(4, true)]]));
+        t.on_read(Err("x".into()));
+        assert_eq!(t.list.len(), 1);
+        assert!(t.read_note.as_ref().unwrap().is_err());
     }
 
     #[test]

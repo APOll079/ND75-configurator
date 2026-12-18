@@ -8,12 +8,27 @@ fn mode_names() {
 }
 
 #[test]
-fn off_mode_is_zeros_with_terminator() {
+fn off_is_static_black_brightness_zero() {
     let p = encode_rgb_state(&RgbState {
         mode: 19,
         ..DEFAULT_RGB_STATE
     });
-    assert_eq!(&p[..14], &[0; 14]);
+    // Byte 0 = 0 would select the per-key map, so Off must not send it.
+    assert_eq!(p[0], 1);
+    assert_eq!(&p[1..14], &[0; 13]);
+    assert_eq!((p[14], p[15]), (0xaa, 0x55));
+}
+
+#[test]
+fn per_key_is_byte_zero_zero_with_brightness() {
+    let p = encode_rgb_state(&RgbState {
+        mode: MODE_PER_KEY,
+        brightness: 3,
+        ..DEFAULT_RGB_STATE
+    });
+    assert_eq!(p[0], 0);
+    assert_eq!(&p[1..9], &[0; 8]);
+    assert_eq!(p[9], 3);
     assert_eq!((p[14], p[15]), (0xaa, 0x55));
 }
 

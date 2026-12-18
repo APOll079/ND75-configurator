@@ -215,15 +215,44 @@ pub struct Keyboard<'a> {
     pub swappable: Option<&'a dyn Fn(usize) -> bool>,
 }
 
-impl Keyboard<'_> {
-    /// Draws the board at the available width. Returns the clicked slot.
-    pub fn show(self, ui: &mut Ui) -> Option<usize> {
-        self.show_drag(ui).0
-    }
+/// Extras for boards that pick several keys (the Lighting tab).
+pub struct ShowOpts<'a> {
+    /// Keys drawn as selected (in addition to `selected`).
+    pub selection: Option<&'a std::collections::HashSet<usize>>,
+    /// Keys with a colour can be clicked too.
+    pub click_lit: bool,
+    /// Keys for which this is false can't be clicked.
+    pub enabled: fn(usize) -> bool,
+}
 
-    /// Like `show`, plus (dragged, dropped on) when a key was dragged onto
+impl Default for ShowOpts<'_> {
+    fn default() -> Self {
+        Self {
+            selection: None,
+            click_lit: false,
+            enabled: |_| true,
+        }
+    }
+}
+
+impl Keyboard<'_> {
+    /// Draws the board at the available width. Returns the clicked slot,
+    /// plus (dragged, dropped on) when a key was dragged onto another
     /// another swappable key.
     pub fn show_drag(self, ui: &mut Ui) -> (Option<usize>, Option<(usize, usize)>) {
+        self.show_with_drag(ui, ShowOpts::default())
+    }
+
+    /// Like `show_with`, but also returns a swap drag/drop, same as `show_drag`.
+    pub fn show_with(self, ui: &mut Ui, opts: ShowOpts) -> Option<usize> {
+        self.show_with_drag(ui, opts).0
+    }
+
+    fn show_with_drag(
+        self,
+        ui: &mut Ui,
+        opts: ShowOpts,
+    ) -> (Option<usize>, Option<(usize, usize)>) {
         let l = self.layout;
         let case_w = l.width as f32 * SCALE + CASE_PAD * 2.0;
         let case_h = l.height as f32 * SCALE + CASE_PAD * 2.0;
@@ -291,7 +320,10 @@ impl Keyboard<'_> {
             let geo = Geo::new(origin, k.width as f32, k.iso_enter, s);
 
             let id = ui.id().with(("key", k.slot));
-            let resp = if self.clickable && color.is_none() {
+            let resp = if self.clickable
+                && (color.is_none() || opts.click_lit)
+                && (opts.enabled)(k.slot)
+            {
                 let sense = if swappable(k.slot) {
                     Sense::click_and_drag()
                 } else {
@@ -348,7 +380,8 @@ impl Keyboard<'_> {
                     fn_layer: self.fn_layer,
                     color,
                     hovered,
-                    selected: self.selected == Some(k.slot),
+                    selected: self.selected == Some(k.slot)
+                        || opts.selection.is_some_and(|s| s.contains(&k.slot)),
                     dashed: None,
                     text,
                 },
