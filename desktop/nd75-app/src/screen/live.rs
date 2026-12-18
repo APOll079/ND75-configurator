@@ -37,18 +37,62 @@ pub fn fetch_remote(job: &Job, known: Option<Place>) -> Result<Remote, String> {
     }
 }
 
-pub fn render_remote(job: &Job, data: &Remote) -> Canvas {
-    match data {
-        Remote::Weather(d, _) => {
-            widgets::render_weather(WeatherView::Data(d), &job.colors(), job.page)
+/// What goes to the screen: one picture, or the frames of an animation.
+pub struct Frames {
+    /// All frames after each other, RGBA.
+    pub rgba: Vec<u8>,
+    /// Wait after each frame (0 for a single picture).
+    pub delays: Vec<u8>,
+}
+
+/// Frames of an animated colour theme, and the wait after each. The colours
+/// go round once in about four seconds, like the preview.
+pub const ANIM_FRAMES: usize = 40;
+pub const ANIM_DELAY: u8 = 100;
+
+impl Frames {
+    pub fn one(c: Canvas) -> Self {
+        Self {
+            rgba: c.rgba,
+            delays: vec![0],
         }
-        Remote::Price(p) => info::render_price(p, &job.colors()),
+    }
+
+    pub fn from_canvases(list: Vec<Canvas>, delay: u8) -> Self {
+        if list.len() == 1 {
+            return Self::one(list.into_iter().next().unwrap());
+        }
+        Self {
+            delays: vec![delay; list.len()],
+            rgba: list.into_iter().flat_map(|c| c.rgba).collect(),
+        }
     }
 }
 
-/// Draw a job that needs no network, for the USB thread and the helper.
-pub fn render_local(live: &mut Live, job: &Job) -> Option<Canvas> {
-    live.render(job, &job.colors(), true)
+/// Draw a job for the USB thread and the helper. `remote` is the fetched
+/// weather or price. With the job's animation on, the frames are the colours
+/// going round; the content is drawn the same in each (the clock for one
+/// moment).
+pub fn job_frames(live: &mut Live, job: &Job, remote: Option<&Remote>) -> Option<Frames> {
+    let now = Local::now().naive_local();
+    let mut draw = |c: &Colors, first: bool| -> Option<Canvas> {
+        match (job.mode, remote) {
+            (JobMode::Clock, _) => Some(widgets::render_clock(now, c, &job.clock)),
+            (_, Some(Remote::Weather(d, _))) => {
+                Some(widgets::render_weather(WeatherView::Data(d), c, job.page))
+            }
+            (_, Some(Remote::Price(p))) => Some(info::render_price(p, c)),
+            _ if is_remote(job) => None,
+            _ => live.render(job, c, first),
+        }
+    };
+    if !job.animating() {
+        return draw(&job.colors(), true).map(Frames::one);
+    }
+    let list: Option<Vec<Canvas>> = (0..ANIM_FRAMES)
+        .map(|i| draw(&job.colors_at(i as f32 / ANIM_FRAMES as f32), i == 0))
+        .collect();
+    list.map(|l| Frames::from_canvases(l, ANIM_DELAY))
 }
 
 pub fn now_unix() -> i64 {

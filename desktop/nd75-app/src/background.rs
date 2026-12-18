@@ -121,7 +121,7 @@ pub fn run() {
             shown_job = Some(job.clone());
         }
 
-        let canvas = if screen::is_remote(&job) {
+        let frames = if screen::is_remote(&job) {
             if remote
                 .as_ref()
                 .is_none_or(|(_, at)| at.elapsed() >= job.ttl())
@@ -134,21 +134,23 @@ pub fn run() {
                     remote = Some((r, Instant::now()));
                 }
             }
-            remote.as_ref().map(|(r, _)| screen::render_remote(&job, r))
+            remote
+                .as_ref()
+                .and_then(|(r, _)| screen::job_frames(&mut live, &job, Some(r)))
         } else {
-            screen::render_local(&mut live, &job)
+            screen::job_frames(&mut live, &job, None)
         };
 
         let mut sent = false;
-        if let (Some(d), Some(c)) = (dev.as_mut(), canvas) {
+        if let (Some(d), Some(f)) = (dev.as_mut(), frames) {
             // Same picture as last time: nothing to send.
-            if last.as_ref() == Some(&c.rgba) {
+            if last.as_ref() == Some(&f.rgba) {
                 sent = true;
             } else {
-                match d.upload_image(&rgba_to_rgb565(&c.rgba), &[0], &mut |_, _| {}) {
+                match d.upload_image(&rgba_to_rgb565(&f.rgba), &f.delays, &mut |_, _| {}) {
                     Ok(()) => {
                         sent = true;
-                        last = Some(c.rgba);
+                        last = Some(f.rgba);
                     }
                     Err(_) => {
                         dev = None; // unplugged or busy: try again next time

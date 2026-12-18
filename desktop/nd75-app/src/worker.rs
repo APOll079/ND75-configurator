@@ -370,13 +370,13 @@ impl Keeper {
         if self.due.is_none_or(|d| Instant::now() < d) {
             return;
         }
-        let canvas = if screen::is_remote(&job) {
+        let frames = if screen::is_remote(&job) {
             let fresh = self
                 .remote
                 .as_ref()
                 .filter(|(_, at)| at.elapsed() < job.ttl());
             match fresh {
-                Some((r, _)) => screen::render_remote(&job, r),
+                Some((r, _)) => screen::job_frames(&mut self.live, &job, Some(r)),
                 None => {
                     let known = match &self.remote {
                         Some((screen::Remote::Weather(_, p), _)) => Some(p.clone()),
@@ -392,25 +392,25 @@ impl Keeper {
                 }
             }
         } else {
-            match screen::render_local(&mut self.live, &job) {
-                Some(c) => c,
-                None => return,
-            }
+            screen::job_frames(&mut self.live, &job, None)
         };
-        if dev.is_some() && self.last.as_ref() == Some(&canvas.rgba) {
+        let Some(frames) = frames else { return };
+        if dev.is_some() && self.last.as_ref() == Some(&frames.rgba) {
             self.due = Some(Instant::now() + job.next_wait(true));
             return;
         }
         let result = match dev {
             Some(d) => d
-                .upload_image(&rgba_to_rgb565(&canvas.rgba), &[0], &mut |sent, total| {
-                    emit(Event::UploadProgress(sent, total))
-                })
+                .upload_image(
+                    &rgba_to_rgb565(&frames.rgba),
+                    &frames.delays,
+                    &mut |sent, total| emit(Event::UploadProgress(sent, total)),
+                )
                 .map_err(|e| e.to_string()),
             None => Err("Not connected".into()),
         };
         let ok = result.is_ok();
-        self.last = ok.then_some(canvas.rgba);
+        self.last = ok.then_some(frames.rgba);
         emit(Event::Done {
             what: "screen",
             result,
