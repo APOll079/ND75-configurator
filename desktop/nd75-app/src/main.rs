@@ -118,9 +118,13 @@ impl App {
                 Event::Connected { firmware, fake } => {
                     self.conn = Conn::Connected { firmware, fake };
                     self.keymap = keymap::KeymapTab::new();
+                    self.screen.forget_kept();
                 }
                 Event::ConnectFailed(m) => self.conn = Conn::Failed(m),
-                Event::Disconnected => self.conn = Conn::Disconnected,
+                Event::Disconnected => {
+                    self.conn = Conn::Disconnected;
+                    self.screen.forget_kept();
+                }
                 Event::Read(r) => self.keymap.on_read(r),
                 Event::Step(worker::Source::Keymap, s) => self.keymap.on_step(s),
                 Event::Wrote(worker::Source::Keymap, r) => {
@@ -186,6 +190,26 @@ impl App {
                 }
                 if r.clicked() {
                     self.worker.send(Cmd::Disconnect);
+                }
+                if let Some(label) = self.screen.keeping_label() {
+                    ui.add_space(14.0);
+                    let stop = ui
+                        .add(
+                            egui::Label::new(RichText::new("Stop").color(light).size(13.5))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if stop.hovered() {
+                        ui.painter().hline(
+                            stop.rect.x_range(),
+                            stop.rect.bottom(),
+                            Stroke::new(1.0_f32, light),
+                        );
+                    }
+                    if stop.clicked() {
+                        self.screen.stop_keeping();
+                    }
+                    ui.label(RichText::new(label).color(dim).size(13.5));
                 }
             });
         });

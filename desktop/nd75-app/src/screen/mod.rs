@@ -125,6 +125,11 @@ impl Job {
         })
     }
 
+    /// Same place and unit, so weather already fetched still applies.
+    pub fn same_weather(&self, other: &Job) -> bool {
+        self.location == other.location && self.unit == other.unit
+    }
+
     fn colors(&self) -> themes::Colors {
         let t = THEMES
             .iter()
@@ -170,8 +175,10 @@ pub struct ScreenTab {
     frame: usize,
     frame_at: Instant,
 
-    keep_up: bool,
-    next_push: Option<Instant>,
+    /// What "Keep updated" is sending, fixed when it was started.
+    keeping: Option<Job>,
+    /// The job last handed to the USB thread for "Keep it up to date".
+    kept: Option<Job>,
     /// (sent, total) while an upload is running.
     sending: Option<(usize, usize)>,
     status: Status,
@@ -207,8 +214,8 @@ impl ScreenTab {
             path_input: String::new(),
             frame: 0,
             frame_at: Instant::now(),
-            keep_up: false,
-            next_push: None,
+            keeping: None,
+            kept: None,
             sending: None,
             status: Status::None,
             tex: None,
@@ -219,22 +226,42 @@ impl ScreenTab {
         }
     }
 
-    /// The job to hand to the background helper when the window closes:
-    /// only while "Keep it up to date" is on for the clock or weather.
+    /// What is being kept up to date, for the USB thread and for the
+    /// background helper when the window closes.
     pub fn background_job(&self) -> Option<Job> {
-        if !self.keep_up {
-            return None;
-        }
+        self.keeping.clone()
+    }
+
+    /// One line for the top bar while updates run, e.g. "Clock on the
+    /// keyboard, updated every minute".
+    pub fn keeping_label(&self) -> Option<&'static str> {
+        Some(match self.keeping.as_ref()?.mode {
+            JobMode::Clock => "Updating the clock on the keyboard",
+            JobMode::Weather => "Updating the weather on the keyboard",
+        })
+    }
+
+    pub fn stop_keeping(&mut self) {
+        self.keeping = None;
+    }
+
+    /// The current clock or weather settings as a job.
+    fn current_job(&self) -> Option<Job> {
         let mode = match self.mode {
             Mode::Clock => JobMode::Clock,
-            Mode::Weather if !self.location.trim().is_empty() => JobMode::Weather,
+            Mode::Weather => JobMode::Weather,
             _ => return None,
+        };
+        // Weather follows the place last looked up, not each key typed.
+        let location = match mode {
+            JobMode::Weather => self.place.as_ref()?.query.clone(),
+            JobMode::Clock => String::new(),
         };
         Some(Job {
             mode,
             theme: self.theme().id,
             inverted: self.inverted,
-            location: self.location.clone(),
+            location,
             unit: self.unit,
         })
     }
@@ -252,13 +279,11 @@ impl ScreenTab {
             JobMode::Clock => Mode::Clock,
             JobMode::Weather => Mode::Weather,
         };
-        self.keep_up = true;
+        self.keeping = Some(job.clone());
         self.dirty = true;
         if self.mode == Mode::Weather {
             self.start_weather(ctx, false);
         }
-        // Send soon after connecting, then on the usual schedule.
-        self.next_push = Some(Instant::now() + Duration::from_secs(2));
     }
 
     fn theme(&self) -> &'static Theme {
@@ -292,8 +317,6 @@ impl ScreenTab {
             return;
         }
         self.mode = mode;
-        self.keep_up = false;
-        self.next_push = None;
         self.status = Status::None;
         self.dirty = true;
         if mode == Mode::Weather {
@@ -346,7 +369,6 @@ impl ScreenTab {
                         self.weather = WeatherState::Err(e.clone());
                         if push {
                             self.status = Status::Error(e);
-                            self.next_push = self.mode.interval().map(|d| Instant::now() + d);
                         }
                     }
                 }
@@ -431,6 +453,8 @@ impl ScreenTab {
 
     /// "Show on keyboard" for the current mode.
     fn show_on_keyboard(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
+        // Showing something once replaces what was being kept up to date.
+        self.keeping = None;
         match self.mode {
             Mode::Picture => self.push_picture(send),
             Mode::Weather => {
@@ -447,18 +471,20 @@ impl ScreenTab {
         self.sending.is_some() || self.push_after_weather
     }
 
-    /// Called every frame, on every tab (for "Keep it up to date").
+    /// Called every frame, on every tab. The updates themselves run on the
+    /// USB thread, so they carry on when the window isn't being drawn.
     pub fn tick(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
         self.poll(ctx, send);
-        if self.keep_up {
-            ctx.request_repaint_after(Duration::from_secs(1));
-            if let (Some(due), false) = (self.next_push, self.busy()) {
-                if Instant::now() >= due {
-                    self.next_push = None;
-                    self.show_on_keyboard(ctx, send);
-                }
-            }
+        let want = self.background_job();
+        if want != self.kept {
+            send(Cmd::Keep(want.clone()));
+            self.kept = want;
         }
+    }
+
+    /// After connecting or disconnecting, hand the job over again.
+    pub fn forget_kept(&mut self) {
+        self.kept = None;
     }
 
     pub fn on_progress(&mut self, sent: usize, total: usize) {
@@ -467,7 +493,6 @@ impl ScreenTab {
 
     pub fn on_done(&mut self, result: Result<(), String>) {
         self.sending = None;
-        self.next_push = self.mode.interval().map(|d| Instant::now() + d);
         self.status = match result {
             Ok(()) => Status::Sent(Local::now()),
             Err(e) => Status::Error(e),
@@ -506,7 +531,6 @@ impl ScreenTab {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if let Some(path) = dropped.into_iter().find_map(|f| f.path) {
             self.mode = Mode::Picture;
-            self.keep_up = false;
             self.load_picture(ctx, path);
         }
     }
@@ -856,39 +880,39 @@ impl ScreenTab {
             Mode::Weather => !self.location.trim().is_empty(),
             _ => true,
         };
-        let interval = self.mode.interval();
         if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
             self.show_on_keyboard(ctx, send);
         }
-        ui.add_space(6.0);
-        if interval.is_some()
-            && ui
-                .checkbox(&mut self.keep_up, "Keep it up to date")
-                .changed()
-        {
-            if self.keep_up {
-                self.show_on_keyboard(ctx, send);
-            } else {
-                self.next_push = None;
+        if let Some(every) = self.mode.interval() {
+            ui.add_space(6.0);
+            let job = self.current_job();
+            let running = job.is_some() && job == self.keeping;
+            if !running
+                && theme::secondary(ui, "Keep updated", job.is_some() && !self.busy()).clicked()
+            {
+                self.keeping = job;
+                self.status = Status::None;
+            }
+            if running {
+                let every = match every.as_secs() / 60 {
+                    1 => "minute".to_owned(),
+                    n => format!("{n} minutes"),
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Updates every {every}, also with the window closed."
+                    ))
+                    .color(MUTED),
+                );
             }
         }
-        if let Some(d) = interval {
-            let every = if d.as_secs() == 60 {
-                "minute".to_owned()
-            } else {
-                format!("{} minutes", d.as_secs() / 60)
-            };
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(format!(
-                    "Sends the {} again every {every}, also after you close the window. Untick to stop.",
-                    self.mode.name().to_lowercase()
-                ))
-                .color(MUTED),
-            );
+        if self.keeping.is_some() {
+            ui.add_space(6.0);
+            if theme::secondary(ui, "Stop updating", true).clicked() {
+                self.keeping = None;
+            }
         }
-        ui.add_space(6.0);
-        let every = interval.map(|d| d.as_secs() / 60);
+        ui.add_space(8.0);
         if let Some((sent, total)) = self.sending {
             let pct = (sent * 100)
                 .checked_div(total)
@@ -901,24 +925,9 @@ impl ScreenTab {
         } else {
             match &self.status {
                 Status::Error(e) => theme::note(ui, false, e),
-                Status::Sent(at) if self.keep_up && every.is_some() => {
-                    let e = every.unwrap_or(1);
-                    let when = if e == 1 {
-                        "minute".to_owned()
-                    } else {
-                        format!("{e} minutes")
-                    };
-                    theme::note(
-                        ui,
-                        true,
-                        &format!("On the keyboard, updated every {when}, also after you close the window."),
-                    )
+                Status::Sent(at) => {
+                    theme::note(ui, true, &format!("Sent at {}.", at.format("%H:%M")))
                 }
-                Status::Sent(at) => theme::note(
-                    ui,
-                    true,
-                    &format!("On the keyboard since {}.", at.format("%H:%M")),
-                ),
                 Status::None => {}
             }
         }
