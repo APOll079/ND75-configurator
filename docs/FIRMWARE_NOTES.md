@@ -205,3 +205,28 @@ All five reads ACKed and returned the expected packet counts.
   the on-screen indicator 3 per the old note), but ran out of budget
   tracing which settings-page byte feeds the `r2` value it tests. No
   change from the previous L-confidence note.
+
+## Settings page bytes [1]-[5] (round 3, subagent static RE; spot-checked only partly)
+
+Page 0x9000 is read and written by opcodes 0x16/0x17. Confidence H for the code
+path, M where marked. Full trace was in the agent's scratch notes.
+
+Bytes [0..4] are folded into RAM byte 0x200000b1 (with 0/1 values: [0] bits 0-3,
+[1] bit 4, [2] bit 5, [3] bit 6, [4] bit 7). Its only reader is the key handler at
+0x3258, which tests bits 5 and 6.
+
+| Byte | Effect |
+|---|---|
+| [1] | Nothing. The owner's `01` is a dead field. Writing 2 or 4 would set bit 5/6, so don't. |
+| [2] | Block Alt+Tab (bit 5). |
+| [3] | Block Alt+F4 (bit 6). |
+| [4] bit 0 | Win-key lock: drops Left Win, Right Win and Menu. Only while OS mode (0x2000004c) is Windows. Persistence M: boot state comes from a separate flash page at 0x800e. |
+| [5] | Latching Fn: keycode 0xAF toggles a latch (0x200000d8) that the keymap lookup at 0x24de uses. LED 0x73 blinks while latched (M). |
+
+[2] and [3] are not loaded at boot (boot code reads only [5], [6], [8]), so they
+last only until power-off unless the radio module re-sends settings. [0] bits 5/6
+would trigger the same blocks; leave [0] at 0.
+
+Hardware test, one byte at a time: read page with 0x16, change one byte, write with
+0x17 (other 63 bytes and the AA 55 terminator unchanged), read back, restore the
+same way. Back up first (Keymap, Save config).

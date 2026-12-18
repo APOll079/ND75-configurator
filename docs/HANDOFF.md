@@ -266,8 +266,11 @@ keyboard.
    that (clock fix, lighting favourites/preview, label sets, typed and long
    macros, all new Screen features) is tested against `FakeNd75` only.
    ANSI has only been tested against `FakeNd75`.
-2. Win-Mac / Win lock rows do nothing on firmware V1.01 (checked by hand,
-   see FIRMWARE_NOTES.md). Kept until the owner decides. Sleep now uses the
+2. Win-Mac / Win lock rows send the 0x28 packet, which firmware V1.01
+   ignores (checked by hand, see FIRMWARE_NOTES.md). A real Win-key lock
+   exists in settings page byte [4] (Windows mode only); not wired up.
+   Other page bytes: [5] Fn latch, [2] block Alt+Tab, [3] block Alt+F4,
+   [1] unused (FIRMWARE_NOTES.md, "round 3"; static RE only). Kept until the owner decides. Sleep now uses the
    real settings-page mechanism (see the protocol table) instead of the
    ignored 0x28 packet; its time unit is still not H-confidence (the UI
    keeps the Off/1/2/3 labels, not minutes), but tracing SysTick's actual
