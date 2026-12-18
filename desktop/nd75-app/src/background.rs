@@ -6,7 +6,7 @@
 //! Files, in `$XDG_STATE_HOME/nd75` (or `~/.local/state/nd75`):
 //! `background.json` (what to show) and `background.pid`.
 
-use crate::screen::{self, Job, JobMode};
+use crate::screen::{self, Job};
 use nd75_protocol::tft::rgba_to_rgb565;
 use nd75_protocol::Nd75Device;
 use std::path::PathBuf;
@@ -101,7 +101,10 @@ pub fn run() {
     let _ = std::fs::write(pid_path(), std::process::id().to_string());
 
     let mut dev: Option<Nd75Device> = None;
-    let mut weather: Option<(screen::WeatherData, screen::Place, Instant)> = None;
+    let mut live = screen::Live::new();
+    let mut remote: Option<(screen::Remote, Instant)> = None;
+    let mut last: Option<Vec<u8>> = None;
+    let mut shown_job: Option<Job> = None;
     // Stops once the app removes the job file.
     while let Some(job) = load_job() {
         if dev.is_none() {
@@ -109,44 +112,54 @@ pub fn run() {
                 .ok()
                 .map(|(c, s)| Nd75Device::new(c, s));
         }
-
-        let canvas = match job.mode {
-            JobMode::Clock => Some(screen::render_job_clock(&job)),
-            JobMode::Weather => {
-                let stale = weather
-                    .as_ref()
-                    .is_none_or(|(_, _, at)| at.elapsed() >= Duration::from_secs(15 * 60));
-                if stale {
-                    let known = weather.as_ref().map(|(_, p, _)| p.clone());
-                    if let Ok((d, p)) = screen::fetch_weather(&job, known) {
-                        weather = Some((d, p, Instant::now()));
-                    }
-                }
-                weather
-                    .as_ref()
-                    .map(|(d, _, _)| screen::render_job_weather(&job, d))
+        if shown_job.as_ref() != Some(&job) {
+            if !shown_job.as_ref().is_some_and(|j| j.same_source(&job)) {
+                remote = None;
+                live = screen::Live::new();
             }
+            last = None;
+            shown_job = Some(job.clone());
+        }
+
+        let canvas = if screen::is_remote(&job) {
+            if remote
+                .as_ref()
+                .is_none_or(|(_, at)| at.elapsed() >= job.ttl())
+            {
+                let known = match &remote {
+                    Some((screen::Remote::Weather(_, p), _)) => Some(p.clone()),
+                    _ => None,
+                };
+                if let Ok(r) = screen::fetch_remote(&job, known) {
+                    remote = Some((r, Instant::now()));
+                }
+            }
+            remote.as_ref().map(|(r, _)| screen::render_remote(&job, r))
+        } else {
+            screen::render_local(&mut live, &job)
         };
 
         let mut sent = false;
         if let (Some(d), Some(c)) = (dev.as_mut(), canvas) {
-            match d.upload_image(&rgba_to_rgb565(&c.rgba), &[0], &mut |_, _| {}) {
-                Ok(()) => sent = true,
-                Err(_) => dev = None, // unplugged or busy: try again next time
+            // Same picture as last time: nothing to send.
+            if last.as_ref() == Some(&c.rgba) {
+                sent = true;
+            } else {
+                match d.upload_image(&rgba_to_rgb565(&c.rgba), &[0], &mut |_, _| {}) {
+                    Ok(()) => {
+                        sent = true;
+                        last = Some(c.rgba);
+                    }
+                    Err(_) => {
+                        dev = None; // unplugged or busy: try again next time
+                        last = None;
+                    }
+                }
             }
         }
 
-        // Clock: just after the next minute starts. Weather: every 15 minutes.
         // Retry sooner when nothing could be sent.
-        let wait = match (job.mode, sent) {
-            (_, false) => Duration::from_secs(20),
-            (JobMode::Clock, true) => {
-                use chrono::Timelike;
-                let s = chrono::Local::now().second() as u64;
-                Duration::from_secs(61 - s.min(59))
-            }
-            (JobMode::Weather, true) => Duration::from_secs(15 * 60),
-        };
+        let wait = job.next_wait(sent);
         // Sleep in steps so a removed job file is noticed quickly.
         let until = Instant::now() + wait;
         while Instant::now() < until {

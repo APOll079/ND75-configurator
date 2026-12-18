@@ -4,7 +4,7 @@
 //! Nothing here flashes firmware. Keymap writes only happen through
 //! [`Cmd::Write`], which the UI sends after the user confirms the exact bytes.
 
-use crate::screen::{self, Job, JobMode, Place, WeatherData};
+use crate::screen::{self, Job};
 use eframe::egui;
 use nd75_protocol::keymap::{changed_slots, patch_slot, raw_layer_problems, Layer9};
 use nd75_protocol::rgb::RgbState;
@@ -140,6 +140,7 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
         match cmd {
             Cmd::Connect { fake } => {
                 *dev = None;
+                keep.forget_sent();
                 match open(fake) {
                     Ok(mut d) => match d.firmware_version() {
                         Ok(info) => {
@@ -235,7 +236,7 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
     }
 }
 
-type Fetched = Result<(WeatherData, Place), String>;
+type Fetched = Result<screen::Remote, String>;
 
 /// "Keep it up to date", run here rather than in the window so it keeps
 /// going when the window isn't drawn (hidden on another workspace).
@@ -243,8 +244,12 @@ type Fetched = Result<(WeatherData, Place), String>;
 struct Keeper {
     job: Option<Job>,
     due: Option<Instant>,
-    weather: Option<(WeatherData, Place, Instant)>,
+    live: screen::Live,
+    /// Fetched weather or price, and when.
+    remote: Option<(screen::Remote, Instant)>,
     fetching: Option<Receiver<Fetched>>,
+    /// The last picture the keyboard got, to skip sending the same again.
+    last: Option<Vec<u8>>,
 }
 
 impl Keeper {
@@ -252,13 +257,21 @@ impl Keeper {
         if job == self.job {
             return;
         }
-        let same = matches!((&job, &self.job), (Some(a), Some(b)) if a.same_weather(b));
+        let same = matches!((&job, &self.job), (Some(a), Some(b)) if a.same_source(b));
         if !same {
-            self.weather = None;
+            self.remote = None;
             self.fetching = None;
+            self.live = screen::Live::new();
         }
+        self.last = None;
         self.due = job.as_ref().map(|_| Instant::now());
         self.job = job;
+    }
+
+    /// The keyboard may have been replugged: send the next picture even if
+    /// it equals the last.
+    fn forget_sent(&mut self) {
+        self.last = None;
     }
 
     /// How long to wait for a command before running again; None = no job.
@@ -274,9 +287,9 @@ impl Keeper {
         let Some(job) = self.job.clone() else { return };
         if let Some(rx) = &self.fetching {
             match rx.try_recv() {
-                Ok(Ok((d, p))) => {
+                Ok(Ok(r)) => {
                     self.fetching = None;
-                    self.weather = Some((d, p, Instant::now()));
+                    self.remote = Some((r, Instant::now()));
                 }
                 Ok(Err(e)) => {
                     self.fetching = None;
@@ -294,28 +307,37 @@ impl Keeper {
         if self.due.is_none_or(|d| Instant::now() < d) {
             return;
         }
-        let canvas = match job.mode {
-            JobMode::Clock => screen::render_job_clock(&job),
-            JobMode::Weather => {
-                let fresh = self
-                    .weather
-                    .as_ref()
-                    .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(14 * 60));
-                match fresh {
-                    Some((d, _, _)) => screen::render_job_weather(&job, d),
-                    None => {
-                        let known = self.weather.as_ref().map(|(_, p, _)| p.clone());
-                        let (tx, rx) = channel();
-                        let j = job.clone();
-                        thread::spawn(move || {
-                            let _ = tx.send(screen::fetch_weather(&j, known));
-                        });
-                        self.fetching = Some(rx);
-                        return;
-                    }
+        let canvas = if screen::is_remote(&job) {
+            let fresh = self
+                .remote
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < job.ttl());
+            match fresh {
+                Some((r, _)) => screen::render_remote(&job, r),
+                None => {
+                    let known = match &self.remote {
+                        Some((screen::Remote::Weather(_, p), _)) => Some(p.clone()),
+                        _ => None,
+                    };
+                    let (tx, rx) = channel();
+                    let j = job.clone();
+                    thread::spawn(move || {
+                        let _ = tx.send(screen::fetch_remote(&j, known));
+                    });
+                    self.fetching = Some(rx);
+                    return;
                 }
             }
+        } else {
+            match screen::render_local(&mut self.live, &job) {
+                Some(c) => c,
+                None => return,
+            }
         };
+        if dev.is_some() && self.last.as_ref() == Some(&canvas.rgba) {
+            self.due = Some(Instant::now() + job.next_wait(true));
+            return;
+        }
         let result = match dev {
             Some(d) => d
                 .upload_image(&rgba_to_rgb565(&canvas.rgba), &[0], &mut |sent, total| {
@@ -325,22 +347,12 @@ impl Keeper {
             None => Err("Not connected".into()),
         };
         let ok = result.is_ok();
+        self.last = ok.then_some(canvas.rgba);
         emit(Event::Done {
             what: "screen",
             result,
         });
-        // Clock: just after the next minute starts. Weather: every 15
-        // minutes. Sooner after a failure.
-        let wait = match (job.mode, ok) {
-            (_, false) => Duration::from_secs(20),
-            (JobMode::Clock, true) => {
-                use chrono::Timelike;
-                let s = chrono::Local::now().second() as u64;
-                Duration::from_secs(61 - s.min(59))
-            }
-            (JobMode::Weather, true) => Duration::from_secs(15 * 60),
-        };
-        self.due = Some(Instant::now() + wait);
+        self.due = Some(Instant::now() + job.next_wait(ok));
     }
 }
 

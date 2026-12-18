@@ -1,8 +1,11 @@
 //! Screen tab. Port of `ScreenView.tsx`: pick what the keyboard's small
 //! screen shows (clock, text, weather or a picture), preview it, and send it
 //! only when asked.
+mod info;
+mod live;
 mod picture;
 mod raster;
+mod sources;
 mod themes;
 mod weather;
 mod widgets;
@@ -15,6 +18,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, ColorImage, Context, CornerRadius, FontId, Layout,
     Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
 };
+pub use live::{fetch_remote, is_remote, render_local, render_remote, Live, Remote};
 use nd75_protocol::tft::{rgba_to_rgb565, SCREEN_HEIGHT, SCREEN_WIDTH};
 use picture::Picture;
 use raster::Canvas;
@@ -39,7 +43,38 @@ enum Mode {
     Text,
     Weather,
     Picture,
+    Load,
+    Temps,
+    Network,
+    Workspace,
+    Playing,
+    Timer,
+    Calendar,
+    Mail,
+    Price,
 }
+
+/// The mode groups, as laid out in "What to show".
+const MODE_GROUPS: [(&str, &[Mode]); 3] = [
+    (
+        "Basic",
+        &[Mode::Clock, Mode::Text, Mode::Weather, Mode::Picture],
+    ),
+    (
+        "System",
+        &[Mode::Load, Mode::Temps, Mode::Network, Mode::Workspace],
+    ),
+    (
+        "Other",
+        &[
+            Mode::Playing,
+            Mode::Timer,
+            Mode::Calendar,
+            Mode::Mail,
+            Mode::Price,
+        ],
+    ),
+];
 
 impl Mode {
     fn name(self) -> &'static str {
@@ -48,15 +83,60 @@ impl Mode {
             Mode::Text => "Text",
             Mode::Weather => "Weather",
             Mode::Picture => "Image or GIF",
+            Mode::Load => "CPU, RAM, GPU",
+            Mode::Temps => "Temperatures",
+            Mode::Network => "Network",
+            Mode::Workspace => "Workspace",
+            Mode::Playing => "Now playing",
+            Mode::Timer => "Timer",
+            Mode::Calendar => "Next event",
+            Mode::Mail => "Unread mail",
+            Mode::Price => "Crypto price",
         }
     }
-    /// Seconds between refreshes while "Keep it up to date" is on.
-    fn interval(self) -> Option<Duration> {
-        match self {
-            Mode::Clock => Some(Duration::from_secs(60)),
-            Mode::Weather => Some(Duration::from_secs(15 * 60)),
-            _ => None,
+
+    /// The job that keeps this mode up to date, if there is one.
+    fn job_mode(self) -> Option<JobMode> {
+        Some(match self {
+            Mode::Clock => JobMode::Clock,
+            Mode::Weather => JobMode::Weather,
+            Mode::Load => JobMode::Load,
+            Mode::Temps => JobMode::Temps,
+            Mode::Network => JobMode::Network,
+            Mode::Workspace => JobMode::Workspace,
+            Mode::Playing => JobMode::Playing,
+            Mode::Timer => JobMode::Timer,
+            Mode::Calendar => JobMode::Calendar,
+            Mode::Mail => JobMode::Mail,
+            Mode::Price => JobMode::Price,
+            Mode::Text | Mode::Picture => return None,
+        })
+    }
+
+    /// Modes drawn from local data that changes by itself.
+    fn is_live(self) -> bool {
+        !matches!(
+            self,
+            Mode::Clock | Mode::Text | Mode::Weather | Mode::Picture | Mode::Price
+        )
+    }
+
+    #[allow(dead_code)]
+    fn id(self) -> &'static str {
+        match self.job_mode() {
+            Some(j) => j.id(),
+            None if self == Mode::Text => "text",
+            None => "picture",
         }
+    }
+
+    #[allow(dead_code)]
+    fn from_id(id: &str) -> Option<Mode> {
+        MODE_GROUPS
+            .iter()
+            .flat_map(|(_, m)| m.iter())
+            .copied()
+            .find(|m| m.id() == id && *m != Mode::Picture)
     }
 }
 
@@ -64,6 +144,13 @@ enum WeatherState {
     Idle,
     Loading,
     Ok(WeatherData),
+    Err(String),
+}
+
+enum PriceState {
+    Idle,
+    Loading,
+    Ok(sources::Price),
     Err(String),
 }
 
@@ -80,6 +167,128 @@ enum Status {
 pub enum JobMode {
     Clock,
     Weather,
+    Load,
+    Temps,
+    Network,
+    Workspace,
+    Playing,
+    Timer,
+    Calendar,
+    Mail,
+    Price,
+}
+
+impl JobMode {
+    const ALL: [JobMode; 11] = [
+        JobMode::Clock,
+        JobMode::Weather,
+        JobMode::Load,
+        JobMode::Temps,
+        JobMode::Network,
+        JobMode::Workspace,
+        JobMode::Playing,
+        JobMode::Timer,
+        JobMode::Calendar,
+        JobMode::Mail,
+        JobMode::Price,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            JobMode::Clock => "clock",
+            JobMode::Weather => "weather",
+            JobMode::Load => "load",
+            JobMode::Temps => "temps",
+            JobMode::Network => "network",
+            JobMode::Workspace => "workspace",
+            JobMode::Playing => "playing",
+            JobMode::Timer => "timer",
+            JobMode::Calendar => "calendar",
+            JobMode::Mail => "mail",
+            JobMode::Price => "price",
+        }
+    }
+
+    fn mode(self) -> Mode {
+        match self {
+            JobMode::Clock => Mode::Clock,
+            JobMode::Weather => Mode::Weather,
+            JobMode::Load => Mode::Load,
+            JobMode::Temps => Mode::Temps,
+            JobMode::Network => Mode::Network,
+            JobMode::Workspace => Mode::Workspace,
+            JobMode::Playing => Mode::Playing,
+            JobMode::Timer => Mode::Timer,
+            JobMode::Calendar => Mode::Calendar,
+            JobMode::Mail => Mode::Mail,
+            JobMode::Price => Mode::Price,
+        }
+    }
+
+    /// Time between refreshes while the screen is kept up to date.
+    pub fn interval(self) -> Duration {
+        Duration::from_secs(match self {
+            JobMode::Clock | JobMode::Calendar | JobMode::Mail => 60,
+            JobMode::Weather => 15 * 60,
+            JobMode::Price => 5 * 60,
+            JobMode::Load | JobMode::Network | JobMode::Playing => 5,
+            JobMode::Temps => 10,
+            JobMode::Workspace => 3,
+            JobMode::Timer => 1,
+        })
+    }
+
+    /// How long fetched data stays good.
+    pub fn ttl(self) -> Duration {
+        match self {
+            JobMode::Weather => Duration::from_secs(14 * 60),
+            _ => Duration::from_secs(4 * 60),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            JobMode::Clock => "Updating the clock on the keyboard",
+            JobMode::Weather => "Updating the weather on the keyboard",
+            JobMode::Load => "Updating the system load on the keyboard",
+            JobMode::Temps => "Updating the temperatures on the keyboard",
+            JobMode::Network => "Updating the network speed on the keyboard",
+            JobMode::Workspace => "Updating the workspace on the keyboard",
+            JobMode::Playing => "Updating what's playing on the keyboard",
+            JobMode::Timer => "Updating the timer on the keyboard",
+            JobMode::Calendar => "Updating the next event on the keyboard",
+            JobMode::Mail => "Updating the unread mail on the keyboard",
+            JobMode::Price => "Updating the price on the keyboard",
+        }
+    }
+}
+
+/// Settings of the newer widgets, kept in the job so the background helper
+/// can draw them too.
+#[derive(Clone, Debug, PartialEq)]
+struct Extra {
+    calendar: String,
+    mail: String,
+    coin: String,
+    currency: String,
+    timer_kind: info::TimerKind,
+    timer_minutes: u32,
+    /// When the timer was started, unix seconds.
+    timer_started: Option<i64>,
+}
+
+impl Default for Extra {
+    fn default() -> Self {
+        Self {
+            calendar: String::new(),
+            mail: String::new(),
+            coin: "bitcoin".into(),
+            currency: "USD".into(),
+            timer_kind: info::TimerKind::Countdown,
+            timer_minutes: 25,
+            timer_started: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,12 +302,13 @@ pub struct Job {
     unit: Unit,
     clock: ClockOpts,
     page: WeatherPage,
+    x: Extra,
 }
 
 impl Job {
     pub fn to_json(&self) -> String {
         serde_json::json!({
-            "mode": match self.mode { JobMode::Clock => "clock", JobMode::Weather => "weather" },
+            "mode": self.mode.id(),
             "theme": self.theme,
             "custom": self.custom.map(themes::to_hex),
             "inverted": self.inverted,
@@ -112,6 +322,13 @@ impl Job {
                 ClockFont::Sans => "sans",
                 ClockFont::SansBold => "sansbold",
             },
+            "calendar": self.x.calendar,
+            "mail": self.x.mail,
+            "coin": self.x.coin,
+            "currency": self.x.currency,
+            "timer_kind": match self.x.timer_kind { info::TimerKind::Countdown => "timer", info::TimerKind::Pomodoro => "pomodoro" },
+            "timer_minutes": self.x.timer_minutes,
+            "timer_started": self.x.timer_started,
         })
         .to_string()
     }
@@ -123,11 +340,9 @@ impl Job {
             .find(|t| Some(t.id) == v["theme"].as_str())?
             .id;
         Some(Job {
-            mode: match v["mode"].as_str()? {
-                "clock" => JobMode::Clock,
-                "weather" => JobMode::Weather,
-                _ => return None,
-            },
+            mode: *JobMode::ALL
+                .iter()
+                .find(|m| Some(m.id()) == v["mode"].as_str())?,
             theme,
             custom: v["custom"].as_str().and_then(themes::from_hex),
             inverted: v["inverted"].as_bool().unwrap_or(false),
@@ -154,12 +369,55 @@ impl Job {
                     _ => ClockFont::Mono,
                 },
             },
+            x: {
+                let d = Extra::default();
+                let text = |k: &str, dflt: String| v[k].as_str().map_or(dflt, str::to_owned);
+                Extra {
+                    calendar: text("calendar", d.calendar),
+                    mail: text("mail", d.mail),
+                    coin: text("coin", d.coin),
+                    currency: text("currency", d.currency),
+                    timer_kind: if v["timer_kind"].as_str() == Some("pomodoro") {
+                        info::TimerKind::Pomodoro
+                    } else {
+                        info::TimerKind::Countdown
+                    },
+                    timer_minutes: v["timer_minutes"]
+                        .as_u64()
+                        .map_or(d.timer_minutes, |m| m.clamp(1, 600) as u32),
+                    timer_started: v["timer_started"].as_i64(),
+                }
+            },
         })
     }
 
-    /// Same place and unit, so weather already fetched still applies.
-    pub fn same_weather(&self, other: &Job) -> bool {
-        self.location == other.location && self.unit == other.unit
+    /// How long to wait before the next refresh; sooner after a failure.
+    pub fn next_wait(&self, sent: bool) -> Duration {
+        if !sent {
+            return Duration::from_secs(20);
+        }
+        match self.mode {
+            // Just after the next minute starts.
+            JobMode::Clock => Duration::from_secs(61 - Local::now().second().min(59) as u64),
+            m => m.interval(),
+        }
+    }
+
+    /// The remote data stays good this long.
+    pub fn ttl(&self) -> Duration {
+        self.mode.ttl()
+    }
+
+    /// Same remote source, so data already fetched still applies.
+    pub fn same_source(&self, other: &Job) -> bool {
+        self.mode == other.mode
+            && match self.mode {
+                JobMode::Weather => self.location == other.location && self.unit == other.unit,
+                JobMode::Price => {
+                    self.x.coin == other.x.coin && self.x.currency == other.x.currency
+                }
+                _ => true,
+            }
     }
 
     fn colors(&self) -> themes::Colors {
@@ -173,18 +431,6 @@ impl Job {
             None => colors_at(t, self.inverted, 0.0),
         }
     }
-}
-
-pub fn render_job_clock(job: &Job) -> Canvas {
-    widgets::render_clock(Local::now().naive_local(), &job.colors(), &job.clock)
-}
-
-pub fn render_job_weather(job: &Job, data: &WeatherData) -> Canvas {
-    widgets::render_weather(WeatherView::Data(data), &job.colors(), job.page)
-}
-
-pub fn fetch_weather(job: &Job, known: Option<Place>) -> Result<(WeatherData, Place), String> {
-    weather::fetch(job.location.trim(), job.unit, known)
 }
 
 pub struct ScreenTab {
@@ -214,6 +460,13 @@ pub struct ScreenTab {
     place: Option<Place>,
     push_after_weather: bool,
     refetch_weather: bool,
+
+    x: Extra,
+    price: PriceState,
+    price_rx: Option<Receiver<Result<sources::Price, String>>>,
+    push_after_price: bool,
+    live: Live,
+    live_at: Instant,
 
     picture: Option<Picture>,
     picture_rx: Option<Receiver<Result<Picture, String>>>,
@@ -262,6 +515,12 @@ impl ScreenTab {
             place: None,
             push_after_weather: false,
             refetch_weather: false,
+            x: Extra::default(),
+            price: PriceState::Idle,
+            price_rx: None,
+            push_after_price: false,
+            live: Live::new(),
+            live_at: Instant::now(),
             picture: None,
             picture_rx: None,
             file_rx: None,
@@ -289,34 +548,25 @@ impl ScreenTab {
     /// One line for the top bar while updates run, e.g. "Clock on the
     /// keyboard, updated every minute".
     pub fn keeping_label(&self) -> Option<&'static str> {
-        Some(match self.keeping.as_ref()?.mode {
-            JobMode::Clock => "Updating the clock on the keyboard",
-            JobMode::Weather => "Updating the weather on the keyboard",
-        })
+        Some(self.keeping.as_ref()?.mode.label())
     }
 
     pub fn stop_keeping(&mut self) {
         self.keeping = None;
     }
 
-    /// The current clock or weather settings as a job.
-    fn current_job(&self) -> Option<Job> {
-        let mode = match self.mode {
-            Mode::Clock => JobMode::Clock,
-            Mode::Weather => JobMode::Weather,
-            _ => return None,
-        };
-        // Weather follows the place last looked up, not each key typed.
-        let location = match mode {
-            JobMode::Weather => self.place.as_ref()?.query.clone(),
-            JobMode::Clock => String::new(),
-        };
-        Some(Job {
+    /// The settings for a mode as a job, whether or not it can run yet.
+    fn job_for(&self, mode: JobMode) -> Job {
+        Job {
             mode,
             theme: self.theme().id,
             custom: self.use_custom.then_some(self.custom),
             inverted: self.inverted,
-            location,
+            // Weather follows the place last looked up, not each key typed.
+            location: match (mode, &self.place) {
+                (JobMode::Weather, Some(p)) => p.query.clone(),
+                _ => String::new(),
+            },
             unit: self.unit,
             clock: if mode == JobMode::Clock {
                 self.clock
@@ -328,7 +578,23 @@ impl ScreenTab {
             } else {
                 WeatherPage::Now
             },
-        })
+            x: self.x.clone(),
+        }
+    }
+
+    /// The current settings as a job, when there is enough to run one.
+    fn current_job(&self) -> Option<Job> {
+        let mode = self.mode.job_mode()?;
+        let filled = |s: &str| !s.trim().is_empty();
+        let ready = match mode {
+            JobMode::Weather => self.place.is_some(),
+            JobMode::Timer => self.x.timer_started.is_some(),
+            JobMode::Calendar => filled(&self.x.calendar),
+            JobMode::Mail => filled(&self.x.mail),
+            JobMode::Price => filled(&self.x.coin),
+            _ => true,
+        };
+        ready.then(|| self.job_for(mode))
     }
 
     /// Carry on where the background helper was, with "Keep it up to date" on.
@@ -346,14 +612,14 @@ impl ScreenTab {
         self.unit = job.unit;
         self.clock = job.clock;
         self.page = job.page;
-        self.mode = match job.mode {
-            JobMode::Clock => Mode::Clock,
-            JobMode::Weather => Mode::Weather,
-        };
+        self.x = job.x.clone();
+        self.mode = job.mode.mode();
         self.keeping = Some(job.clone());
         self.dirty = true;
-        if self.mode == Mode::Weather {
-            self.start_weather(ctx, false);
+        match self.mode {
+            Mode::Weather => self.start_weather(ctx, false),
+            Mode::Price => self.start_price(ctx, false),
+            _ => {}
         }
     }
 
@@ -390,10 +656,9 @@ impl ScreenTab {
     }
 
     /// Draw the current widget screen (not for pictures).
-    fn render(&self) -> Option<Canvas> {
+    fn render(&mut self) -> Option<Canvas> {
         let c = self.colors();
         Some(match self.mode {
-            Mode::Clock => widgets::render_clock(Local::now().naive_local(), &c, &self.clock),
             Mode::Text => widgets::render_text(&self.text, &c),
             Mode::Weather => {
                 let view = match &self.weather {
@@ -403,7 +668,16 @@ impl ScreenTab {
                 };
                 widgets::render_weather(view, &c, self.page)
             }
+            Mode::Price => match &self.price {
+                PriceState::Ok(p) => info::render_price(p, &c),
+                PriceState::Err(e) => info::message(&c, "PRICE", e),
+                _ => info::message(&c, "PRICE", "Loading"),
+            },
             Mode::Picture => return None,
+            m => {
+                let job = self.job_for(m.job_mode()?);
+                self.live.render(&job, &c, false)?
+            }
         })
     }
 
@@ -414,9 +688,33 @@ impl ScreenTab {
         self.mode = mode;
         self.status = Status::None;
         self.dirty = true;
-        if mode == Mode::Weather {
-            self.start_weather(ctx, false);
+        self.live = Live::new();
+        match mode {
+            Mode::Weather => self.start_weather(ctx, false),
+            Mode::Price => self.start_price(ctx, false),
+            _ => {}
         }
+    }
+
+    // ---- price ---------------------------------------------------------
+
+    fn start_price(&mut self, ctx: &Context, push_after: bool) {
+        self.push_after_price |= push_after;
+        let coin = self.x.coin.trim().to_owned();
+        if coin.is_empty() {
+            self.push_after_price = false;
+            return;
+        }
+        if !matches!(self.price, PriceState::Ok(_)) {
+            self.price = PriceState::Loading;
+        }
+        let (tx, rx) = channel();
+        self.price_rx = Some(rx);
+        let (currency, ctx) = (self.x.currency.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(sources::fetch_price(&coin, &currency));
+            ctx.request_repaint();
+        });
     }
 
     // ---- weather -------------------------------------------------------
@@ -469,6 +767,27 @@ impl ScreenTab {
                 }
                 if std::mem::take(&mut self.refetch_weather) {
                     self.start_weather(ctx, false);
+                }
+            }
+        }
+        if let Some(rx) = &self.price_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.price_rx = None;
+                self.dirty = true;
+                let push = std::mem::take(&mut self.push_after_price);
+                match res {
+                    Ok(p) => {
+                        self.price = PriceState::Ok(p);
+                        if push && self.mode == Mode::Price {
+                            self.push_widget(send);
+                        }
+                    }
+                    Err(e) => {
+                        self.price = PriceState::Err(e.clone());
+                        if push {
+                            self.status = Status::Error(e);
+                        }
+                    }
                 }
             }
         }
@@ -552,6 +871,7 @@ impl ScreenTab {
         self.keeping = None;
         match self.mode {
             Mode::Picture => self.push_picture(send),
+            Mode::Price => self.start_price(ctx, true),
             Mode::Weather => {
                 self.start_weather(ctx, true);
                 if self.weather_busy {
@@ -563,7 +883,7 @@ impl ScreenTab {
     }
 
     fn busy(&self) -> bool {
-        self.sending.is_some() || self.push_after_weather
+        self.sending.is_some() || self.push_after_weather || self.push_after_price
     }
 
     /// Called every frame, on every tab. The updates themselves run on the
@@ -664,6 +984,15 @@ impl ScreenTab {
             }
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        if let Some(jm) = self.mode.job_mode().filter(|_| self.mode.is_live()) {
+            // The preview of local data follows it while the window is drawn.
+            let every = jm.interval().min(Duration::from_secs(2));
+            if now.duration_since(self.live_at) >= every {
+                self.live_at = now;
+                self.dirty = true;
+            }
+            ctx.request_repaint_after(every);
+        }
     }
 
     fn update_preview(&mut self, ctx: &Context) {
@@ -748,13 +1077,19 @@ impl ScreenTab {
         theme::panel(ui, |ui| {
             theme::heading(ui, "What to show");
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for m in [Mode::Clock, Mode::Text, Mode::Weather, Mode::Picture] {
-                    if theme::tile(ui, m.name(), self.mode == m, 130.0).clicked() {
-                        self.choose_mode(ctx, m);
-                    }
+            for (i, (group, modes)) in MODE_GROUPS.iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(6.0);
                 }
-            });
+                ui.label(RichText::new(*group).color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    for m in modes.iter().copied() {
+                        if theme::tile(ui, m.name(), self.mode == m, 130.0).clicked() {
+                            self.choose_mode(ctx, m);
+                        }
+                    }
+                });
+            }
         });
         ui.add_space(14.0);
 
@@ -763,11 +1098,114 @@ impl ScreenTab {
             Mode::Weather => self.weather_section(ui, ctx),
             Mode::Picture => self.picture_section(ui, ctx),
             Mode::Clock => self.clock_section(ui),
+            Mode::Timer => self.timer_section(ui),
+            Mode::Calendar => self.path_section(ui, "Calendar", "Path to an .ics file", true),
+            Mode::Mail => self.path_section(ui, "Mail", "Path to a Maildir, e.g. ~/Mail", false),
+            Mode::Price => self.price_section(ui, ctx),
+            Mode::Load | Mode::Temps | Mode::Network | Mode::Workspace | Mode::Playing => {}
         }
         if self.mode != Mode::Picture {
             self.colours_section(ui);
         }
         ui.add_space(20.0);
+    }
+
+    fn path_section(&mut self, ui: &mut Ui, title: &str, hint: &str, calendar: bool) {
+        theme::panel(ui, |ui| {
+            theme::heading(ui, title);
+            ui.add_space(4.0);
+            let field = if calendar {
+                &mut self.x.calendar
+            } else {
+                &mut self.x.mail
+            };
+            let r = ui.add(
+                egui::TextEdit::singleline(field)
+                    .hint_text(hint)
+                    .desired_width(360.0),
+            );
+            if r.changed() {
+                self.dirty = true;
+            }
+        });
+        ui.add_space(14.0);
+    }
+
+    fn timer_section(&mut self, ui: &mut Ui) {
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "Timer");
+            ui.add_space(4.0);
+            let before = (self.x.timer_kind, self.x.timer_minutes);
+            theme::segmented(
+                ui,
+                "",
+                &mut self.x.timer_kind,
+                &[
+                    (info::TimerKind::Countdown, "Countdown"),
+                    (info::TimerKind::Pomodoro, "Pomodoro"),
+                ],
+            );
+            if self.x.timer_kind == info::TimerKind::Countdown {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Minutes").color(MUTED));
+                    ui.add(egui::DragValue::new(&mut self.x.timer_minutes).range(1..=600));
+                });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if theme::secondary(ui, "Start", true).clicked() {
+                    self.x.timer_started = Some(live::now_unix());
+                    self.dirty = true;
+                }
+                if theme::secondary(ui, "Reset", self.x.timer_started.is_some()).clicked() {
+                    self.x.timer_started = None;
+                    self.dirty = true;
+                }
+            });
+            if before != (self.x.timer_kind, self.x.timer_minutes) {
+                self.dirty = true;
+            }
+        });
+        ui.add_space(14.0);
+    }
+
+    fn price_section(&mut self, ui: &mut Ui, ctx: &Context) {
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "Crypto price");
+            ui.label(RichText::new("From CoinGecko. Use the coin id, e.g. bitcoin.").color(MUTED));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.x.coin)
+                        .hint_text("bitcoin")
+                        .desired_width(200.0),
+                );
+                if r.lost_focus() {
+                    self.start_price(ctx, false);
+                }
+            });
+            ui.add_space(6.0);
+            let before = self.x.currency.clone();
+            let mut cur = ["USD", "EUR", "SEK"]
+                .iter()
+                .position(|c| *c == before)
+                .unwrap_or(0);
+            theme::segmented(
+                ui,
+                "Currency",
+                &mut cur,
+                &[(0, "USD"), (1, "EUR"), (2, "SEK")],
+            );
+            self.x.currency = ["USD", "EUR", "SEK"][cur].to_owned();
+            if self.x.currency != before {
+                self.start_price(ctx, false);
+            }
+            if let PriceState::Err(e) = &self.price {
+                theme::note(ui, false, e);
+            }
+        });
+        ui.add_space(14.0);
     }
 
     fn text_section(&mut self, ui: &mut Ui) {
@@ -1095,12 +1533,15 @@ impl ScreenTab {
         let can = match self.mode {
             Mode::Picture => self.picture.is_some(),
             Mode::Weather => !self.location.trim().is_empty(),
+            Mode::Calendar => !self.x.calendar.trim().is_empty(),
+            Mode::Mail => !self.x.mail.trim().is_empty(),
+            Mode::Price => !self.x.coin.trim().is_empty(),
             _ => true,
         };
         if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
             self.show_on_keyboard(ctx, send);
         }
-        if let Some(every) = self.mode.interval() {
+        if let Some(every) = self.mode.job_mode().map(JobMode::interval) {
             ui.add_space(6.0);
             let job = self.current_job();
             let running = job.is_some() && job == self.keeping;
@@ -1111,9 +1552,16 @@ impl ScreenTab {
                 self.status = Status::None;
             }
             if running {
-                let every = match every.as_secs() / 60 {
-                    1 => "minute".to_owned(),
-                    n => format!("{n} minutes"),
+                let secs = every.as_secs();
+                let every = match secs {
+                    60 => "minute".to_owned(),
+                    s if s < 60 => format!("{s} seconds"),
+                    s => format!("{} minutes", s / 60),
+                };
+                let every = if secs == 1 {
+                    "second".to_owned()
+                } else {
+                    every
                 };
                 ui.label(
                     RichText::new(format!(
@@ -1135,6 +1583,8 @@ impl ScreenTab {
                 .checked_div(total)
                 .map_or(String::new(), |p| format!(" {p}%"));
             theme::note(ui, true, &format!("Sending…{pct}"));
+        } else if self.push_after_price {
+            theme::note(ui, true, "Getting the price…");
         } else if self.push_after_weather {
             theme::note(ui, true, "Getting the weather…");
         } else if self.picture_rx.is_some() {
@@ -1176,6 +1626,7 @@ mod tests {
                 font: ClockFont::SansBold,
             },
             page: WeatherPage::Forecast,
+            x: Extra::default(),
         }
     }
 
@@ -1183,6 +1634,69 @@ mod tests {
     fn job_round_trips() {
         let j = job();
         assert_eq!(Job::from_json(&j.to_json()), Some(j));
+    }
+
+    #[test]
+    fn widget_jobs_round_trip() {
+        for mode in JobMode::ALL {
+            let j = Job {
+                mode,
+                x: Extra {
+                    calendar: "~/cal.ics".into(),
+                    mail: "~/Mail".into(),
+                    coin: "ethereum".into(),
+                    currency: "SEK".into(),
+                    timer_kind: info::TimerKind::Pomodoro,
+                    timer_minutes: 50,
+                    timer_started: Some(1_800_000_000),
+                },
+                ..job()
+            };
+            assert_eq!(Job::from_json(&j.to_json()), Some(j));
+        }
+        assert_eq!(
+            Job::from_json(&format!(r#"{{"mode":"nope","theme":"{}"}}"#, THEMES[0].id)),
+            None
+        );
+    }
+
+    #[test]
+    fn clock_job_from_before_the_widgets_has_default_extras() {
+        let old = format!(
+            r##"{{"mode":"clock","theme":"{}","custom":"#000000,#ffffff,#ff0000","inverted":true,"location":"","unit":"C","hour12":true,"face":"analogue","font":"sans"}}"##,
+            THEMES[0].id
+        );
+        let j = Job::from_json(&old).unwrap();
+        assert_eq!(j.x, Extra::default());
+        assert!(j.clock.hour12 && j.inverted);
+    }
+
+    #[test]
+    fn modes_have_unique_ids_and_intervals() {
+        let mut ids: Vec<_> = JobMode::ALL.iter().map(|m| m.id()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), JobMode::ALL.len());
+        for m in JobMode::ALL {
+            assert_eq!(m.mode().job_mode(), Some(m));
+            assert!(m.interval() >= Duration::from_secs(1));
+            assert_eq!(Mode::from_id(m.id()).map(|x| x.id()), Some(m.id()));
+        }
+    }
+
+    #[test]
+    fn live_modes_render_without_their_sources() {
+        // Whatever this machine has, every local screen draws something.
+        let mut live = Live::new();
+        for mode in JobMode::ALL {
+            let j = Job { mode, ..job() };
+            if is_remote(&j) {
+                assert!(render_local(&mut live, &j).is_none());
+            } else {
+                let cv = render_local(&mut live, &j).unwrap();
+                assert_eq!(cv.rgba.len(), raster::W * raster::H * 4);
+            }
+        }
     }
 
     #[test]
