@@ -6,7 +6,7 @@ use crate::theme::{self, medium, semibold, MUTED, TEXT_2};
 use crate::worker::{Change, Cmd, Source, Written};
 use eframe::egui::{self, Align2, RichText, ScrollArea, Ui, Vec2};
 use nd75_data::catalog::{
-    build_catalog, with_modifiers, CatalogEntry, CatalogGroup, COMBO_MODIFIERS,
+    build_catalog, entry_matches, with_modifiers, CatalogEntry, CatalogGroup, COMBO_MODIFIERS,
 };
 use nd75_data::fn_defaults::{fn_default, is_fn_locked};
 use nd75_data::labels::{binding_label, is_unbound};
@@ -815,16 +815,37 @@ impl KeymapTab {
                 ui.add_space(4.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut pk.search)
-                        .hint_text("Search, e.g. F13, volume, ö")
+                        .hint_text("Search: esc, vol, play, F13")
                         .desired_width(f32::INFINITY),
                 );
+                // Ask until it sticks: the first frame of a modal can lose it.
                 if pk.focus {
-                    r.request_focus();
-                    pk.focus = false;
+                    if r.has_focus() {
+                        pk.focus = false;
+                    } else {
+                        r.request_focus();
+                        ui.ctx().request_repaint();
+                    }
                 }
                 ui.add_space(8.0);
-                let q = pk.search.trim().to_lowercase();
                 let mods = pk.mods;
+                let shown: Vec<(&CatalogGroup, Vec<&CatalogEntry>)> = groups
+                    .into_iter()
+                    .map(|g| {
+                        let es = g
+                            .entries
+                            .iter()
+                            .filter(|e| mods == 0 || e.combinable)
+                            .filter(|e| entry_matches(e, &pk.search))
+                            .collect::<Vec<_>>();
+                        (g, es)
+                    })
+                    .filter(|(_, es)| !es.is_empty())
+                    .collect();
+                let total: usize = shown.iter().map(|(_, es)| es.len()).sum();
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && total == 1 {
+                    picked = Some(with_modifiers(shown[0].1[0], mods));
+                }
                 let mod_prefix: String = COMBO_MODIFIERS
                     .iter()
                     .filter(|(_, b)| mods & b != 0)
@@ -833,22 +854,7 @@ impl KeymapTab {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let mut any = false;
-                        for g in groups {
-                            let entries: Vec<_> = g
-                                .entries
-                                .iter()
-                                .filter(|e| mods == 0 || e.combinable)
-                                .filter(|e| {
-                                    q.is_empty()
-                                        || e.label.to_lowercase().contains(&q)
-                                        || e.id.to_lowercase().contains(&q)
-                                })
-                                .collect();
-                            if entries.is_empty() {
-                                continue;
-                            }
-                            any = true;
+                        for (g, entries) in shown {
                             ui.add_space(6.0);
                             ui.label(RichText::new(g.name).font(medium(14.0)).color(MUTED));
                             if let Some(n) = g.note {
@@ -877,7 +883,7 @@ impl KeymapTab {
                                 }
                             });
                         }
-                        if !any {
+                        if total == 0 {
                             ui.label(RichText::new("Nothing matches.").color(MUTED));
                         }
                     });

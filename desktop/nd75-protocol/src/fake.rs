@@ -12,8 +12,8 @@
 //! real keyboard).
 use crate::commands::{op, KEYMAP_PACKET_COUNT, MAX_KEY_SLOTS};
 use crate::keymap::Layer9;
-use crate::settings_page::factory_settings_page;
 use crate::packet::{ack_packet, apply_terminator, empty_packet};
+use crate::settings_page::factory_settings_page;
 use crate::{Layer, Packet, Result, Transport};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
