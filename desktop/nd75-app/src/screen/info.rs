@@ -223,7 +223,15 @@ pub fn render_net(rates: Option<(f64, f64)>, c: &Colors) -> Canvas {
 
 pub fn render_playing(p: Option<&Playing>, c: &Colors) -> Canvas {
     let Some(p) = p else {
-        return message(c, "NOW PLAYING", "Nothing playing");
+        return message(
+            c,
+            "NOW PLAYING",
+            if cfg!(target_os = "linux") {
+                "Nothing playing"
+            } else {
+                "Linux only"
+            },
+        );
     };
     let mut cv = frame(c, "PLAYING", (!p.playing).then_some("PAUSED"));
     let room = W as f32 - 2.0 * MARGIN;
@@ -268,7 +276,15 @@ pub fn render_playing(p: Option<&Playing>, c: &Colors) -> Canvas {
 
 pub fn render_workspace(w: Option<&Workspace>, c: &Colors) -> Canvas {
     let Some(w) = w else {
-        return message(c, "WORKSPACE", "Hyprland not found");
+        return message(
+            c,
+            "WORKSPACE",
+            if cfg!(target_os = "linux") {
+                "Hyprland not found"
+            } else {
+                "Linux (Hyprland) only"
+            },
+        );
     };
     let mut cv = frame(c, "WORKSPACE", None);
     let name = w.name.to_uppercase();
