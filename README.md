@@ -1,25 +1,18 @@
 # ND75-configurator
 
-A native Linux app for the **Chilkey ND75**, ISO and ANSI (pick yours under
-Settings → Layout), written in Rust, so you don't need the official web
-configurator. It talks to the keyboard over USB with
-[hidapi](https://crates.io/crates/hidapi) and draws its window with
-[egui](https://github.com/emilk/egui); no browser needed.
+A Linux app for configuring the Chilkey ND75 (ISO and ANSI) over USB.
 
-Nothing here flashes firmware. Every keymap write shows the bytes first, is
-checked against a fresh read, and is read back afterwards.
-
-| Tab | What it does |
+| Tab | |
 |---|---|
-| Keymap | Change any key on the base or Fn layer, with the bytes shown before each write; Undo; reset the base layer; save and load configs |
-| Lighting | The 19 effects under their official names, single colour or rainbow, brightness, speed, direction |
-| Macros | Record key presses, edit steps and delays, pick a run mode, write them; then put a macro on a key in Keymap |
-| Screen | Clock, text, weather or a picture (GIFs too) on the keyboard's screen, in 21 colour themes; can keep the clock or weather updated, also after the window is closed |
-| Settings | Clock, Windows/Mac mode, sleep timers, Windows key lock; layout, key labels and case colour (Pure White, Jet Black, Mountain Blue, Elegant Purple) |
+| Keymap | Remap keys on the base and Fn layers, undo, reset the base layer, save and load configs |
+| Lighting | 19 effects, single colour or rainbow, brightness, speed, direction |
+| Macros | Record, edit and assign macros |
+| Screen | Show a clock, text, weather or a picture (GIFs too) on the keyboard's screen |
+| Settings | Clock, Windows/Mac mode, sleep timers, Windows key lock, layout, key labels, case colour |
 
-## Quick start
+## Install
 
-You need Rust (https://rustup.rs). Nothing else: the Linux USB backend is pure Rust.
+Requires [Rust](https://rustup.rs).
 
 ```bash
 git clone https://github.com/APOll079/ND75-configurator
@@ -28,89 +21,55 @@ sudo cp 70-nd75.rules /etc/udev/rules.d/ && sudo udevadm control --reload
 cargo run --release
 ```
 
-The udev rule gives your user permission to open the keyboard; unplug and
-replug it afterwards. The keyboard must be plugged in by cable and switched to
-USB mode with Fn+T.
+Replug the keyboard after adding the udev rule, then switch it to USB mode with Fn+T.
 
-To look around without a keyboard, use "Try without a keyboard" on the connect
-screen, or:
-
-```bash
-ND75_FAKE=1 cargo run --release
-```
-
-### In your app launcher
-
-For rofi, wofi, fuzzel and the like, from `desktop/`:
+To add it to your app launcher, from `desktop/`:
 
 ```bash
 cargo install --path nd75-app && install -Dm644 nd75.desktop ~/.local/share/applications/nd75.desktop
 ```
 
-`cargo install` puts `nd75` in `~/.cargo/bin`, which needs to be on your `PATH`.
-Runs on Wayland (Hyprland, Sway, GNOME, KDE) and X11.
+This puts `nd75` in `~/.cargo/bin`, which must be on your `PATH`.
+
+To try the app without a keyboard, click "Try without a keyboard" or run:
+
+```bash
+ND75_FAKE=1 cargo run --release
+```
 
 ## Safety
 
-- Nothing in this app flashes firmware.
-- A key change writes one 4-byte slot. Before writing, the app reads the layer
-  again and stops if the keyboard changed since you last read it. After
-  writing, it reads back to check, and Undo restores the layer.
-- "Reset base layer" on the Keymap tab uses the same path: it lists every
-  slot it will change, with old and new bytes, before writing, and can be
-  undone. Keys stored as 00 00 00 00 (firmware default) and the Fn key are
-  left alone.
-- Macros are written the way the official configurator writes them, and
-  replace every macro on the keyboard (it can't send them back, so the app
-  keeps the list).
-- "Save config" writes both layers' raw bytes as JSON to
-  `~/Documents/ND75 configs/` (or `~/ND75 configs/`); "Load config" writes one
-  back after showing how many keys change on each layer. Old backup files load
-  too.
+- The app never flashes firmware.
+- Before a keymap write, the app shows the bytes that will change and checks the keyboard hasn't changed since the last read. After writing, it reads the layer back. Undo restores the previous layer.
+- Writing macros replaces all macros on the keyboard. The keyboard can't send them back, so the app keeps its own copy.
+- Save config writes both layers to `~/Documents/ND75 configs/`.
 
-## Screen updates after closing
+## Screen updates
 
-With "Keep it up to date" ticked for the clock or weather, closing the window
-starts `nd75 --background`, a helper without a window that keeps sending the
-clock every minute (weather every 15 minutes). Opening the app stops it and
-carries on. To stop it without opening the app:
+With "Keep it up to date" on, the clock or weather keeps updating after you close the window. A background process (`nd75 --background`) does this and stops when you open the app again. To stop it manually:
 
 ```bash
 pkill -f "nd75 --background"
 ```
 
-The weather comes from Open-Meteo (no key needed); type a town to look it up.
+Weather data comes from Open-Meteo.
 
-## Repo layout
+## Development
 
 ```
-desktop/                     The app, a Rust workspace:
-  nd75-protocol/             The HID protocol, plus a pretend keyboard (fake.rs) for tests
-  nd75-data/                 Layouts (ISO and ANSI), Swedish/US key labels, the key list, Fn built-ins
-  nd75-app/                  The window (nd75 binary)
-docs/ND75_PROTOCOL_SPEC.md   Byte-level protocol reference.
+desktop/nd75-protocol/       HID protocol and a fake keyboard for tests
+desktop/nd75-data/           Layouts, key labels, key list
+desktop/nd75-app/            The app
+docs/ND75_PROTOCOL_SPEC.md   Protocol reference
 ```
-
-## Tests
 
 ```bash
 cd desktop
 cargo test
 ```
 
-The tests port upstream's protocol and layout tests, and run the app's write
-path against the pretend keyboard: one slot changes, undo restores it, and a
-stale read is refused.
-
 ## License
 
-MIT. See `LICENSE`. Fonts: IBM Plex Sans and Mono, SIL Open Font License
-(`desktop/nd75-app/assets/fonts/OFL.txt`).
+MIT. Fonts: IBM Plex, SIL Open Font License.
 
-## Acknowledgments
-
-A fork of [cbrwe/control-room](https://github.com/cbrwe/control-room) by HVW8
-Labs, which reverse-engineered the ND75 protocol from Chilkey's web
-configurator. This fork replaces its web app with the Rust app, adds the ISO
-layout next to ANSI, and takes macros, mouse scroll and lighting details from
-the official configurator's code.
+Forked from [cbrwe/control-room](https://github.com/cbrwe/control-room) by HVW8 Labs.
