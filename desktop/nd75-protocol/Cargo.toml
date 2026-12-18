@@ -1,6 +1,6 @@
 [package]
 name = "nd75-protocol"
-description = "HID protocol for the Chilkey ND75 (port of packages/protocol)"
+description = "HID protocol for the Chilkey ND75 (ported from upstream TypeScript)"
 edition.workspace = true
 license.workspace = true
 version.workspace = true

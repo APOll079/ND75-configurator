@@ -1,4 +1,4 @@
-//! Port of the web app's `lib/` data: physical layouts, printed legends,
+//! Port of the upstream web app's `lib/` data: physical layouts, printed legends,
 //! binding labels, the key list and the Fn-layer built-ins.
 //! PUBLIC SIGNATURES ARE A CONTRACT with `nd75-app`. Keep them.
 

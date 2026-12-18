@@ -2,8 +2,8 @@ use nd75_data::fn_defaults::{fn_default, is_fn_locked};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const BASE: &str = include_str!("../../../packages/web/src/lib/nd75-layout-base.json");
-const FN: &str = include_str!("../../../packages/web/src/lib/nd75-layout-fn.json");
+const BASE: &str = include_str!("data/nd75-layout-base.json");
+const FN: &str = include_str!("data/nd75-layout-fn.json");
 
 fn entries(json: &str) -> BTreeMap<usize, String> {
     let rows: Value = serde_json::from_str(json).unwrap();

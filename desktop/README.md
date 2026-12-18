@@ -3,7 +3,7 @@
 A native Linux app for the Chilkey ND75, made for the ISO board (ANSI works
 too). It talks to the keyboard over USB with
 [hidapi](https://crates.io/crates/hidapi) and draws its window with
-[egui](https://github.com/emilk/egui); no browser or WebHID.
+[egui](https://github.com/emilk/egui); no browser needed.
 
 | Tab | What it does |
 |---|---|
@@ -15,8 +15,8 @@ too). It talks to the keyboard over USB with
 
 | Crate | What it is |
 |---|---|
-| `nd75-protocol` | The HID protocol, ported from `packages/protocol`, plus a pretend keyboard (`fake.rs`) for tests |
-| `nd75-data` | Layouts (ISO and ANSI), Swedish/US key labels, the key list and the Fn built-ins, ported from `packages/web/src/lib` |
+| `nd75-protocol` | The HID protocol, ported from upstream's TypeScript, plus a pretend keyboard (`fake.rs`) for tests |
+| `nd75-data` | Layouts (ISO and ANSI), Swedish/US key labels, the key list and the Fn built-ins, ported from upstream's web app |
 | `nd75-app` | The window (`nd75` binary) |
 
 ## Build and run
@@ -79,7 +79,7 @@ Runs on Wayland (Hyprland, Sway, GNOME, KDE) and X11.
 cargo test
 ```
 
-The tests port the protocol and layout tests from the TypeScript packages.
+The tests port the protocol and layout tests from upstream's TypeScript packages.
 They also run the app's write path against the pretend keyboard: one slot
 changes, undo restores it, and a stale read is refused.
 

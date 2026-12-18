@@ -1,6 +1,6 @@
 [package]
 name = "nd75-data"
-description = "ND75 layouts, key labels, key list and Fn built-ins (port of packages/web/src/lib)"
+description = "ND75 layouts, key labels, key list and Fn built-ins (ported from upstream web app)"
 edition.workspace = true
 license.workspace = true
 version.workspace = true

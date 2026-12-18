@@ -1,4 +1,4 @@
-//! HID protocol for the Chilkey ND75, ported from `packages/protocol` (TypeScript).
+//! HID protocol for the Chilkey ND75, first ported from the upstream TypeScript package.
 //!
 //! The API is blocking: the app runs device calls on a worker thread.
 //! Everything that touches the keyboard goes through [`Transport`], so the
