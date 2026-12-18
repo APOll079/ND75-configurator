@@ -62,6 +62,7 @@ const HEADER_DIM: egui::Color32 = egui::Color32::from_rgb(0xdc, 0xf2, 0xee);
 const K_VARIANT: &str = "layout";
 const K_LEGENDS: &str = "legends";
 const K_CASE: &str = "case";
+const K_SCREEN_COLOURS: &str = "screen-colours";
 const K_TAB: &str = "tab";
 
 impl App {
@@ -87,6 +88,9 @@ impl App {
         // The background helper holds the keyboard while the window is
         // closed; stop it and carry on with what it was showing.
         let mut screen = screen::ScreenTab::new();
+        if let Some(c) = get(K_SCREEN_COLOURS) {
+            screen.set_custom_colours(&c);
+        }
         if !want_fake && background::stop_running() {
             if let Some(job) = background::load_job() {
                 screen.resume(&cc.egui_ctx, &job);
@@ -409,6 +413,7 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(K_SCREEN_COLOURS, self.screen.custom_colours());
         storage.set_string(
             K_VARIANT,
             match self.variant {

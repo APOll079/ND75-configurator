@@ -46,7 +46,7 @@ impl Mode {
             Mode::Clock => "Clock",
             Mode::Text => "Text",
             Mode::Weather => "Weather",
-            Mode::Picture => "Picture",
+            Mode::Picture => "Image or GIF",
         }
     }
     /// Seconds between refreshes while "Keep it up to date" is on.
@@ -85,6 +85,8 @@ pub enum JobMode {
 pub struct Job {
     pub mode: JobMode,
     theme: &'static str,
+    /// Your own colours, used instead of the theme when set.
+    custom: Option<themes::Colors>,
     inverted: bool,
     location: String,
     unit: Unit,
@@ -95,6 +97,7 @@ impl Job {
         serde_json::json!({
             "mode": match self.mode { JobMode::Clock => "clock", JobMode::Weather => "weather" },
             "theme": self.theme,
+            "custom": self.custom.map(themes::to_hex),
             "inverted": self.inverted,
             "location": self.location,
             "unit": match self.unit { Unit::C => "C", Unit::F => "F" },
@@ -115,6 +118,7 @@ impl Job {
                 _ => return None,
             },
             theme,
+            custom: v["custom"].as_str().and_then(themes::from_hex),
             inverted: v["inverted"].as_bool().unwrap_or(false),
             location: v["location"].as_str().unwrap_or("").to_owned(),
             unit: if v["unit"].as_str() == Some("F") {
@@ -135,7 +139,11 @@ impl Job {
             .iter()
             .find(|t| t.id == self.theme)
             .unwrap_or(&THEMES[DEFAULT_THEME]);
-        colors_at(t, self.inverted, 0.0)
+        match self.custom {
+            Some(c) if self.inverted => themes::invert(c),
+            Some(c) => c,
+            None => colors_at(t, self.inverted, 0.0),
+        }
     }
 }
 
@@ -155,6 +163,9 @@ pub struct ScreenTab {
     mode: Mode,
     text: String,
     theme: usize,
+    /// Your own colours; `use_custom` picks them over the theme.
+    custom: themes::Colors,
+    use_custom: bool,
     inverted: bool,
     phase: f32,
     last_phase: Instant,
@@ -197,6 +208,8 @@ impl ScreenTab {
             mode: Mode::Clock,
             text: "HELLO".into(),
             theme: DEFAULT_THEME,
+            custom: THEMES[DEFAULT_THEME].colors,
+            use_custom: false,
             inverted: false,
             phase: 0.0,
             last_phase: Instant::now(),
@@ -260,6 +273,7 @@ impl ScreenTab {
         Some(Job {
             mode,
             theme: self.theme().id,
+            custom: self.use_custom.then_some(self.custom),
             inverted: self.inverted,
             location,
             unit: self.unit,
@@ -273,6 +287,10 @@ impl ScreenTab {
             .position(|t| t.id == job.theme)
             .unwrap_or(DEFAULT_THEME);
         self.inverted = job.inverted;
+        if let Some(c) = job.custom {
+            self.custom = c;
+            self.use_custom = true;
+        }
         self.location = job.location.clone();
         self.unit = job.unit;
         self.mode = match job.mode {
@@ -291,12 +309,36 @@ impl ScreenTab {
     }
 
     fn animated(&self) -> bool {
-        self.theme().animate.is_some() && self.mode != Mode::Picture
+        !self.use_custom && self.theme().animate.is_some() && self.mode != Mode::Picture
+    }
+
+    /// The colours to draw with now.
+    fn colors(&self) -> themes::Colors {
+        if self.use_custom {
+            if self.inverted {
+                themes::invert(self.custom)
+            } else {
+                self.custom
+            }
+        } else {
+            colors_at(self.theme(), self.inverted, self.phase)
+        }
+    }
+
+    /// Your own colours as "#rrggbb,#rrggbb,#rrggbb", for saving.
+    pub fn custom_colours(&self) -> String {
+        themes::to_hex(self.custom)
+    }
+
+    pub fn set_custom_colours(&mut self, s: &str) {
+        if let Some(c) = themes::from_hex(s) {
+            self.custom = c;
+        }
     }
 
     /// Draw the current widget screen (not for pictures).
     fn render(&self) -> Option<Canvas> {
-        let c = colors_at(self.theme(), self.inverted, self.phase);
+        let c = self.colors();
         Some(match self.mode {
             Mode::Clock => widgets::render_clock(Local::now().naive_local(), &c),
             Mode::Text => widgets::render_text(&self.text, &c),
@@ -626,7 +668,7 @@ impl ScreenTab {
             let msg = if self.picture_rx.is_some() {
                 "Reading the picture…"
             } else {
-                "Choose a picture to see it here"
+                "Choose an image or GIF"
             };
             p.text(
                 inner.center(),
@@ -744,10 +786,10 @@ impl ScreenTab {
 
     fn picture_section(&mut self, ui: &mut Ui, ctx: &Context) {
         theme::panel(ui, |ui| {
-            theme::heading(ui, "Picture");
+            theme::heading(ui, "Image or GIF");
             ui.label(
                 RichText::new(format!(
-                    "Any image is cropped to fill the screen. Animated GIFs play on the keyboard (the first {} frames).",
+                    "Cropped to fill the screen. GIFs play up to {} frames.",
                     picture::MAX_FRAMES
                 ))
                 .color(MUTED),
@@ -756,9 +798,9 @@ impl ScreenTab {
             let loading = self.picture_rx.is_some();
             ui.horizontal(|ui| {
                 let label = if self.picture.is_some() {
-                    "Choose another…"
+                    "Choose another file…"
                 } else {
-                    "Choose a picture…"
+                    "Choose a file…"
                 };
                 if theme::secondary(ui, label, !loading && self.file_rx.is_none()).clicked() {
                     self.pick_file(ctx);
@@ -773,10 +815,10 @@ impl ScreenTab {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Or a file path:").color(MUTED));
+                ui.label(RichText::new("Or paste a path:").color(MUTED));
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.path_input)
-                        .hint_text("press Enter to load, or drop a file here")
+                        .hint_text("then press Enter, or drop a file on the window")
                         .desired_width(320.0),
                 );
                 if r.lost_focus()
@@ -803,14 +845,48 @@ impl ScreenTab {
                     }
                 });
             });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Your own").color(MUTED));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                let own = Theme {
+                    id: "custom",
+                    name: "Custom",
+                    group: Group::Classic,
+                    colors: self.custom,
+                    animate: None,
+                };
+                if self.swatch(ui, &own, self.use_custom) && !self.use_custom {
+                    // Start from the colours picked so far.
+                    self.custom = colors_at(self.theme(), false, self.phase);
+                    self.use_custom = true;
+                    self.dirty = true;
+                }
+                if self.use_custom {
+                    ui.add_space(8.0);
+                    for (label, c) in [
+                        ("Background", &mut self.custom.bg),
+                        ("Text", &mut self.custom.fg),
+                        ("Accent", &mut self.custom.accent),
+                    ] {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(label).color(TEXT_2).size(13.0));
+                            if egui::color_picker::color_edit_button_srgb(ui, c).changed() {
+                                self.dirty = true;
+                            }
+                        });
+                    }
+                }
+            });
             for group in Group::ALL {
                 ui.add_space(6.0);
                 ui.label(RichText::new(group.name()).color(MUTED));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                     for (i, t) in THEMES.iter().enumerate().filter(|(_, t)| t.group == group) {
-                        if self.swatch(ui, t, i == self.theme) {
+                        if self.swatch(ui, t, !self.use_custom && i == self.theme) {
                             self.theme = i;
+                            self.use_custom = false;
                             self.dirty = true;
                         }
                     }
