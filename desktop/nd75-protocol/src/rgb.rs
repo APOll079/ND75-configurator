@@ -8,7 +8,7 @@ pub struct Color {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RgbState {
-    /// 0..=19, see LIGHTING_MODE_NAMES.
+    /// 0..=19, see LIGHTING_MODE_NAMES; 20 = `MODE_PER_KEY`.
     pub mode: u8,
     pub color: Color,
     /// Rainbow colours instead of `color`. Byte 8; the official
@@ -21,8 +21,13 @@ pub struct RgbState {
     pub direction: u8,
 }
 
-/// Mode index of "Off" (all other fields are zeroed on the wire).
+/// Mode index of "Off". Sent as Static, black, brightness 0: byte 0 = 0 would
+/// show the per-key colours instead (see `MODE_PER_KEY`).
 pub const MODE_OFF: u8 = 19;
+
+/// "Per key": the keyboard shows the per-key page (`perkey.rs`). On the wire
+/// it is byte 0 = 0. Not one of the official 20 effects.
+pub const MODE_PER_KEY: u8 = 20;
 
 /// Effect names in mode order, as the official configurator lists them
 /// (its "LED OFF" is our Off). Mode n is sent as n + 1.
@@ -72,7 +77,9 @@ pub const DEFAULT_RGB_STATE: RgbState = RgbState {
     direction: 0,
 };
 
-/// Payload after WRITE_RGB_STATE. `[0]` = mode + 1 (Off = zeros), `[1..4]` RGB,
+/// Payload after WRITE_RGB_STATE. `[0]` = mode + 1 (Per key = 0; Off = Static
+/// with black and brightness 0, because the firmware's LED output multiplies
+/// every colour by the brightness level and level 0 is 0), `[1..4]` RGB,
 /// `[8]` rainbow flag (1 = rainbow, 0 = `color`), `[9]` brightness (1-5), `[10]` speed (1-5),
 /// `[11]` direction, `[14..16]` = AA 55 (NOT at 62/63).
 pub fn encode_rgb_state(s: &RgbState) -> crate::Packet {
@@ -80,6 +87,12 @@ pub fn encode_rgb_state(s: &RgbState) -> crate::Packet {
     p[14] = 0xaa;
     p[15] = 0x55;
     if s.mode == MODE_OFF {
+        p[0] = 1;
+        return p;
+    }
+    if s.mode == MODE_PER_KEY {
+        p[9] = s.brightness.clamp(1, 5);
+        p[10] = s.speed.clamp(1, 5);
         return p;
     }
     p[0] = s.mode.wrapping_add(1);

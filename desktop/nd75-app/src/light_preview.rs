@@ -288,3 +288,23 @@ mod tests {
         assert_eq!(glow(&s, &keys()[0], 1.0).level, 0.0);
     }
 }
+
+#[cfg(test)]
+mod led_slots {
+    use nd75_data::layout::{layout, Variant};
+    use nd75_protocol::perkey::led_slot;
+
+    #[test]
+    fn every_key_of_both_layouts_has_a_led_slot() {
+        for v in [Variant::Iso, Variant::Ansi] {
+            for k in &layout(v).keys {
+                assert!(
+                    led_slot(k.slot).is_some(),
+                    "{v:?} slot {} {}",
+                    k.slot,
+                    k.label
+                );
+            }
+        }
+    }
+}

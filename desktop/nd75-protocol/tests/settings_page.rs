@@ -88,3 +88,53 @@ fn preset_zero_means_default() {
     p[8] = 3;
     assert_eq!(debounce_preset(&p), 3);
 }
+
+#[test]
+fn set_sleep_changes_only_byte_six() {
+    let (mut d, st) = device();
+    let mut page: Packet = [0; 64];
+    for (i, b) in page.iter_mut().enumerate().take(62) {
+        *b = (i as u8).wrapping_mul(7) | 1;
+    }
+    page[6] = 2;
+    page[62] = 0xaa;
+    page[63] = 0x55;
+    st.lock().unwrap().settings = page;
+    assert_eq!(d.sleep().unwrap(), 2);
+    assert_eq!(d.set_sleep(0).unwrap(), 0);
+    assert_eq!(d.sleep().unwrap(), 0);
+    let s = st.lock().unwrap();
+    let mut want = page;
+    want[6] = 0;
+    assert_eq!(s.settings, want);
+    assert_eq!(s.settings_writes, 1);
+    assert!(!s.ops.contains(&0x28) && !s.ops.contains(&0x38) && !s.ops.contains(&0x20));
+}
+
+#[test]
+fn sleep_invalid_page_or_preset_is_refused() {
+    let (mut d, st) = device();
+    assert!(d.set_sleep(4).is_err());
+    let mut bad: Packet = [0x11; 64];
+    bad[63] = 0;
+    st.lock().unwrap().settings = bad;
+    assert!(d.set_sleep(1).is_err());
+    let s = st.lock().unwrap();
+    assert_eq!(s.settings_writes, 0);
+    assert_eq!(s.settings, bad);
+}
+
+#[test]
+fn sleep_blank_pages_start_from_factory_and_values_above_three_read_as_default() {
+    for fill in [0u8, 0xff] {
+        let page = with_sleep(&[fill; 64], 3).unwrap();
+        let mut want = factory_settings_page();
+        want[6] = 3;
+        assert_eq!(page, want);
+    }
+    let mut p = factory_settings_page();
+    for (raw, shown) in [(0, 0), (1, 1), (3, 3), (4, 2), (255, 2)] {
+        p[6] = raw;
+        assert_eq!(sleep_preset(&p), shown);
+    }
+}

@@ -2,11 +2,12 @@
 use crate::commands::{op, read_keymap_op, write_keymap_op, KEYMAP_PACKET_COUNT};
 use crate::keymap::Layer9;
 use crate::packet::{
-    apply_terminator, begin_tx_packet, begin_tx_rgb_packet, command_packet, command_packet_param, end_packet,
-    end_packet_param, is_ack,
+    apply_terminator, begin_tx_packet, begin_tx_rgb_packet, command_packet, command_packet_param,
+    end_packet, end_packet_param, is_ack,
 };
+use crate::perkey::patch_perkey;
 use crate::rgb::{encode_rgb_state, RgbState};
-use crate::settings_page::{debounce_preset, with_debounce};
+use crate::settings_page::{debounce_preset, sleep_preset, with_debounce, with_sleep};
 use crate::tft::{chunk_image, tft_begin_packet};
 use crate::{Error, Layer, Packet, Result, Transport};
 use std::thread::sleep;
@@ -119,13 +120,63 @@ impl Nd75Device {
         Ok(debounce_preset(&after))
     }
 
+    /// Read the idle/sleep preset (0 = off, 1..=3).
+    pub fn sleep(&mut self) -> Result<u8> {
+        Ok(sleep_preset(&self.read_settings_page()?))
+    }
+
+    /// Read, change only the sleep byte, write, read again and compare.
+    /// Returns the preset read back.
+    pub fn set_sleep(&mut self, preset: u8) -> Result<u8> {
+        let current = self.read_settings_page()?;
+        let target = with_sleep(&current, preset)?;
+        self.write_settings_page(&target)?;
+        let after = self.read_settings_page()?;
+        if after != target {
+            return Err(Error::Unexpected(
+                "the keyboard's settings differ from what was written".into(),
+            ));
+        }
+        Ok(sleep_preset(&after))
+    }
+
+    /// The per-key colour page (`04 18`, `04 22` `[8]=9`, ACK, 9 packets, `04 02`).
+    pub fn read_perkey(&mut self) -> Result<Layer9> {
+        self.read_pages(op::READ_PERKEY, "the per-key read")
+    }
+
+    /// Write the 9-packet per-key page (same steps as a keymap write), then read
+    /// it back and compare. Only call this with a page from `patch_perkey`.
+    pub fn write_perkey(&mut self, packets: &Layer9) -> Result<()> {
+        self.write_pages(op::WRITE_PERKEY, packets, "the per-key write")?;
+        if self.read_perkey()? != *packets {
+            return Err(Error::Unexpected(
+                "the keyboard's per-key colours differ from what was written".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read the page, change only the listed slots, write and verify. Returns
+    /// the page now on the keyboard.
+    pub fn set_perkey(&mut self, changes: &[(usize, Option<[u8; 3]>)]) -> Result<Layer9> {
+        let target = patch_perkey(&self.read_perkey()?, changes);
+        self.write_perkey(&target)?;
+        Ok(target)
+    }
+
     pub fn read_keymap_raw(&mut self, layer: Layer) -> Result<Layer9> {
+        self.read_pages(read_keymap_op(layer), "the keymap read")
+    }
+
+    /// 9-packet read: `04 18`, `04 <op>` `[8]=9`, ACK, 9 packets, `04 02`.
+    fn read_pages(&mut self, opcode: u8, what: &'static str) -> Result<Layer9> {
         self.begin_transaction()?;
-        let cmd = command_packet_param(read_keymap_op(layer), KEYMAP_PACKET_COUNT as u8);
+        let cmd = command_packet_param(opcode, KEYMAP_PACKET_COUNT as u8);
         self.control.send_feature(&cmd)?;
         ms(LONG_MS / 2);
         if !is_ack(&self.control.receive_feature()?) {
-            return Err(Error::NoAck("the keymap read"));
+            return Err(Error::NoAck(what));
         }
         let mut packets: Layer9 = [[0; 64]; 9];
         for p in packets.iter_mut() {
@@ -158,13 +209,17 @@ impl Nd75Device {
 
     /// Sends the 9 packets exactly as given (END has `[8]=1`).
     pub fn write_keymap_raw(&mut self, layer: Layer, packets: &Layer9) -> Result<()> {
+        self.write_pages(write_keymap_op(layer), packets, "the keymap write")
+    }
+
+    fn write_pages(&mut self, opcode: u8, packets: &Layer9, what: &'static str) -> Result<()> {
         self.begin_transaction()?;
-        let cmd = command_packet_param(write_keymap_op(layer), KEYMAP_PACKET_COUNT as u8);
+        let cmd = command_packet_param(opcode, KEYMAP_PACKET_COUNT as u8);
         ms(STEP_MS);
         self.control.send_feature(&cmd)?;
         ms(STEP_MS);
         if !is_ack(&self.control.receive_feature()?) {
-            return Err(Error::NoAck("the keymap write"));
+            return Err(Error::NoAck(what));
         }
         for p in packets {
             self.control.send_feature(p)?;
