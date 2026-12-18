@@ -13,6 +13,7 @@ mod keymap;
 mod light_preview;
 mod lighting;
 mod macros;
+mod paths;
 mod screen;
 mod settings;
 mod theme;
@@ -150,12 +151,14 @@ impl App {
                     self.keymap = keymap::KeymapTab::new();
                     self.screen.forget_kept();
                     self.lighting.need_read = true;
+                    self.lighting.on_connect();
                 }
                 Event::ConnectFailed(m) => self.conn = Conn::Failed(m),
                 Event::Battery(b) => self.battery = b,
                 Event::Debounce { wrote, result } => self.settings.on_debounce(wrote, result),
                 Event::Sleep { wrote, result } => self.settings.on_sleep(wrote, result),
                 Event::PerKey(r) => self.lighting.on_perkey(r),
+                Event::Rgb(r) => self.lighting.on_rgb(r),
                 Event::Disconnected => {
                     self.battery = None;
                     self.conn = Conn::Disconnected;
@@ -339,50 +342,62 @@ impl App {
                 ] {
                     ui.label(RichText::new(t).color(TEXT_2));
                 }
-                let rule_installed = udev_install::rule_installed();
-                ui.label(
-                    RichText::new(if rule_installed {
-                        "On Linux, your user needs access to the keyboard. The udev rule below is already installed; unplug and replug the keyboard."
-                    } else {
-                        "On Linux, your user needs access to the keyboard. Add this udev rule, then unplug and replug:"
-                    })
-                    .color(TEXT_2),
-                );
-                let rule = udev_install::RULE_LINE;
-                ui.add_space(4.0);
-                theme::card_frame().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    ui.label(RichText::new(rule).monospace().size(12.5));
-                });
-                if !rule_installed && udev_install::pkexec_available() {
-                    ui.add_space(6.0);
-                    let busy = matches!(self.install, Install::Running);
-                    if theme::primary(ui, if busy { "Installing…" } else { "Install rule (asks for your password)" }, !busy).clicked() {
-                        self.install = Install::Running;
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        self.install_rx = Some(rx);
-                        std::thread::spawn(move || {
-                            let _ = tx.send(udev_install::install());
-                        });
-                    }
-                    match &self.install {
-                        Install::Done => {
-                            ui.add_space(4.0);
-                            theme::note(ui, true, "Installed. Unplug and replug the keyboard.");
+                if cfg!(target_os = "linux") {
+                    let rule_installed = udev_install::rule_installed();
+                    ui.label(
+                        RichText::new(if rule_installed {
+                            "Your user needs access to the keyboard. The udev rule below is already installed; unplug and replug the keyboard."
+                        } else {
+                            "Your user needs access to the keyboard. Add this udev rule, then unplug and replug:"
+                        })
+                        .color(TEXT_2),
+                    );
+                    let rule = udev_install::RULE_LINE;
+                    ui.add_space(4.0);
+                    theme::card_frame().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        ui.label(RichText::new(rule).monospace().size(12.5));
+                    });
+                    if !rule_installed && udev_install::pkexec_available() {
+                        ui.add_space(6.0);
+                        let busy = matches!(self.install, Install::Running);
+                        if theme::primary(ui, if busy { "Installing…" } else { "Install rule (asks for your password)" }, !busy).clicked() {
+                            self.install = Install::Running;
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            self.install_rx = Some(rx);
+                            std::thread::spawn(move || {
+                                let _ = tx.send(udev_install::install());
+                            });
                         }
-                        Install::Failed(m) => {
-                            ui.add_space(4.0);
-                            theme::note(ui, false, m);
+                        match &self.install {
+                            Install::Done => {
+                                ui.add_space(4.0);
+                                theme::note(ui, true, "Installed. Unplug and replug the keyboard.");
+                            }
+                            Install::Failed(m) => {
+                                ui.add_space(4.0);
+                                theme::note(ui, false, m);
+                            }
+                            Install::Idle | Install::Running => {}
                         }
-                        Install::Idle | Install::Running => {}
+                        ui.add_space(2.0);
                     }
-                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Or save it yourself as /etc/udev/rules.d/70-nd75.rules, then run sudo udevadm control --reload.").color(MUTED).size(13.5));
+                        if theme::link(ui, "Copy rule").clicked() {
+                            ui.ctx().copy_text(rule.to_owned());
+                        }
+                    });
+                } else if cfg!(target_os = "macos") {
+                    ui.label(
+                        RichText::new("If macOS blocks the keyboard, allow this app under System Settings → Privacy & Security → Input Monitoring.")
+                            .color(TEXT_2),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("On Windows no extra driver or permission should be needed.")
+                            .color(TEXT_2),
+                    );
                 }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Or save it yourself as /etc/udev/rules.d/70-nd75.rules, then run sudo udevadm control --reload.").color(MUTED).size(13.5));
-                    if theme::link(ui, "Copy rule").clicked() {
-                        ui.ctx().copy_text(rule.to_owned());
-                    }
-                });
                 ui.add_space(26.0);
                 theme::rule(ui);
                 ui.add_space(12.0);

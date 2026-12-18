@@ -129,3 +129,31 @@ fn read_macros_returns_what_was_written() {
     assert!(ops.contains(&0x14));
     assert!(!ops.contains(&0x20) && !ops.contains(&0x38));
 }
+
+#[test]
+fn read_rgb_state_returns_default_then_last_write() {
+    use nd75_protocol::rgb::{RgbState, DEFAULT_RGB_STATE};
+    let (mut d, st) = device();
+    assert_eq!(d.read_rgb_state().unwrap(), DEFAULT_RGB_STATE);
+    let s = RgbState {
+        mode: 6,
+        brightness: 2,
+        ..DEFAULT_RGB_STATE
+    };
+    d.set_rgb_state(&s).unwrap();
+    assert_eq!(d.read_rgb_state().unwrap(), s);
+    assert_eq!(
+        st.lock().unwrap().ops,
+        vec![
+            op::BEGIN_TX,
+            op::READ_RGB_STATE,
+            op::END,
+            op::BEGIN_TX,
+            op::WRITE_RGB_STATE,
+            op::END,
+            op::BEGIN_TX,
+            op::READ_RGB_STATE,
+            op::END
+        ]
+    );
+}

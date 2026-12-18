@@ -5,7 +5,11 @@ use chrono::{Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
+#[cfg(not(target_os = "linux"))]
+use std::sync::Mutex;
 use std::time::Duration as Wait;
+#[cfg(not(target_os = "linux"))]
+use sysinfo::{Components, Networks, System};
 
 /// Run a program and return its stdout, giving up after two seconds.
 pub fn run(program: &str, args: &[&str]) -> Option<String> {
@@ -39,6 +43,7 @@ pub fn expand(path: &str) -> PathBuf {
 // ---- load ---------------------------------------------------------------
 
 /// (busy, total) jiffies from the first line of /proc/stat.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_cpu(stat: &str) -> Option<(u64, u64)> {
     let line = stat.lines().next()?.strip_prefix("cpu")?;
     let v: Vec<u64> = line
@@ -53,11 +58,30 @@ pub fn parse_cpu(stat: &str) -> Option<(u64, u64)> {
     Some((total - idle, total))
 }
 
+#[cfg(target_os = "linux")]
 pub fn cpu_times() -> Option<(u64, u64)> {
     parse_cpu(&std::fs::read_to_string("/proc/stat").ok()?)
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn cpu_times() -> Option<(u64, u64)> {
+    // sysinfo gives a percentage; accumulate it into counters so the caller's
+    // delta maths stays the same.
+    static STATE: Mutex<Option<(System, u64, u64)>> = Mutex::new(None);
+    let mut g = STATE.lock().ok()?;
+    if g.is_none() {
+        *g = Some((System::new().ok()?, 0, 0));
+    }
+    let (sys, busy, total) = g.as_mut()?;
+    sys.refresh_cpu_usage();
+    let pct = sys.global_cpu_usage().clamp(0.0, 100.0);
+    *busy += (pct * 10.0) as u64;
+    *total += 1000;
+    Some((*busy, *total))
+}
+
 /// Percent of memory in use, from /proc/meminfo text.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_mem(info: &str) -> Option<f32> {
     let kb = |key: &str| -> Option<f64> {
         info.lines()
@@ -67,8 +91,21 @@ pub fn parse_mem(info: &str) -> Option<f32> {
     (total > 0.0).then(|| (100.0 * (total - avail) / total) as f32)
 }
 
+#[cfg(target_os = "linux")]
 pub fn mem_percent() -> Option<f32> {
     parse_mem(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mem_percent() -> Option<f32> {
+    let mut sys = System::new().ok()?;
+    sys.refresh_memory();
+    mem_ratio(sys.used_memory(), sys.total_memory())
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn mem_ratio(used: u64, total: u64) -> Option<f32> {
+    (total > 0).then(|| (100.0 * used as f64 / total as f64) as f32)
 }
 
 /// GPU busy percent: AMD through sysfs, NVIDIA through nvidia-smi if present.
@@ -104,6 +141,7 @@ pub struct Chip {
 }
 
 /// Read every hwmon chip under `root` (normally /sys/class/hwmon).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn read_hwmon(root: &Path) -> Vec<Chip> {
     let mut dirs: Vec<_> = std::fs::read_dir(root)
         .into_iter()
@@ -162,24 +200,69 @@ pub fn pick_temps(chips: &[Chip], max: usize) -> Vec<(String, f32)> {
     out
 }
 
+#[cfg(target_os = "linux")]
 pub fn temperatures() -> Vec<(String, f32)> {
     pick_temps(&read_hwmon(Path::new("/sys/class/hwmon")), 5)
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn temperatures() -> Vec<(String, f32)> {
+    let Ok(components) = Components::new_with_refreshed_list() else {
+        return Vec::new();
+    };
+    let chips: Vec<Chip> = components
+        .iter()
+        .filter_map(|c| {
+            let t = c.temperature().filter(|t| t.is_finite() && *t > 0.0)?;
+            Some(Chip {
+                name: chip_name(c.label()),
+                temps: vec![(String::new(), t)],
+            })
+        })
+        .collect();
+    pick_temps(&chips, 5)
+}
+
+/// Map a sensor label from the OS to the hwmon-style name `pick_temps` knows.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn chip_name(label: &str) -> String {
+    let l = label.to_lowercase();
+    if ["cpu", "core", "package", "tctl", "tdie"]
+        .iter()
+        .any(|k| l.contains(k))
+    {
+        "coretemp".to_owned()
+    } else if ["gpu", "graphics"].iter().any(|k| l.contains(k)) {
+        "nvidia".to_owned()
+    } else if ["nvme", "ssd", "disk"].iter().any(|k| l.contains(k)) {
+        "nvme".to_owned()
+    } else {
+        l
+    }
+}
+
 // ---- network ------------------------------------------------------------
 
+/// Loopback and virtual interfaces, on any OS.
+pub fn is_virtual_iface(name: &str) -> bool {
+    name == "lo"
+        || name.contains("Loopback")
+        || [
+            "lo0", "veth", "docker", "br-", "virbr", "tun", "tap", "utun",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
 /// Total (received, sent) bytes over real interfaces, from /proc/net/dev text.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_net(dev: &str) -> Option<(u64, u64)> {
     let mut any = false;
     let (mut rx, mut tx) = (0u64, 0u64);
     for line in dev.lines().skip(2) {
         let (name, rest) = line.split_once(':')?;
         let name = name.trim();
-        if name == "lo"
-            || ["veth", "docker", "br-", "virbr", "tun", "tap"]
-                .iter()
-                .any(|p| name.starts_with(p))
-        {
+        if is_virtual_iface(name) {
             continue;
         }
         let f: Vec<u64> = rest
@@ -195,8 +278,25 @@ pub fn parse_net(dev: &str) -> Option<(u64, u64)> {
     any.then_some((rx, tx))
 }
 
+#[cfg(target_os = "linux")]
 pub fn net_bytes() -> Option<(u64, u64)> {
     parse_net(&std::fs::read_to_string("/proc/net/dev").ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn net_bytes() -> Option<(u64, u64)> {
+    let nets = Networks::new_with_refreshed_list().ok()?;
+    let mut any = false;
+    let (mut rx, mut tx) = (0u64, 0u64);
+    for (_, d) in nets
+        .into_iter()
+        .filter(|(n, _)| !is_virtual_iface(&n.to_string_lossy()))
+    {
+        rx += d.total_received();
+        tx += d.total_transmitted();
+        any = true;
+    }
+    any.then_some((rx, tx))
 }
 
 // ---- now playing --------------------------------------------------------
@@ -209,6 +309,7 @@ pub struct Playing {
 }
 
 /// Parse "Status\tArtist\tTitle" as printed by playerctl.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_playing(s: &str) -> Option<Playing> {
     let line = s.lines().next()?;
     let mut f = line.splitn(3, '\t');
@@ -224,12 +325,18 @@ pub fn parse_playing(s: &str) -> Option<Playing> {
     })
 }
 
+#[cfg(target_os = "linux")]
 pub fn now_playing() -> Option<Playing> {
     let out = run(
         "playerctl",
         &["metadata", "--format", "{{status}}\t{{artist}}\t{{title}}"],
     )?;
     parse_playing(&out)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn now_playing() -> Option<Playing> {
+    None
 }
 
 // ---- Hyprland -----------------------------------------------------------
@@ -240,6 +347,7 @@ pub struct Workspace {
     pub windows: u32,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_workspace(json: &str) -> Option<Workspace> {
     let v: Value = serde_json::from_str(json).ok()?;
     let name = match &v["name"] {
@@ -252,8 +360,14 @@ pub fn parse_workspace(json: &str) -> Option<Workspace> {
     })
 }
 
+#[cfg(target_os = "linux")]
 pub fn workspace() -> Option<Workspace> {
     parse_workspace(&run("hyprctl", &["-j", "activeworkspace"])?)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn workspace() -> Option<Workspace> {
+    None
 }
 
 // ---- calendar -----------------------------------------------------------
@@ -492,6 +606,17 @@ mod tests {
         let dev = "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n    lo: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0\n  eth0: 1000 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0\n wlan0: 500 1 0 0 0 0 0 0 50 1 0 0 0 0 0 0\ndocker0: 7 1 0 0 0 0 0 0 7 1 0 0 0 0 0 0\n";
         assert_eq!(parse_net(dev), Some((1500, 250)));
         assert_eq!(parse_net("a\nb\n"), None);
+        assert!(is_virtual_iface("lo0") && is_virtual_iface("Loopback Pseudo-Interface 1"));
+        assert!(!is_virtual_iface("en0") && !is_virtual_iface("Ethernet"));
+    }
+
+    #[test]
+    fn mem_ratio_and_chip_names() {
+        assert_eq!(mem_ratio(1, 4), Some(25.0));
+        assert_eq!(mem_ratio(1, 0), None);
+        assert_eq!(chip_name("Core 0"), "coretemp");
+        assert_eq!(chip_name("NVMe Drive"), "nvme");
+        assert_eq!(chip_name("Battery"), "battery");
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::packet::{
     end_packet, end_packet_param, is_ack,
 };
 use crate::perkey::patch_perkey;
-use crate::rgb::{encode_rgb_state, RgbState};
+use crate::rgb::{decode_rgb_state, encode_rgb_state, RgbState};
 use crate::settings_page::{debounce_preset, sleep_preset, with_debounce, with_sleep};
 use crate::tft::{chunk_image, tft_begin_packet};
 use crate::{Error, Layer, Packet, Result, Transport};
@@ -230,6 +230,17 @@ impl Nd75Device {
         ms(30);
         self.control.receive_feature()?;
         Ok(())
+    }
+
+    /// The keyboard's current lighting (`04 18`, `04 12` `[8]=1`, ACK, 1 packet,
+    /// `04 02`). Read-only.
+    pub fn read_rgb_state(&mut self) -> Result<RgbState> {
+        let packets = self.read_raw(op::READ_RGB_STATE, 1)?;
+        match packets.as_slice() {
+            [ack, p] if is_ack(ack) => decode_rgb_state(p)
+                .ok_or_else(|| Error::Unexpected("unknown lighting mode on the keyboard".into())),
+            _ => Err(Error::NoAck("the lighting read")),
+        }
     }
 
     pub fn set_rgb_state(&mut self, state: &RgbState) -> Result<()> {

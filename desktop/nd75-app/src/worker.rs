@@ -47,6 +47,8 @@ pub enum Cmd {
         change: Change,
     },
     SetRgb(RgbState),
+    /// Read the keyboard's current lighting (read-only, 0x12).
+    ReadRgb,
     /// Send RGB565 frames (tft.rs format) to the screen.
     Upload {
         rgb565: Vec<u8>,
@@ -109,6 +111,8 @@ pub enum Event {
     },
     /// The per-key colour page, as read.
     PerKey(Result<Box<Layer9>, String>),
+    /// The keyboard's current lighting.
+    Rgb(Result<RgbState, String>),
     Done {
         what: &'static str,
         result: Result<(), String>,
@@ -280,6 +284,13 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                     what: "lighting",
                     result,
                 });
+            }
+            Cmd::ReadRgb => {
+                let result = match dev.as_mut() {
+                    Some(d) => d.read_rgb_state().map_err(|e| e.to_string()),
+                    None => Err("Not connected".into()),
+                };
+                emit(Event::Rgb(result));
             }
             Cmd::Config { what, payload } => {
                 let result = match dev.as_mut() {

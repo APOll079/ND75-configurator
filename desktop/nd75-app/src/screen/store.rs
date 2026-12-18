@@ -12,11 +12,7 @@ const MAX_COPY: u64 = 8 * 1024 * 1024;
 const THUMB: (u32, u32) = (54, 96);
 
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(|| ".".into())
-        .join("nd75")
+    crate::paths::data_dir()
 }
 
 /// A picture and how it was edited.
