@@ -161,3 +161,47 @@ All five reads ACKed and returned the expected packet counts.
   20 ms/count (12 s / 60 s / 6 min). Because this is unconfirmed, the
   Settings UI labels the row "Off / 1 / 2 / 3", not minutes. Which
   conditions pause the countdown (e.g. USB power) wasn't checked.
+
+## Checked again by hand, round 2 (main session)
+
+* **Per-key `#` slot mapping, confirmed (was a guess):** dumped the ROM
+  slot→LED table at `0x1511c` directly. Slot 107 (the ISO `#` key's slot in
+  `nd75-data`) is not in the table (value 108 = no LED). Slot 67 is
+  (LED index 55). Cross-checked against `nd75-data/src/layout.rs`: slot 67
+  (page 4, pn 3) is the **ANSI-only backslash key** — in the ISO layout
+  that physical position is replaced by the top of ISO Enter (slot
+  page 5, pn 5), so slot 67 is never a real ISO key's own slot. Mapping
+  `#` to LED index 67 for writes is therefore safe against the ISO
+  layout: it can't collide with another ISO key's own colour. (H for both
+  halves now; still doesn't prove 67 is the *physically correct* LED under
+  the `#` key — that needs the key matrix/silkscreen or a hardware test.)
+* **Sleep timer clock, narrowed down:** traced the actual SysTick init at
+  `0x6f58`: base `0xE000E000`, `LOAD=23999`, `CTRL=7` (`ENABLE|TICKINT|
+  CLKSOURCE`), so **CLKSOURCE=1 = the raw core clock, not divided by 8**
+  (this was assumed, not checked, before). So one SysTick tick is exactly
+  24000 core-clock cycles, whatever the core clock is. The UART init at
+  `0x13b7e` writes divisor `0x1A` (26) for 115200 baud 8N1; the standard
+  `PCLK/(16*baud)` family of formulas puts PCLK at ~48 MHz for that
+  divisor, not 24 MHz. Taking core clock = PCLK = 48 MHz (M, not traced to
+  an actual oscillator/PLL register): one tick = 0.5 ms, one sleep "count"
+  (20 ticks) = 10 ms, so presets 1/2/3 (600/3000/18000 counts) are
+  **6 s / 30 s / 3 min**. Still not H confidence (the actual clock source
+  select/PLL register was not found), but this is the better-supported of
+  the two readings in the previous note, not a coin flip.
+* **Settings-page `[1]` (0x01 on the owner's keyboard), narrowed but not
+  solved:** confirmed it does feed the same bit-packed flag byte at
+  `0x200000b1` as `[4]`/`[5]` (the formula at `0x3c76..0x3c90`): plugging in
+  the owner's page bytes (`00 01 00 00 00`) through that formula gives
+  flag byte `0x10` (bit 4 set) — i.e. `[1]`'s only bit (bit 0) lands on
+  **bit 4** of `0x200000b1`. The only two places that read `0x200000b1`
+  directly (`0x3258`/Tab lock and the UART-side twin at `0x57fa`, which
+  only *writes* it) test bits 5 and 6 (Alt+Tab / Alt+F4 suppression,
+  already documented), not bit 4. Did not find a bit-4 reader within the
+  time spent; it may be read via a register that already holds
+  `0x200000b0` from much earlier in some other function, which a
+  straight-line search doesn't catch. Still unknown what `[1]` does.
+* **`[4]`/`[5]` bit sources for the indicator register, not advanced:**
+  re-found the indicator-bit code at `0xb520` (`[r4+0x30]`, likely feeding
+  the on-screen indicator 3 per the old note), but ran out of budget
+  tracing which settings-page byte feeds the `r2` value it tests. No
+  change from the previous L-confidence note.

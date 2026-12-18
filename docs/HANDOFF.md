@@ -263,8 +263,10 @@ keyboard.
 2. Win-Mac / Win lock rows do nothing on firmware V1.01 (checked by hand,
    see FIRMWARE_NOTES.md). Kept until the owner decides. Sleep now uses the
    real settings-page mechanism (see the protocol table) instead of the
-   ignored 0x28 packet, but its time unit (10 ms vs 20 ms per count) is
-   unconfirmed, so the UI labels it Off/1/2/3, not minutes.
+   ignored 0x28 packet; its time unit is still not H-confidence (the UI
+   keeps the Off/1/2/3 labels, not minutes), but tracing SysTick's actual
+   init narrowed it to most likely 6 s / 30 s / 3 min (see
+   FIRMWARE_NOTES.md, "round 2").
 3. Long macro delays (> 2.55 s) are split into repeated events; unconfirmed
    on hardware.
 4. Lighting brightness/speed ranges assumed 0–6 (manual: six levels).
@@ -281,8 +283,9 @@ keyboard.
    command switches mode or reports connection state.
 10. Per-key lighting, macro readback (0x14), Screen text options/scrolling,
     and animated themes sent as real frames are all new and tested against
-    `FakeNd75` only. Per-key's ISO "#" key LED slot (67) is an inference,
-    not confirmed against hardware.
+    `FakeNd75` only. Per-key's ISO "#" key LED slot (67) is now confirmed
+    against the firmware's own ROM table and the ISO layout (see
+    FIRMWARE_NOTES.md, "round 2"), but not against real hardware.
 
 ## 8. History (condensed)
 
