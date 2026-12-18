@@ -11,12 +11,14 @@ checked against a fresh read, and is read back afterwards.
 ## Quick start
 
 ```bash
-cd desktop
+git clone https://github.com/APOll079/ND75-configurator
+cd ND75-configurator/desktop
 sudo cp 70-nd75.rules /etc/udev/rules.d/ && sudo udevadm control --reload
 cargo run --release
 ```
 
-Plug the keyboard in by cable and switch it to USB mode (Fn+T).
+Plug the keyboard in by cable (replug it after adding the udev rule) and switch
+it to USB mode with Fn+T.
 `ND75_FAKE=1 cargo run --release` runs against a pretend keyboard.
 
 ## Repo layout

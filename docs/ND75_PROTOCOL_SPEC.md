@@ -69,8 +69,8 @@ All commands start with byte `0x04`. The second byte is the opcode.
 | `0x10` | tx + rx | READ_KEYMAP_L0 | Read base layer keymap. Response is 9 × 64-byte packets streamed back. |
 | `0x11` | tx | WRITE_KEYMAP_L0 | Write base layer keymap. Send 9 × 64-byte payload packets after the opcode packet. |
 | `0x12` | tx + rx | READ_RGB_STATE | Read current global RGB state (mode/brightness/speed/dir/color). |
-| `0x13` | tx | WRITE_RGB_STATE | Write global RGB state. Payload (in a single 64-byte packet): `r, g, b, …, colorFull@[8], brightness@[9], speed@[10], dir@[11]`. |
-| `0x15` | tx | WRITE_RGB_PERKEY | Write per-key RGB lighting. Variable packet count, terminator `[62]=0xAA, [63]=0x55`. |
+| `0x13` | tx | WRITE_RGB_STATE | Write global RGB state. Payload (in a single 64-byte packet): `mode+1@[0], r, g, b, …, rainbow@[8], brightness@[9], speed@[10], dir@[11]`. See §5. |
+| `0x15` | tx | WRITE_MACROS | Write all macros. Variable packet count, terminator `[62]=0xAA, [63]=0x55`. See §5b. (Earlier versions of this spec guessed per-key RGB; the bundle's macro editor is what calls it.) |
 | `0x18` | tx + rx | BEGIN_TX | Standard transaction-begin handshake for most writes. |
 | `0x19` | tx + rx | BEGIN_TX_RGB | Alternate transaction-begin used by `WRITE_RGB_PERKEY`. |
 | `0x26` | tx + rx | READ_KEYMAP_L1 | Read FN layer keymap. 9 packets. |
@@ -92,7 +92,7 @@ get0426(e)        → 0x04 0x18 → 0x04 0x26  READ_KEYMAP_L1
 set0411(e)        → 0x04 0x18 → 0x04 0x11 → 9 packets → 0x04 0x02  WRITE_KEYMAP_L0
 set0411_2(e,t)    → same, takes data as argument
 set0413(e, data)  → 0x04 0x18 → 0x04 0x13 → data → 0x04 0x02  WRITE_RGB_STATE
-set0415(e, packets) → 0x04 0x19 → 0x04 0x15 → packets → 0x04 0x02  WRITE_RGB_PERKEY
+set0415(e, packets) → 0x04 0x19 → 0x04 0x15 → packets → 0x04 0x02  WRITE_MACROS
 set0427(e)        → 0x04 0x18 → 0x04 0x27 → 9 packets → 0x04 0x02  WRITE_KEYMAP_L1
 set0427_2(e,t)    → same, data-arg variant
 set0428(e, data)  → 0x04 0x18 → 0x04 0x28 → data → 0x04 0x02  WRITE_CONFIG
@@ -113,11 +113,19 @@ Both layers are 9 packets × 64 bytes = **576 bytes** of key data each. The last
 Each key occupies **4 bytes** in the packet stream. From `setKeyToHid(e,t,n,o,r,i,a)`:
 
 ```js
-arrBag[t][4*n]   = o   // byte 0: usage page indicator (0x02 = consumer/media, others = standard keyboard)
+arrBag[t][4*n]   = o   // byte 0: kind (see table below)
 arrBag[t][4*n+1] = r   // byte 1: HID modifier/usage low byte
 arrBag[t][4*n+2] = i   // byte 2: HID modifier/usage high byte
 arrBag[t][4*n+3] = a   // byte 3: extra flag
 ```
+
+| Byte 0 | Kind | Bytes 1–3 |
+|---|---|---|
+| `0x00` (all four zero) | firmware default for that slot | — |
+| `0x01` | mouse | `[1] = 0x01` button: `[2]` mask (Left `0x01`, Right `0x02`, Middle `0x04`, Forward `0x08`, Back `0x10`); `[1] = 0x03` wheel: `[2]` `0xFF` up / `0x01` down |
+| `0x02` | keyboard | `[1]` modifier bits, `[2]` HID usage |
+| `0x03` | consumer | `[1]` usage low, `[2]` usage high |
+| `0x06` | macro | `[1]` macro index, `[2]` run mode, `[3]` repeat count |
 
 Where `t` = packet index (0–8), `n` = key slot within packet (0–15, since 64 bytes / 4 bytes per key = 16).
 
@@ -174,7 +182,7 @@ key_f1=0x3A .. key_f12=0x45
 ```
 mouse_key_left=0x01   mouse_key_right=0x02   mouse_key_middle=0x04
 mouse_key_4=0x08      mouse_key_5=0x10
-mouse_rock_left=0xFF  mouse_rock_right=0x01   // joystick-style entries
+mouse_rock_left=0xFF  mouse_rock_right=0x01   // the scroll wheel: up / down, sent as [1, 3, value, 0]
 ```
 
 ### Consumer Control / System (split _l / _h pairs)
@@ -209,45 +217,48 @@ key_wakeup_l=0x04   key_wakeup_h=0x00    // System Wake
 
 | Byte | Meaning |
 |---|---|
-| 0 | Red |
-| 1 | Green (assumed from contiguous layout) |
-| 2 | Blue (assumed) |
-| 8 | `colorFull` — boolean: use single-color mode |
-| 9 | `brightness` — 0–6 (six levels per manual) |
-| 10 | `speed` — 0–6 (six levels) |
-| 11 | `dir` — animation direction |
-| ... | (mode index lives in this region too — needs live capture to confirm exact byte) |
+| 0 | Mode + 1 (0 with an all-zero packet = off) |
+| 1 | Red |
+| 2 | Green |
+| 3 | Blue |
+| 8 | Rainbow flag (official name `colorFull`): 1 = cycle colours, 0 = the single colour in 1–3 |
+| 9 | `brightness` — 0–6 |
+| 10 | `speed` — 0–6 |
+| 11 | `dir` — direction, only for some modes (below) |
+| 14–15 | `0xAA 0x55` |
 
-19 lighting modes confirmed from the manual:
+The 20 modes, by their position in the official configurator's list (the
+English names it shows):
 
 ```
-0  go with the flow (default)
-1  twists and turns
-2  on the verge of triggering
-3  kill two birds with one stone
-4  ripples spread
-5  continuous flow
-6  mountains and mountains
-7  slanting wind and drizzle
-8  shuttle back and forth
-9  static constant light
-10 single button to light up
-11 single button to turn off
-12 dotted stars
-13 snow falling in the sky
-14 flowers blooming
-15 dynamic breathing
-16 spectrum cycle
-17 colorful spring surging
-18 colorful vertical and horizontal
-19 backlight turned off
+0  Static        5  Colorful (no colour)   10 Rolling     15 Flowing
+1  Single on     6  Breath                 11 Rotating    16 Pulsating
+2  Single off    7  Spectrum (no colour)   12 Explode     17 Tilt (dir Left 0 / Right 1)
+3  Glittering    8  Outward                13 Launch      18 Shuttle
+4  Falling       9  Scrolling (dir Up 2 / Down 3)  14 Ripples  19 LED off
 ```
 
-(These names are Chinese → English machine translations Chilkey shipped. We should preserve the originals but offer cleaner alternates in the UI: "Wave", "Ripple", "Reactive Off", "Twinkle", "Snow", "Breathe", "Spectrum", etc.)
+(The manual's machine-translated names, such as "go with the flow" or
+"kill two birds with one stone", are the same effects in another order.)
 
-### Per-key RGB — multi-packet via `0x15`
+## 5b. Macros — opcode `0x15`
 
-After `0x19` (begin) → `0x15` (with `[8]` = number of payload packets), stream N payload packets where each packet has 8-byte RGB entries per key (likely `r,g,b,_,r,g,b,_` or similar — needs live capture to confirm exact stride). Terminator packet has `[62]=0xAA, [63]=0x55`.
+Sequence: `0x04 0x19` (read the reply), `0x04 0x15` with `[8]` = packet count
+(read the reply), the packets about 20 ms apart, then `0x04 0x02`.
+
+The packets are one byte stream, cut into 64-byte packets:
+
+- An offset table of 4-byte entries `[lo, hi, 0, 0]`, one per macro; the first
+  macro starts at byte 400.
+- Per macro: a header `[steps × 2, 0, …]`, then one 8-byte entry per key event:
+  `[0, 0, usage, 0xB0 (down) / 0x30 (up), delay, 0, 0, 0x50]`, delay in 10 ms
+  units.
+- At least 7 packets, then a terminator packet with `0xAA 0x55` at bytes 62–63.
+
+Up to 60 events per macro. Writing replaces every macro on the keyboard; there
+is no read command, so the host has to keep its own copy. A key is pointed at a
+macro with `[6, index, run mode, count]`; run modes: 0 play once, 1 play N
+times, 2 stop when pressed again, 3 play while held, 4 click to play.
 
 ---
 
@@ -272,7 +283,7 @@ The bundle's chunking: it splits the image into 64-byte chunks of a `Uint8Array`
 
 ### Image format
 
-Most likely **RGB565** (2 bytes per pixel × 135 × 240 = 64,800 bytes) or **RGB888** (3 bytes per pixel = 97,200 bytes). The bundle uses cropper.js → canvas → some color conversion. We need to capture one real upload to confirm; standard TFT controllers on cheap modules are almost always RGB565.
+**RGB565** (2 bytes per pixel × 135 × 240 = 64,800 bytes per frame), which is what the desktop app sends.
 
 **Open question:** GIF frame timing — is the firmware doing frame timing autonomously, or does the host stream frames at the correct rate? From the `tftArr` pattern (one big array of all frames) it looks like firmware-side timing, but needs confirmation.
 
@@ -293,10 +304,7 @@ These are bugs in Chilkey's own configurator we should fix:
 
 To make the implementation rock-solid, we need to do a live USB HID capture (Wireshark on Windows or `usbmon` on Linux) during these flows:
 
-- Exact payload layout for `0x13` (global RGB) — confirm byte positions of mode index
-- Exact stride/format for `0x15` (per-key RGB)
 - Exact bytes the `0x28` config command expects for: time-sync, sleep timer, system mode (Win/Mac), Win-lock, screen language
-- TFT pixel format (RGB565 vs RGB888)
 - Whether `0x05` response includes battery percentage, and if so which byte
 - The unknown `0x04 0x01` command
 
