@@ -127,9 +127,8 @@ docs/HANDOFF.md              this file
 ```
 
 Persistence (eframe storage, `$XDG_DATA_HOME/nd75/`): keys `layout`,
-`legends`, `case`, `screen-colours`, `tab`, `macros`. Not persisted: the
-Screen tab's selected mode/theme (only restored through a background job),
-lighting settings, settings-tab values.
+`legends`, `case`, `screen-colours`, `screen` (selected mode, theme and all Screen options as JSON), `tab`, `macros`.
+Not persisted: lighting settings, settings-tab values.
 
 ## 5. Protocol facts we rely on (and how sure we are)
 
@@ -232,8 +231,7 @@ keyboard.
 4. Macro delays: unit assumed 10 ms; behaviour of very long macros unknown.
 5. xdotool drag tests in the colour picker didn't register; clicks did. Real
    mouse drags should work (egui `click_and_drag`) but weren't observed.
-6. Screen tab mode/theme selection resets on restart (only custom colours and
-   the background job persist).
+6. Screen widgets that fetch (weather, crypto price) need the network; price uses CoinGecko's keyless endpoint (untested live from the dev sandbox).
 7. Lighting tab doesn't read the current state from the keyboard (opcode 0x12
    READ_RGB_STATE exists but isn't used).
 8. No release binaries/packaging; users build with cargo.

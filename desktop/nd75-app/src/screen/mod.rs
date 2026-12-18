@@ -121,7 +121,6 @@ impl Mode {
         )
     }
 
-    #[allow(dead_code)]
     fn id(self) -> &'static str {
         match self.job_mode() {
             Some(j) => j.id(),
@@ -130,13 +129,12 @@ impl Mode {
         }
     }
 
-    #[allow(dead_code)]
     fn from_id(id: &str) -> Option<Mode> {
         MODE_GROUPS
             .iter()
             .flat_map(|(_, m)| m.iter())
             .copied()
-            .find(|m| m.id() == id && *m != Mode::Picture)
+            .find(|m| m.id() == id)
     }
 }
 
@@ -597,8 +595,8 @@ impl ScreenTab {
         ready.then(|| self.job_for(mode))
     }
 
-    /// Carry on where the background helper was, with "Keep it up to date" on.
-    pub fn resume(&mut self, ctx: &Context, job: &Job) {
+    /// Take over the settings a job carries (not what is being kept).
+    fn apply(&mut self, job: &Job) {
         self.theme = THEMES
             .iter()
             .position(|t| t.id == job.theme)
@@ -613,14 +611,54 @@ impl ScreenTab {
         self.clock = job.clock;
         self.page = job.page;
         self.x = job.x.clone();
-        self.mode = job.mode.mode();
-        self.keeping = Some(job.clone());
         self.dirty = true;
+    }
+
+    /// Fetch what the chosen mode needs from the network.
+    fn start_fetch(&mut self, ctx: &Context) {
         match self.mode {
             Mode::Weather => self.start_weather(ctx, false),
             Mode::Price => self.start_price(ctx, false),
             _ => {}
         }
+    }
+
+    /// Carry on where the background helper was, with "Keep it up to date" on.
+    pub fn resume(&mut self, ctx: &Context, job: &Job) {
+        self.apply(job);
+        self.mode = job.mode.mode();
+        self.keeping = Some(job.clone());
+        self.start_fetch(ctx);
+    }
+
+    /// Everything chosen on this tab, as text for the app's storage.
+    pub fn settings_json(&self) -> String {
+        let job = Job {
+            location: self.location.clone(),
+            clock: self.clock,
+            page: self.page,
+            ..self.job_for(JobMode::Clock)
+        };
+        let mut v: serde_json::Value = serde_json::from_str(&job.to_json()).unwrap_or_default();
+        v["ui_mode"] = self.mode.id().into();
+        v["text"] = self.text.clone().into();
+        v.to_string()
+    }
+
+    /// Put back what [`ScreenTab::settings_json`] saved.
+    pub fn restore(&mut self, ctx: &Context, json: &str) {
+        let Some(job) = Job::from_json(json) else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        self.apply(&job);
+        if let Some(t) = v["text"].as_str() {
+            self.text = t.chars().take(MAX_TEXT).collect();
+        }
+        if let Some(m) = v["ui_mode"].as_str().and_then(Mode::from_id) {
+            self.mode = m;
+        }
+        self.start_fetch(ctx);
     }
 
     fn theme(&self) -> &'static Theme {
@@ -1697,6 +1735,48 @@ mod tests {
                 assert_eq!(cv.rgba.len(), raster::W * raster::H * 4);
             }
         }
+    }
+
+    #[test]
+    fn settings_survive_a_restart() {
+        let ctx = Context::default();
+        let mut a = ScreenTab::new();
+        a.mode = Mode::Timer;
+        a.theme = 5;
+        a.inverted = true;
+        a.use_custom = true;
+        a.custom = themes::Colors {
+            bg: [1, 2, 3],
+            fg: [4, 5, 6],
+            accent: [7, 8, 9],
+        };
+        a.text = "HI THERE".into();
+        a.clock.hour12 = true;
+        a.clock.face = ClockFace::Analogue;
+        a.page = WeatherPage::Forecast;
+        a.unit = Unit::F;
+        a.x.calendar = "~/c.ics".into();
+        a.x.coin = "solana".into();
+        a.x.timer_kind = info::TimerKind::Pomodoro;
+        let json = a.settings_json();
+        let mut b = ScreenTab::new();
+        b.restore(&ctx, &json);
+        assert!(b.mode == Mode::Timer);
+        assert_eq!((b.theme, b.inverted, b.use_custom), (5, true, true));
+        assert_eq!(b.custom, a.custom);
+        assert_eq!(b.text, "HI THERE");
+        assert_eq!(b.clock, a.clock);
+        assert_eq!((b.page, b.unit), (WeatherPage::Forecast, Unit::F));
+        assert_eq!(b.x, a.x);
+        assert_eq!(b.settings_json(), json);
+        // Text and picture modes come back too; junk changes nothing.
+        for m in [Mode::Text, Mode::Picture, Mode::Clock, Mode::Load] {
+            a.mode = m;
+            b.restore(&ctx, &a.settings_json());
+            assert!(b.mode == m);
+        }
+        b.restore(&ctx, "not json");
+        assert!(b.mode == Mode::Load);
     }
 
     #[test]

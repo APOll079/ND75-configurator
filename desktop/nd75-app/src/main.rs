@@ -66,6 +66,7 @@ const K_LEGENDS: &str = "legends";
 const K_CASE: &str = "case";
 const K_SCREEN_COLOURS: &str = "screen-colours";
 const K_TAB: &str = "tab";
+const K_SCREEN: &str = "screen";
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -92,6 +93,9 @@ impl App {
         let mut screen = screen::ScreenTab::new();
         if let Some(c) = get(K_SCREEN_COLOURS) {
             screen.set_custom_colours(&c);
+        }
+        if let Some(j) = get(K_SCREEN) {
+            screen.restore(&cc.egui_ctx, &j);
         }
         if !want_fake && background::stop_running() {
             if let Some(job) = background::load_job() {
@@ -416,6 +420,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(K_SCREEN_COLOURS, self.screen.custom_colours());
+        storage.set_string(K_SCREEN, self.screen.settings_json());
         storage.set_string(
             K_VARIANT,
             match self.variant {
