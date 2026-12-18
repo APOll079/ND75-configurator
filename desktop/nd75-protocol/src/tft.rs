@@ -55,7 +55,7 @@ pub fn rgba_to_rgb565(rgba: &[u8]) -> Vec<u8> {
         "RGBA buffer length must be a multiple of 4."
     );
     let mut out = Vec::with_capacity(rgba.len() / 2);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let r5 = (px[0] >> 3) as u16 & 0x1f;
         let g6 = (px[1] >> 2) as u16 & 0x3f;
         let b5 = (px[2] >> 3) as u16 & 0x1f;

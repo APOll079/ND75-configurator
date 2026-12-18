@@ -161,7 +161,7 @@ pub struct Canvas {
 impl Canvas {
     pub fn new(bg: Rgb) -> Self {
         let mut rgba = vec![255u8; W * H * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[..3].copy_from_slice(&bg);
         }
         Self { rgba }
