@@ -447,6 +447,7 @@ impl eframe::App for App {
         if connected {
             let worker = &self.worker;
             self.screen.tick(ctx, &|c| worker.send(c));
+            self.keymap.pump(&|c| worker.send(c));
         }
 
         if connected {

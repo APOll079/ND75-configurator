@@ -374,17 +374,20 @@ manual and the firmware agree: Fn+Q/W/E = BT1-3, Fn+R = 2.4G, Fn+T = USB).
 
 ## Per key tools
 
-Lighting → Per key. Paint tool: press and drag over keys to paint them with the
-brush colour (the selection is untouched). Select tool: drag to select; Shift/Ctrl-click
-toggles a key in either tool. Fill paints the selection, black ("Off") removes a
-key's colour, Clear selected / Clear all, Undo/Redo (one step per stroke), quick
-selects (Letters, F-row, Numbers, Arrows, Modifiers, Other) toggle and combine, Invert,
-Ctrl+A / Esc / Delete / Ctrl+Z / Ctrl+Y when no text box has focus. Right-click picks a
-key's colour into the brush. The brush colour is separate from the Effects colour.
-Gradients (left to right, top to bottom, diagonal) mix in linear light. Recent colours,
-groups and the last effect are stored with the lighting settings. The keyboard's
-per-key page is read once per connection and never replaces unwritten edits. "Not
-written yet" shows next to Write until a write succeeds.
+Lighting → Per key, one rule: drag over keys to paint them with the current colour;
+the keys of a stroke stay selected and a new stroke replaces the selection. Picking a
+colour (swatch, Recent, Custom picker) recolours the selected keys at once, one undo
+step per pick or picker drag. Shift/Ctrl-click toggles a key without painting; right-click
+copies a key's colour into the brush. Select menu: All, None, Invert and the quick
+selects (Letters, F-row, Numbers, Arrows, Modifiers, Other), which toggle and combine.
+Clear selected, Clear all, Undo/Redo, black ("Off") removes a key's colour. Gradient
+(left to right, top to bottom, diagonal; linear light) and Groups sit under a closed
+"Gradient and groups" section. Shortcuts when no text box has focus: Ctrl+A, Esc,
+Delete, Ctrl+Z, Ctrl+Y. The Custom picker opens beside the swatches. Unpainted keys are
+drawn slightly dimmer. "Not written yet" compares with what the keyboard holds (read on
+connect, or the last successful write). The keyboard's per-key page is read once per
+connection and never replaces unwritten edits. Recent colours, groups and the last
+effect are stored with the lighting settings.
 
 ISO `<` key: LED slot 111 (LED 85 by the firmware's ROM table, between Left Shift and
 Z). It is colourable in Per key but still not remappable (no keymap slot). Static

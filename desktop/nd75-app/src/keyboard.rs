@@ -392,6 +392,7 @@ impl Keyboard<'_> {
                     dashed: None,
                     text,
                     neutral_ring: opts.lighting,
+                    dim: opts.lighting && color.is_none(),
                 },
                 &shown,
             );
@@ -474,6 +475,7 @@ impl Keyboard<'_> {
                     dashed: led.is_none().then(|| case_color.dash()),
                     text: palette(Kind::Alpha).text,
                     neutral_ring: opts.lighting,
+                    dim: led.is_some() && color.is_none(),
                 },
                 &legend,
             );
@@ -659,6 +661,8 @@ struct CapStyle {
     dashed: Option<Color32>,
     text: Color32,
     neutral_ring: bool,
+    /// Lighting board, no colour: a little dimmer than a lit key.
+    dim: bool,
 }
 
 fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Legend) {
@@ -689,6 +693,10 @@ fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Leg
                 glow,
             );
         }
+    }
+    if st.dim {
+        top = darken(top, 0.9);
+        skirt = darken(skirt, 0.9);
     }
     if st.hovered {
         top = darken(top, 0.95);
@@ -743,29 +751,43 @@ fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Leg
     }
     if st.selected {
         let e = 1.5 * s;
-        for r in geo.parts(true) {
-            let cr = CornerRadius::same(((R_SKIRT + 1.5) * s) as u8);
-            if st.neutral_ring {
-                p.rect_stroke(
-                    r.expand(e + 1.0 * s),
-                    cr,
-                    Stroke::new(2.5 * s, Color32::WHITE),
-                    StrokeKind::Middle,
-                );
-                p.rect_stroke(
-                    r.expand(e - 0.75 * s),
-                    cr,
-                    Stroke::new(1.5 * s, Color32::from_black_alpha(210)),
-                    StrokeKind::Middle,
-                );
-            } else {
-                p.rect_stroke(
-                    r.expand(e),
-                    cr,
-                    Stroke::new(2.5 * s, SELECTED),
-                    StrokeKind::Middle,
-                );
+        let (ring_w, ring_c, outer) = if st.neutral_ring {
+            (2.5 * s, Color32::WHITE, true)
+        } else {
+            (2.5 * s, SELECTED, false)
+        };
+        // One outline for the whole key, so the two halves of the ISO Enter
+        // don't show a seam.
+        let outline = |grow: f32| -> Vec<Pos2> {
+            let t = geo.skirt_top;
+            match geo.skirt_low {
+                None => vec![
+                    pos2(t.left() - grow, t.top() - grow),
+                    pos2(t.right() + grow, t.top() - grow),
+                    pos2(t.right() + grow, t.bottom() + grow),
+                    pos2(t.left() - grow, t.bottom() + grow),
+                ],
+                Some(l) => vec![
+                    pos2(t.left() - grow, t.top() - grow),
+                    pos2(t.right() + grow, t.top() - grow),
+                    pos2(t.right() + grow, l.bottom() + grow),
+                    pos2(l.left() - grow, l.bottom() + grow),
+                    pos2(l.left() - grow, t.bottom() + grow),
+                    pos2(t.left() - grow, t.bottom() + grow),
+                ],
             }
+        };
+        if outer {
+            p.add(Shape::closed_line(
+                outline(e + 1.0 * s),
+                Stroke::new(ring_w, ring_c),
+            ));
+            p.add(Shape::closed_line(
+                outline(e - 0.75 * s),
+                Stroke::new(1.5 * s, Color32::from_black_alpha(210)),
+            ));
+        } else {
+            p.add(Shape::closed_line(outline(e), Stroke::new(ring_w, ring_c)));
         }
     }
 

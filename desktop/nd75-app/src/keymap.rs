@@ -154,6 +154,48 @@ pub struct KeymapTab {
     load_next: bool,
     /// The file being picked is an official profile, not one of our configs.
     official_next: bool,
+    /// The built-in Open window (path box and saved configs).
+    open_dialog: Option<OpenDialog>,
+    /// When the system file dialog was started.
+    pick_started: Option<std::time::Instant>,
+}
+
+/// Open config: type a path, or pick from the saved configs.
+struct OpenDialog {
+    official: bool,
+    path: String,
+    files: Vec<(std::path::PathBuf, String)>,
+}
+
+impl OpenDialog {
+    fn new(official: bool) -> Self {
+        let dir = crate::config_file::folder();
+        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+            .collect();
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
+        let files = files
+            .into_iter()
+            .take(30)
+            .map(|(_, p)| {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (p, name)
+            })
+            .collect();
+        Self {
+            official,
+            path: String::new(),
+            files,
+        }
+    }
 }
 
 pub fn layer_name(l: Layer) -> &'static str {
@@ -204,6 +246,8 @@ impl KeymapTab {
             file_rx: None,
             load_next: false,
             official_next: false,
+            open_dialog: None,
+            pick_started: None,
         }
     }
 
@@ -219,6 +263,7 @@ impl KeymapTab {
     pub fn on_read(&mut self, r: Result<(Box<Layer9>, Box<Layer9>), String>) {
         match r {
             Ok((b, f)) => {
+                self.undo = None;
                 self.read = ReadState::Ok(Read::new(b, f));
                 if let Some(slot) = self.open_after_read.take() {
                     self.open_picker(slot);
@@ -227,6 +272,24 @@ impl KeymapTab {
             Err(e) => {
                 self.open_after_read = None;
                 self.read = ReadState::Error(e);
+            }
+        }
+    }
+
+    /// Runs even when the Keymap tab is not shown: the second layer of a load.
+    pub fn pump(&mut self, send: &dyn Fn(Cmd)) {
+        if self.load_next {
+            self.load_next = false;
+            if let (Some(Pending::Load { layer, target, .. }), ReadState::Ok(r)) =
+                (&self.pending, &self.read)
+            {
+                self.write = WriteStatus::Busy("Starting");
+                send(Cmd::Write {
+                    source: Source::Keymap,
+                    layer: *layer,
+                    expect: Box::new(*r.raw(*layer)),
+                    change: Change::Restore(target.clone()),
+                });
             }
         }
     }
@@ -415,6 +478,7 @@ impl KeymapTab {
         self.official_next = official;
         let (tx, rx) = std::sync::mpsc::channel();
         self.file_rx = Some(rx);
+        self.pick_started = Some(std::time::Instant::now());
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let path = rfd::FileDialog::new()
@@ -424,6 +488,72 @@ impl KeymapTab {
             let _ = tx.send(path);
             ctx.request_repaint();
         });
+    }
+
+    fn open_dialog_ui(&mut self, ctx: &egui::Context, layout: &LayoutDef) {
+        let Some(mut d) = self.open_dialog.take() else {
+            return;
+        };
+        let mut open: Option<std::path::PathBuf> = None;
+        let mut browse = false;
+        let mut close = false;
+        let title = if d.official {
+            "Import official profile"
+        } else {
+            "Open config"
+        };
+        egui::Window::new(title)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([520.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new(title).font(semibold(18.0)));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut d.path)
+                            .hint_text("Path to a .json file")
+                            .desired_width(340.0),
+                    );
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (theme::primary(ui, "Open", !d.path.trim().is_empty()).clicked() || enter)
+                        && !d.path.trim().is_empty()
+                    {
+                        open = Some(std::path::PathBuf::from(d.path.trim().trim_matches('"')));
+                    }
+                    if theme::secondary(ui, "Browse", true).clicked() {
+                        browse = true;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Saved configs").color(MUTED).size(13.5));
+                if d.files.is_empty() {
+                    ui.label(RichText::new("None yet.").color(MUTED));
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for (p, name) in &d.files {
+                            if theme::link(ui, name).clicked() {
+                                open = Some(p.clone());
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+                if theme::secondary(ui, "Cancel", true).clicked() {
+                    close = true;
+                }
+            });
+        if browse {
+            self.pick_config(ctx, d.official);
+        } else if let Some(p) = open {
+            self.official_next = d.official;
+            self.start_load(&p, layout);
+        } else if !close {
+            self.open_dialog = Some(d);
+        }
     }
 
     /// A file was picked: check it and ask before writing.
@@ -521,27 +651,26 @@ impl KeymapTab {
         if let Some(rx) = &self.file_rx {
             if let Ok(path) = rx.try_recv() {
                 self.file_rx = None;
+                let quick = self
+                    .pick_started
+                    .take()
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
                 if let Some(path) = path {
                     self.start_load(&path, layout);
+                } else if quick {
+                    // No system file dialog here: use the built-in window.
+                    self.open_dialog = Some(OpenDialog::new(self.official_next));
+                    self.official_next = false;
+                    self.config_note = Some((
+                        false,
+                        "No file dialog is available. Type the path instead.".into(),
+                    ));
                 } else {
                     self.official_next = false;
                 }
             }
         }
-        if self.load_next {
-            self.load_next = false;
-            if let (Some(Pending::Load { layer, target, .. }), ReadState::Ok(r)) =
-                (&self.pending, &self.read)
-            {
-                self.write = WriteStatus::Busy("Starting");
-                send(Cmd::Write {
-                    source: Source::Keymap,
-                    layer: *layer,
-                    expect: Box::new(*r.raw(*layer)),
-                    change: Change::Restore(target.clone()),
-                });
-            }
-        }
+        self.pump(send);
         theme::page_header(ui, "Keymap", "", |ui| {
             if ok && theme::secondary(ui, "Reset base layer", !self.busy()).clicked() {
                 do_reset = true;
@@ -584,8 +713,9 @@ impl KeymapTab {
             self.start_reset(layout);
         }
         if do_load || do_official {
-            self.pick_config(ui.ctx(), do_official);
+            self.open_dialog = Some(OpenDialog::new(do_official));
         }
+        self.open_dialog_ui(ui.ctx(), layout);
         ui.add_space(14.0);
 
         ui.horizontal(|ui| {
@@ -1041,6 +1171,7 @@ impl KeymapTab {
             .slot()
             .and_then(|s| layout.keys.iter().find(|k| k.slot == s));
         if p.slot().is_some() && key.is_none() {
+            self.pending = None;
             return;
         }
         let busy = matches!(self.write, WriteStatus::Busy(_));

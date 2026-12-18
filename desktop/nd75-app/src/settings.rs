@@ -77,6 +77,9 @@ impl SettingsTab {
                 }
             }
             Err(e) => {
+                if let Some(i) = self.last_flag {
+                    self.flags[i] = !self.flags[i];
+                }
                 self.results.insert("flags", Err(e));
             }
         }

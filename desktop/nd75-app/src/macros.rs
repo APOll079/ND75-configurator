@@ -44,6 +44,8 @@ pub struct MacrosTab {
     pub status: Option<Result<(), String>>,
     /// The list as last written, to tell whether the keyboard is behind.
     written: Option<Vec<Vec<MacroStep>>>,
+    /// What the write in flight sent.
+    sent: Option<Vec<Vec<MacroStep>>>,
     pub reading: bool,
     read_note: Option<Result<(), String>>,
     /// Read from the keyboard, waiting for the OK to replace the list.
@@ -63,6 +65,7 @@ impl MacrosTab {
             sending: false,
             status: None,
             written: None,
+            sent: None,
             reading: false,
             read_note: None,
             pending: None,
@@ -96,7 +99,9 @@ impl MacrosTab {
     pub fn on_done(&mut self, result: Result<(), String>) {
         self.sending = false;
         if result.is_ok() {
-            self.written = Some(self.list.iter().map(|m| m.steps.clone()).collect());
+            if let Some(sent) = self.sent.take() {
+                self.written = Some(sent);
+            }
         }
         self.status = Some(result);
     }
@@ -577,6 +582,7 @@ impl MacrosTab {
             if let Ok(p) = packets {
                 self.confirm = false;
                 self.sending = true;
+                self.sent = Some(self.list.iter().map(|m| m.steps.clone()).collect());
                 self.status = None;
                 send(Cmd::WriteMacros(p));
             }
