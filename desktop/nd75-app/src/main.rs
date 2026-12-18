@@ -252,17 +252,10 @@ impl App {
                 }
                 ui.add_space(14.0);
                 let busy = matches!(self.conn, Conn::Connecting);
-                ui.horizontal(|ui| {
-                    if theme::primary(ui, if busy { "Connecting…" } else { "Connect" }, !busy).clicked() {
-                        self.conn = Conn::Connecting;
-                        self.worker.send(Cmd::Connect { fake: self.want_fake });
-                    }
-                    if !self.want_fake && theme::link(ui, "Try without a keyboard").on_hover_text("Uses a pretend ND75 so you can look around. Nothing is sent anywhere.").clicked() {
-                        self.want_fake = true;
-                        self.conn = Conn::Connecting;
-                        self.worker.send(Cmd::Connect { fake: true });
-                    }
-                });
+                if theme::primary(ui, if busy { "Connecting…" } else { "Connect" }, !busy).clicked() {
+                    self.conn = Conn::Connecting;
+                    self.worker.send(Cmd::Connect { fake: self.want_fake });
+                }
                 if let Conn::Failed(m) = &self.conn {
                     ui.add_space(8.0);
                     theme::note(ui, false, m);
