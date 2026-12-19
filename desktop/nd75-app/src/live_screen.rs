@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Grid columns and rows the screen is reduced to.
-pub const GRID_W: usize = 16;
+pub const GRID_W: usize = 18;
 pub const GRID_H: usize = 6;
 
 /// Screen colours, row by row from the top left.
