@@ -162,6 +162,13 @@ impl std::fmt::Display for MacroError {
     }
 }
 
+/// Packets a write of `macros` takes, terminator included. Same arithmetic as
+/// [`encode_macros`]; above [`MAX_PACKETS`] that function refuses.
+pub fn packets_needed(macros: &[Vec<MacroStep>]) -> usize {
+    let data_len: usize = macros.iter().map(|m| 8 + 8 * encoded_len(m)).sum();
+    (DATA_START + data_len).div_ceil(64).max(MIN_PACKETS) + 1
+}
+
 /// The packets for a macro write, terminator packet included.
 pub fn encode_macros(macros: &[Vec<MacroStep>]) -> Result<Vec<Packet>, MacroError> {
     if macros.len() > MAX_MACROS {
@@ -322,6 +329,18 @@ pub fn decode_macros(packets: &[Packet]) -> Result<Vec<Vec<MacroStep>>, DecodeEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packets_needed_matches_the_encoder() {
+        let none: Vec<Vec<MacroStep>> = Vec::new();
+        assert_eq!(packets_needed(&none), encode_macros(&none).unwrap().len());
+        assert_eq!(packets_needed(&none), 8);
+        for n in [1usize, 40, 100] {
+            let m: Vec<MacroStep> = (0..n).flat_map(|_| tap(4)).take(n).collect();
+            let list = vec![m.clone(), m];
+            assert_eq!(packets_needed(&list), encode_macros(&list).unwrap().len());
+        }
+    }
 
     fn tap(usage: u8) -> [MacroStep; 2] {
         [

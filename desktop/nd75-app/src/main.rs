@@ -233,6 +233,7 @@ impl App {
                         let worker = &self.worker;
                         self.keymap.start_read(&|c| worker.send(c));
                     }
+                    self.macros.on_applied(&r);
                     self.profiles.on_applied(r);
                 }
                 Event::Done {

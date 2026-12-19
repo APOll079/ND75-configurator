@@ -805,7 +805,7 @@ fn perkey_map(page: &Layer9) -> BTreeMap<usize, [u8; 3]> {
 }
 
 /// Everything a profile holds, read from the keyboard.
-fn capture_profile(d: &mut Nd75Device) -> Result<Profile, String> {
+pub(crate) fn capture_profile(d: &mut Nd75Device) -> Result<Profile, String> {
     let e = |e: nd75_protocol::Error| e.to_string();
     let base = d.read_keymap_raw(Layer::Base).map_err(e)?;
     let fn_layer = d.read_keymap_raw(Layer::Fn).map_err(e)?;
@@ -831,7 +831,7 @@ fn capture_profile(d: &mut Nd75Device) -> Result<Profile, String> {
 /// Puts `p` on the keyboard: macros, keymap (backed up first), lighting, then
 /// the settings. Only what differs is written, and the first error stops it.
 /// Returns the one-line result.
-fn apply_profile(
+pub(crate) fn apply_profile(
     d: &mut Nd75Device,
     p: &Profile,
     backup: &dyn Fn(&Layer9, &Layer9) -> std::io::Result<std::path::PathBuf>,

@@ -1,6 +1,6 @@
 //! The "Run on this PC" editor inside the keymap tab's key details.
 
-use crate::actions::{Action, Kind};
+use crate::actions::{self, Action, Kind};
 use crate::theme::{self, MUTED};
 use eframe::egui::{self, RichText, Ui};
 
@@ -53,9 +53,17 @@ impl RunEdit {
                     .desired_width(f32::INFINITY),
             );
         }
+        if self.kind == Kind::MultiKey && !self.text.trim().is_empty() {
+            if let Err(e) = actions::parse_chord(&self.text) {
+                ui.add_space(4.0);
+                theme::note(ui, false, &e);
+            }
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let ok = self.kind.text_label().is_none() || !self.text.trim().is_empty();
+            let ok = self.kind.text_label().is_none()
+                || (!self.text.trim().is_empty()
+                    && (self.kind != Kind::MultiKey || actions::parse_chord(&self.text).is_ok()));
             if theme::primary(ui, "Save", ok).clicked() {
                 act = Do::Save;
             }

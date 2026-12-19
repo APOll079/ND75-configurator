@@ -86,7 +86,7 @@ const MOD_NAMES: [(u8, &str); 8] = [
 ];
 
 /// (low, high, short name) in the order of the TS `CONSUMER` table.
-const CONSUMER_NAMES: [(u8, u8, &str); 22] = [
+const CONSUMER_NAMES: [(u8, u8, &str); 23] = [
     (0xb8, 0x00, "EJECT"),
     (0xb3, 0x00, "FF"),
     (0xb4, 0x00, "REW"),
@@ -103,6 +103,7 @@ const CONSUMER_NAMES: [(u8, u8, &str); 22] = [
     (0x25, 0x02, "FWD"),
     (0x24, 0x02, "BACK"),
     (0x27, 0x02, "RFSH"),
+    (0x26, 0x02, "STOP"),
     (0x23, 0x02, "WWW"),
     (0x21, 0x02, "SRCH"),
     (0x94, 0x01, "PC"),

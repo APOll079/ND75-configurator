@@ -236,6 +236,7 @@ pub fn build_catalog(set: LegendSet) -> Vec<CatalogGroup> {
                 ("Back", 0x24, 0x02),
                 ("Forward", 0x25, 0x02),
                 ("Refresh", 0x27, 0x02),
+                ("Stop loading", 0x26, 0x02),
                 ("Favourites", 0x2a, 0x02),
                 ("Browser home", 0x23, 0x02),
                 ("Search", 0x21, 0x02),
@@ -311,6 +312,11 @@ const ALIASES: &[(&str, &str)] = &[
     ("cc-Volume down", "vol quieter"),
     ("cc-Mute", "silence"),
     ("cc-Search", "find"),
+    ("cc-Stop loading", "browser web stop"),
+    ("cc-Refresh", "reload browser web"),
+    ("cc-Back", "browser web"),
+    ("cc-Forward", "browser web"),
+    ("cc-Favourites", "favorites bookmarks browser web"),
     ("cc-Calculator", "calc"),
     ("empty", "none unbound clear"),
 ];
@@ -370,6 +376,35 @@ mod search_tests {
                 .map(|g| g.entries.len())
                 .sum::<usize>()
         );
+    }
+
+    #[test]
+    fn web_keys_are_consumer_usages() {
+        let all: Vec<CatalogEntry> = build_catalog(LegendSet::default())
+            .into_iter()
+            .flat_map(|g| g.entries)
+            .collect();
+        for (id, usage) in [
+            ("cc-Refresh", 0x227u16),
+            ("cc-Stop loading", 0x226),
+            ("cc-Back", 0x224),
+            ("cc-Forward", 0x225),
+            ("cc-Favourites", 0x22a),
+            ("cc-Search", 0x221),
+        ] {
+            let e = all.iter().find(|e| e.id == id).expect(id);
+            assert_eq!(
+                nd75_protocol::keymap::encode_binding(&e.binding),
+                [3, usage as u8, (usage >> 8) as u8, 0],
+                "{id}"
+            );
+        }
+        assert!(find("favorites").contains(&"Favourites".to_string()));
+        let mut ids: Vec<_> = all.iter().map(|e| e.id.as_str()).collect();
+        ids.sort();
+        let n = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "ids are unique");
     }
 
     #[test]

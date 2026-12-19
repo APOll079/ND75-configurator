@@ -19,6 +19,7 @@ pub enum Kind {
     Website,
     File,
     Text,
+    MultiKey,
     Calculator,
     Mail,
     Homepage,
@@ -34,11 +35,12 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Program,
         Kind::Website,
         Kind::File,
         Kind::Text,
+        Kind::MultiKey,
         Kind::Calculator,
         Kind::Mail,
         Kind::Homepage,
@@ -59,6 +61,7 @@ impl Kind {
             Kind::Website => "website",
             Kind::File => "file",
             Kind::Text => "text",
+            Kind::MultiKey => "multi-key",
             Kind::Calculator => "calculator",
             Kind::Mail => "mail",
             Kind::Homepage => "homepage",
@@ -84,6 +87,7 @@ impl Kind {
             Kind::Website => "Open website",
             Kind::File => "Open file",
             Kind::Text => "Send text",
+            Kind::MultiKey => "Multi-key",
             Kind::Calculator => "Calculator",
             Kind::Mail => "Mail",
             Kind::Homepage => "Homepage",
@@ -106,6 +110,7 @@ impl Kind {
             Kind::Website => Some("Address"),
             Kind::File => Some("Path"),
             Kind::Text => Some("Text"),
+            Kind::MultiKey => Some("Keys, like ctrl+shift+t"),
             _ => None,
         }
     }
@@ -165,7 +170,7 @@ pub fn build_command(kind: Kind, text: &str) -> String {
             Some(rest) => format!("xdg-open \"$HOME\"/{}", quote(rest)),
             None => format!("xdg-open {}", quote(t)),
         },
-        Kind::Text => String::new(),
+        Kind::Text | Kind::MultiKey => String::new(),
         Kind::Calculator => "for c in gnome-calculator kcalc qalculate-gtk galculator mate-calc; \
              do command -v $c >/dev/null && exec $c; done"
             .into(),
@@ -198,6 +203,130 @@ pub fn type_command(text: &str, have: &dyn Fn(&str) -> bool) -> String {
     }
 }
 
+/// A key combination such as `ctrl+shift+t`: modifiers, then one key.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Chord {
+    /// (wtype modifier, evdev code), in the order typed.
+    mods: Vec<(&'static str, u16)>,
+    /// (wtype key name, evdev code)
+    key: (String, u16),
+}
+
+fn modifier(word: &str) -> Option<(&'static str, u16)> {
+    Some(match word {
+        "ctrl" | "control" => ("ctrl", 29),
+        "shift" => ("shift", 42),
+        "alt" => ("alt", 56),
+        "win" | "super" | "logo" | "meta" => ("logo", 125),
+        "altgr" => ("mod5", 100),
+        _ => return None,
+    })
+}
+
+fn main_key(word: &str) -> Option<(String, u16)> {
+    const LETTERS: &str = "qwertyuiop";
+    const HOME_ROW: &str = "asdfghjkl";
+    const BOTTOM: &str = "zxcvbnm";
+    let mut chars = word.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        let code = if let Some(i) = LETTERS.find(c) {
+            16 + i as u16
+        } else if let Some(i) = HOME_ROW.find(c) {
+            30 + i as u16
+        } else if let Some(i) = BOTTOM.find(c) {
+            44 + i as u16
+        } else {
+            match c.to_digit(10)? {
+                0 => 11,
+                d => 1 + d as u16,
+            }
+        };
+        return Some((c.to_string(), code));
+    }
+    if let Some(n) = word.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()) {
+        let code = match n {
+            1..=10 => 58 + n,
+            11 => 87,
+            12 => 88,
+            13..=24 => 170 + n,
+            _ => return None,
+        };
+        return Some((format!("F{n}"), code));
+    }
+    let (name, code) = match word {
+        "enter" | "return" => ("Return", 28),
+        "tab" => ("Tab", 15),
+        "esc" | "escape" => ("Escape", 1),
+        "space" => ("space", 57),
+        "backspace" => ("BackSpace", 14),
+        "delete" | "del" => ("Delete", 111),
+        "insert" | "ins" => ("Insert", 110),
+        "home" => ("Home", 102),
+        "end" => ("End", 107),
+        "pageup" | "pgup" => ("Prior", 104),
+        "pagedown" | "pgdn" => ("Next", 109),
+        "up" => ("Up", 103),
+        "down" => ("Down", 108),
+        "left" => ("Left", 105),
+        "right" => ("Right", 106),
+        _ => return None,
+    };
+    Some((name.to_string(), code))
+}
+
+/// Parse `ctrl+shift+t`: any modifiers, then exactly one key.
+pub fn parse_chord(text: &str) -> Result<Chord, String> {
+    let words: Vec<String> = text.split('+').map(|w| w.trim().to_lowercase()).collect();
+    if words.iter().all(String::is_empty) {
+        return Err("Type the keys, like ctrl+shift+t.".into());
+    }
+    let (last, front) = words.split_last().expect("not empty");
+    let mut mods = Vec::new();
+    for w in front {
+        let m = modifier(w).ok_or_else(|| format!("'{w}' is not a modifier."))?;
+        if !mods.contains(&m) {
+            mods.push(m);
+        }
+    }
+    let key = main_key(last).ok_or_else(|| {
+        if last.is_empty() {
+            "Finish with a key, like ctrl+shift+t.".to_string()
+        } else {
+            format!("Unknown key '{last}'.")
+        }
+    })?;
+    Ok(Chord { mods, key })
+}
+
+/// The command line that presses `text` as one chord, using the first tool
+/// `have` reports. Without one the text is a notice only.
+pub fn chord_command(text: &str, have: &dyn Fn(&str) -> bool) -> Result<String, String> {
+    let c = parse_chord(text)?;
+    if have("wtype") {
+        let mut s = String::from("wtype");
+        for (m, _) in &c.mods {
+            s.push_str(&format!(" -M {m}"));
+        }
+        s.push_str(&format!(" -k {}", c.key.0));
+        for (m, _) in c.mods.iter().rev() {
+            s.push_str(&format!(" -m {m}"));
+        }
+        Ok(s)
+    } else if have("ydotool") {
+        let mut s = String::from("ydotool key");
+        for (_, code) in &c.mods {
+            s.push_str(&format!(" {code}:1"));
+        }
+        s.push_str(&format!(" {0}:1 {0}:0", c.key.1));
+        for (_, code) in c.mods.iter().rev() {
+            s.push_str(&format!(" {code}:0"));
+        }
+        Ok(s)
+    } else {
+        Ok("notify-send ND75 'Install wtype or ydotool to press key combinations'".into())
+    }
+}
+
 fn on_path(tool: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
@@ -208,6 +337,9 @@ fn on_path(tool: &str) -> bool {
 pub fn shell_line(a: &Action, have: &dyn Fn(&str) -> bool) -> Option<String> {
     if a.kind == Kind::Text {
         return (!a.text.is_empty()).then(|| type_command(&a.text, have));
+    }
+    if a.kind == Kind::MultiKey {
+        return chord_command(&a.text, have).ok();
     }
     let c = a.command.trim();
     (!c.is_empty()).then(|| c.to_string())
@@ -448,6 +580,44 @@ mod tests {
                 assert!(!build_command(k, "").is_empty());
             }
         }
+    }
+
+    #[test]
+    fn chords_build_commands_only() {
+        let wt = |t: &str| t == "wtype";
+        assert_eq!(
+            chord_command("Ctrl+Shift+T", &wt).unwrap(),
+            "wtype -M ctrl -M shift -k t -m shift -m ctrl"
+        );
+        assert_eq!(
+            chord_command("super + F5", &wt).unwrap(),
+            "wtype -M logo -k F5 -m logo"
+        );
+        assert_eq!(chord_command("pgdn", &wt).unwrap(), "wtype -k Next");
+        assert_eq!(
+            chord_command("ctrl+alt+delete", &|t| t == "ydotool").unwrap(),
+            "ydotool key 29:1 56:1 111:1 111:0 56:0 29:0"
+        );
+        assert_eq!(
+            chord_command("ctrl+shift+t", &|t| t == "ydotool").unwrap(),
+            "ydotool key 29:1 42:1 20:1 20:0 42:0 29:0"
+        );
+        assert!(chord_command("ctrl+c", &none)
+            .unwrap()
+            .contains("notify-send"));
+        assert!(chord_command("", &wt).is_err());
+        assert!(chord_command("ctrl+", &wt).is_err());
+        assert!(chord_command("ctrl+shift", &wt).is_err());
+        assert!(chord_command("a+b", &wt).is_err());
+        assert!(chord_command("ctrl+nope", &wt).is_err());
+        let a = Action::new(0x68, Kind::MultiKey, "ctrl+t");
+        assert_eq!(shell_line(&a, &wt).unwrap(), "wtype -M ctrl -k t -m ctrl");
+        assert_eq!(
+            shell_line(&Action::new(0x68, Kind::MultiKey, "x+"), &wt),
+            None
+        );
+        let j = from_json(&to_json(std::slice::from_ref(&a)));
+        assert_eq!(j, vec![a]);
     }
 
     #[test]

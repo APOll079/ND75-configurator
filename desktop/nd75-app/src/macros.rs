@@ -8,10 +8,13 @@ use nd75_data::labels::binding_label;
 use nd75_data::legends::LegendSet;
 use nd75_data::typing::text_to_steps;
 use nd75_protocol::macros::{
-    encode_macros, encoded_len, MacroStep, RunMode, StepKind, MAX_MACROS, MAX_STEPS, MOUSE_BUTTONS,
+    encode_macros, encoded_len, packets_needed, MacroStep, RunMode, StepKind, MAX_MACROS,
+    MAX_PACKETS, MAX_STEPS, MOUSE_BUTTONS,
 };
 use nd75_protocol::KeyBinding;
 use std::time::Instant;
+
+mod reset;
 
 pub const STORAGE_KEY: &str = "macros";
 
@@ -25,6 +28,125 @@ pub struct Macro {
     pub mode: RunMode,
     /// For RunMode::PlayTimes, 1..=255.
     pub count: u8,
+}
+
+/// How long the recorder waits between recorded steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Intervals {
+    /// The time that passed while recording.
+    Default,
+    /// The shortest wait.
+    None,
+    /// The same wait after every step (ms).
+    Fixed,
+}
+
+impl Intervals {
+    fn name(self) -> &'static str {
+        match self {
+            Intervals::Default => "Default",
+            Intervals::None => "None",
+            Intervals::Fixed => "Fixed",
+        }
+    }
+}
+
+/// The wait to store after a recorded step, in 10 ms ticks.
+fn interval_ticks(mode: Intervals, fixed_ms: u32, elapsed_ms: u128) -> u16 {
+    match mode {
+        Intervals::Default => (elapsed_ms / 10).clamp(1, 255) as u16,
+        Intervals::None => 1,
+        Intervals::Fixed => (fixed_ms / 10).clamp(1, MAX_DELAY_MS / 10) as u16,
+    }
+}
+
+/// How full the macro space is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fill {
+    Roomy,
+    /// 90 % of the events in this macro or of the packets in all.
+    Nearly,
+    Full,
+}
+
+fn steps_of(list: &[Macro]) -> Vec<Vec<MacroStep>> {
+    list.iter().map(|m| m.steps.clone()).collect()
+}
+
+fn fill(list: &[Macro], sel: usize) -> Fill {
+    let events = list.get(sel).map_or(0, |m| encoded_len(&m.steps));
+    let packets = packets_needed(&steps_of(list));
+    if events >= MAX_STEPS || packets >= MAX_PACKETS {
+        Fill::Full
+    } else if events * 100 >= MAX_STEPS * 90 || packets * 100 >= MAX_PACKETS * 90 {
+        Fill::Nearly
+    } else {
+        Fill::Roomy
+    }
+}
+
+/// Can `extra` more events go into macro `sel`? The error says why not.
+fn fits(list: &[Macro], sel: usize, extra: usize) -> Result<(), String> {
+    let mut all = steps_of(list);
+    let Some(m) = all.get_mut(sel) else {
+        return Ok(());
+    };
+    let events = encoded_len(m);
+    if events + extra > MAX_STEPS {
+        return Err(format!(
+            "Macro is full: {events} of {MAX_STEPS} events used."
+        ));
+    }
+    let filler = MacroStep {
+        usage: 0,
+        down: true,
+        delay: 1,
+        kind: StepKind::Key,
+    };
+    m.extend(std::iter::repeat_n(filler, extra));
+    if packets_needed(&all) > MAX_PACKETS {
+        return Err(format!(
+            "Macro space is full: all {MAX_PACKETS} packets are used."
+        ));
+    }
+    Ok(())
+}
+
+/// A renamed macro: trimmed, never empty.
+fn settle_name(typed: &str) -> Result<String, String> {
+    let t = typed.trim();
+    if t.is_empty() {
+        Err("Name cannot be empty.".into())
+    } else {
+        Ok(t.to_owned())
+    }
+}
+
+const EXPORT_FORMAT: &str = "nd75-macros/1";
+
+fn export_json(list: &[Macro]) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "format": EXPORT_FORMAT,
+        "macros": list_to_json(list),
+    }))
+    .unwrap_or_default()
+}
+
+fn import_json(text: &str) -> Result<Vec<Macro>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "This isn't a JSON file.".to_string())?;
+    if v["format"].as_str() != Some(EXPORT_FORMAT) {
+        return Err("This isn't an ND75 macro file.".into());
+    }
+    let asked = v["macros"].as_array().map_or(0, Vec::len);
+    let mut list = from_json(&v["macros"].to_string());
+    if list.is_empty() || list.len() != asked {
+        return Err("The file has no usable macros.".into());
+    }
+    for (i, m) in list.iter_mut().enumerate() {
+        m.name = settle_name(&m.name).unwrap_or_else(|_| format!("Macro {}", i + 1));
+    }
+    Ok(list)
 }
 
 struct Recording {
@@ -49,6 +171,18 @@ pub struct MacrosTab {
     read_note: Option<Result<(), String>>,
     /// Read from the keyboard, waiting for the OK to replace the list.
     pending: Option<Vec<Vec<MacroStep>>>,
+    intervals: Intervals,
+    fixed_ms: u32,
+    /// Selected row in the step list.
+    step_sel: Option<usize>,
+    /// Insert from the next frame: true = above the selected step.
+    insert: Option<bool>,
+    name_before: Option<String>,
+    name_note: Option<String>,
+    /// Message about space, import and export.
+    io_note: Option<(bool, String)>,
+    import_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    reset: reset::ResetBox,
 }
 
 impl MacrosTab {
@@ -68,7 +202,21 @@ impl MacrosTab {
             reading: false,
             read_note: None,
             pending: None,
+            intervals: Intervals::Default,
+            fixed_ms: 100,
+            step_sel: None,
+            insert: None,
+            name_before: None,
+            name_note: None,
+            io_note: None,
+            import_rx: None,
+            reset: reset::ResetBox::default(),
         }
+    }
+
+    /// Result of a profile write (the reset button sends one).
+    pub fn on_applied(&mut self, r: &Result<String, String>) {
+        self.reset.on_applied(r);
     }
 
     pub fn to_json(&self) -> String {
@@ -132,6 +280,10 @@ impl MacrosTab {
 
     pub fn ui(&mut self, ui: &mut Ui, legends: LegendSet, send: &dyn Fn(Cmd)) {
         self.record_input(ui.ctx());
+        if let Some(above) = self.insert.take() {
+            self.do_insert(above, legends);
+        }
+        self.poll_import();
         if self.recording.is_some() {
             ui.ctx().request_repaint();
         }
@@ -212,8 +364,114 @@ impl MacrosTab {
             });
         });
 
+        ui.add_space(14.0);
+        theme::panel(ui, |ui| self.reset.ui(ui, send));
+
         self.confirm_ui(ui.ctx(), send);
         self.replace_ui(ui.ctx());
+    }
+
+    /// Insert above or below the selected step: the text from "Type text"
+    /// if there is any, else a copy of the selected step.
+    fn do_insert(&mut self, above: bool, legends: LegendSet) {
+        let Some(at) = self.step_sel else {
+            return;
+        };
+        let Some(cur) = self.list.get(self.selected).and_then(|m| m.steps.get(at)) else {
+            return;
+        };
+        let (new, from_text) = if self.text.is_empty() {
+            (vec![*cur], false)
+        } else {
+            let typed = text_to_steps(&self.text, legends);
+            (typed.steps, true)
+        };
+        if new.is_empty() {
+            return;
+        }
+        let extra: usize = new.iter().map(nd75_protocol::macros::step_events).sum();
+        if let Err(e) = fits(&self.list, self.selected, extra) {
+            self.io_note = Some((false, e));
+            return;
+        }
+        let pos = if above { at } else { at + 1 };
+        self.list[self.selected].steps.splice(pos..pos, new);
+        self.step_sel = Some(pos);
+        if from_text {
+            self.text.clear();
+        }
+        self.io_note = None;
+    }
+
+    fn poll_import(&mut self) {
+        let Some(rx) = &self.import_rx else {
+            return;
+        };
+        let Ok(path) = rx.try_recv() else {
+            return;
+        };
+        self.import_rx = None;
+        let Some(path) = path else {
+            return;
+        };
+        let result = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Couldn't read the file: {e}"))
+            .and_then(|t| import_json(&t))
+            .and_then(|new| {
+                let mut all = self.list.clone();
+                all.extend(new.iter().cloned());
+                if all.len() > MAX_MACROS {
+                    return Err("Too many macros.".to_string());
+                }
+                if all.iter().any(|m| encoded_len(&m.steps) > MAX_STEPS)
+                    || packets_needed(&steps_of(&all)) > MAX_PACKETS
+                {
+                    return Err("They don't fit in the macro space.".to_string());
+                }
+                Ok((all, new.len()))
+            });
+        self.io_note = Some(match result {
+            Ok((all, n)) => {
+                self.list = all;
+                self.selected = self.list.len() - 1;
+                self.step_sel = None;
+                (true, format!("Imported {n}."))
+            }
+            Err(e) => (false, format!("Couldn't import: {e}")),
+        });
+    }
+
+    fn export_selected(&mut self) {
+        let Some(m) = self.list.get(self.selected) else {
+            return;
+        };
+        let dir = crate::config_file::folder().join("macros");
+        let result = crate::config_file::file_stem(&m.name)
+            .and_then(|stem| {
+                std::fs::create_dir_all(&dir)?;
+                let path = dir.join(format!("{stem}.json"));
+                std::fs::write(&path, export_json(std::slice::from_ref(m)))?;
+                Ok(path)
+            })
+            .map_err(|e| e.to_string());
+        self.io_note = Some(match result {
+            Ok(p) => (true, format!("Exported to {}", p.display())),
+            Err(e) => (false, format!("Couldn't export: {e}")),
+        });
+    }
+
+    fn start_import(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.import_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .set_directory(crate::config_file::folder().join("macros"))
+                .add_filter("Macros", &["json"])
+                .pick_file();
+            let _ = tx.send(path);
+            ctx.request_repaint();
+        });
     }
 
     fn replace_ui(&mut self, ctx: &egui::Context) {
@@ -270,6 +528,8 @@ impl MacrosTab {
         if let Some(i) = pick {
             if self.recording.is_none() {
                 self.selected = i;
+                self.step_sel = None;
+                self.name_note = None;
             }
         }
         ui.add_space(10.0);
@@ -288,16 +548,52 @@ impl MacrosTab {
             if !self.list.is_empty() && theme::link(ui, "Delete").clicked() && idle {
                 self.list.remove(self.selected);
                 self.selected = self.selected.min(self.list.len().saturating_sub(1));
+                self.step_sel = None;
             }
         });
+        ui.horizontal(|ui| {
+            if theme::link(ui, "Import").clicked() && idle && self.import_rx.is_none() {
+                self.start_import(ui.ctx());
+            }
+            if !self.list.is_empty() && theme::link(ui, "Export").clicked() && idle {
+                self.export_selected();
+            }
+        });
+        if let Some((ok, t)) = &self.io_note {
+            ui.add_space(4.0);
+            theme::note(ui, *ok, t);
+        }
         if let Some(m) = self.list.get_mut(self.selected) {
             ui.add_space(10.0);
             ui.label(RichText::new("Name").color(MUTED));
-            ui.add(
+            let r = ui.add(
                 egui::TextEdit::singleline(&mut m.name)
                     .char_limit(24)
                     .desired_width(f32::INFINITY),
             );
+            if r.gained_focus() {
+                self.name_before = Some(m.name.clone());
+                self.name_note = None;
+            }
+            if r.lost_focus() {
+                match settle_name(&m.name) {
+                    Ok(n) => m.name = n,
+                    Err(e) => {
+                        m.name = self
+                            .name_before
+                            .take()
+                            .unwrap_or_else(|| format!("Macro {}", self.selected + 1));
+                        self.name_note = Some(e);
+                    }
+                }
+            } else if m.name.trim().is_empty() {
+                self.name_note = Some("Name cannot be empty.".into());
+            } else if r.has_focus() {
+                self.name_note = None;
+            }
+            if let Some(n) = &self.name_note {
+                theme::note(ui, false, n);
+            }
             ui.add_space(6.0);
             ui.label(
                 RichText::new("Keys use macro numbers, so deleting one shifts the rest.")
@@ -320,19 +616,15 @@ impl MacrosTab {
             );
             if theme::secondary(ui, "Add", idle && !self.text.is_empty()).clicked() {
                 let typed = text_to_steps(&self.text, legends);
-                let m = &mut self.list[self.selected];
-                let free = MAX_STEPS.saturating_sub(encoded_len(&m.steps));
                 let mut msg = Vec::new();
-                if typed.steps.len() > free {
+                if let Err(e) = fits(&self.list, self.selected, typed.steps.len()) {
                     self.text_note = Some((
                         false,
-                        format!(
-                            "Too long: needs {} steps, {free} of {MAX_STEPS} free.",
-                            typed.steps.len()
-                        ),
+                        format!("Too long: needs {} steps. {e}", typed.steps.len()),
                     ));
                     return;
                 }
+                let m = &mut self.list[self.selected];
                 if !typed.skipped.is_empty() {
                     let list: String = typed.skipped.iter().collect();
                     msg.push(format!(
@@ -355,6 +647,8 @@ impl MacrosTab {
 
     fn data_ui(&mut self, ui: &mut Ui, legends: LegendSet) {
         let recording = self.recording.is_some();
+        let state = fill(&self.list, self.selected);
+        let room2 = fits(&self.list, self.selected, 2).is_ok();
         ui.horizontal(|ui| {
             theme::heading(ui, "Macro data");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -393,8 +687,26 @@ impl MacrosTab {
             return;
         };
         if !recording {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Record intervals").color(MUTED));
+                egui::ComboBox::from_id_salt("record-intervals")
+                    .selected_text(self.intervals.name())
+                    .show_ui(ui, |ui| {
+                        for i in [Intervals::Default, Intervals::None, Intervals::Fixed] {
+                            ui.selectable_value(&mut self.intervals, i, i.name());
+                        }
+                    });
+                if self.intervals == Intervals::Fixed {
+                    ui.add(
+                        egui::DragValue::new(&mut self.fixed_ms)
+                            .range(10..=MAX_DELAY_MS)
+                            .speed(10)
+                            .suffix(" ms"),
+                    );
+                }
+            });
             ui.menu_button("Add mouse", |ui| {
-                let room = MAX_STEPS.saturating_sub(encoded_len(&m.steps));
+                let room = if room2 { 2 } else { 0 };
                 for (mask, name) in MOUSE_BUTTONS {
                     if ui
                         .add_enabled(room >= 2, egui::Button::new(format!("{name} click")))
@@ -437,6 +749,23 @@ impl MacrosTab {
             return;
         }
         ui.add_space(8.0);
+        if !recording {
+            ui.horizontal(|ui| {
+                let sel = self.step_sel.filter(|i| *i < m.steps.len());
+                ui.add_enabled_ui(sel.is_some() && state != Fill::Full, |ui| {
+                    if theme::link(ui, "Insert above").clicked() {
+                        self.insert = Some(true);
+                    }
+                    if theme::link(ui, "Insert below").clicked() {
+                        self.insert = Some(false);
+                    }
+                });
+                if sel.is_none() {
+                    ui.label(RichText::new("Click a number to pick a step.").color(MUTED));
+                }
+            });
+            ui.add_space(4.0);
+        }
         let mut action: Option<(usize, i8)> = None; // (row, -1 up / 1 down / 0 delete)
         egui::ScrollArea::vertical()
             .max_height(360.0)
@@ -453,7 +782,15 @@ impl MacrosTab {
                         ui.end_row();
                         let n = m.steps.len();
                         for (i, s) in m.steps.iter_mut().enumerate() {
-                            ui.label(RichText::new(format!("{}", i + 1)).color(MUTED));
+                            if ui
+                                .selectable_label(
+                                    self.step_sel == Some(i),
+                                    RichText::new(format!("{}", i + 1)).color(MUTED),
+                                )
+                                .clicked()
+                            {
+                                self.step_sel = Some(i);
+                            }
                             ui.label(RichText::new(step_label(s, legends)).font(medium(14.5)));
                             if s.kind == StepKind::Wheel {
                                 ui.label(RichText::new("Scroll").color(MUTED));
@@ -504,9 +841,16 @@ impl MacrosTab {
         match action {
             Some((i, 0)) => {
                 m.steps.remove(i);
+                self.step_sel = None;
             }
-            Some((i, -1)) => m.steps.swap(i, i - 1),
-            Some((i, _)) => m.steps.swap(i, i + 1),
+            Some((i, -1)) => {
+                m.steps.swap(i, i - 1);
+                self.step_sel = Some(i - 1);
+            }
+            Some((i, _)) => {
+                m.steps.swap(i, i + 1);
+                self.step_sel = Some(i + 1);
+            }
             None => {}
         }
         let used = encoded_len(&m.steps);
@@ -517,6 +861,17 @@ impl MacrosTab {
                 used <= MAX_STEPS,
                 &format!("{used} of {MAX_STEPS} events, a scroll takes two."),
             );
+        }
+        match state {
+            Fill::Full => {
+                ui.add_space(6.0);
+                theme::note(ui, false, "Macro space is full. Remove steps to add more.");
+            }
+            Fill::Nearly => {
+                ui.add_space(6.0);
+                theme::note(ui, false, "Macro space is almost full.");
+            }
+            Fill::Roomy => {}
         }
         let held = |s: &&MacroStep| s.kind != StepKind::Wheel;
         let downs = m.steps.iter().filter(held).filter(|s| s.down).count();
@@ -624,17 +979,22 @@ impl MacrosTab {
         let Some(rec) = self.recording.as_mut() else {
             return;
         };
-        let Some(m) = self.list.get_mut(self.selected) else {
+        let sel = self.selected;
+        if self.list.get(sel).is_none() {
             self.recording = None;
             return;
-        };
+        }
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
-        let push = |m: &mut Macro, rec: &mut Recording, usage: u8, down: bool| {
-            if m.steps.len() >= MAX_STEPS {
+        let (mode, fixed) = (self.intervals, self.fixed_ms);
+        let mut stopped = false;
+        let mut push = |list: &mut Vec<Macro>, rec: &mut Recording, usage: u8, down: bool| {
+            if stopped || fits(list, sel, 1).is_err() {
+                stopped = true;
                 return;
             }
             let now = Instant::now();
-            let ticks = ((now - rec.last).as_millis() / 10).clamp(1, 255) as u16;
+            let ticks = interval_ticks(mode, fixed, (now - rec.last).as_millis());
+            let m = &mut list[sel];
             if let Some(prev) = m.steps.last_mut() {
                 prev.delay = ticks;
             }
@@ -642,7 +1002,11 @@ impl MacrosTab {
             m.steps.push(MacroStep {
                 usage,
                 down,
-                delay: 1,
+                delay: if mode == Intervals::Default {
+                    1
+                } else {
+                    interval_ticks(mode, fixed, 0)
+                },
                 kind: StepKind::Key,
             });
         };
@@ -653,7 +1017,7 @@ impl MacrosTab {
             (rec.mods.alt, mods.alt, 0xe2),
         ] {
             if was != is {
-                push(m, rec, usage, is);
+                push(&mut self.list, rec, usage, is);
             }
         }
         rec.mods = mods;
@@ -666,7 +1030,7 @@ impl MacrosTab {
                 _ => None,
             };
             if let Some(u) = shortcut {
-                push(m, rec, u, true);
+                push(&mut self.list, rec, u, true);
                 continue;
             }
             if let egui::Event::Key {
@@ -678,12 +1042,13 @@ impl MacrosTab {
             } = e
             {
                 if let Some(u) = hid_usage(physical_key.unwrap_or(key)) {
-                    push(m, rec, u, pressed);
+                    push(&mut self.list, rec, u, pressed);
                 }
             }
         }
-        if m.steps.len() >= MAX_STEPS {
+        if stopped || fits(&self.list, sel, 1).is_err() {
             self.recording = None;
+            self.io_note = Some((false, "Recording stopped: macro space is full.".into()));
         }
     }
 }
@@ -914,6 +1279,108 @@ mod tests {
         t.load(t.pending.clone().unwrap());
         assert_eq!(t.list[0].name, "Macro 1");
         assert_eq!(t.list.len(), 1);
+    }
+
+    fn macro_of(n: usize) -> Macro {
+        Macro {
+            name: "M".into(),
+            steps: (0..n).map(|_| step(4, true)).collect(),
+            mode: RunMode::PlayOnce,
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn intervals_give_the_wait() {
+        assert_eq!(interval_ticks(Intervals::Default, 100, 437), 43);
+        assert_eq!(interval_ticks(Intervals::Default, 100, 0), 1);
+        assert_eq!(interval_ticks(Intervals::Default, 100, 99_999), 255);
+        assert_eq!(interval_ticks(Intervals::None, 100, 437), 1);
+        assert_eq!(interval_ticks(Intervals::Fixed, 120, 437), 12);
+        assert_eq!(interval_ticks(Intervals::Fixed, 5, 437), 1);
+    }
+
+    #[test]
+    fn fill_warns_at_ninety_percent_and_stops_at_the_limit() {
+        assert_eq!(fill(&[macro_of(10)], 0), Fill::Roomy);
+        assert_eq!(fill(&[macro_of(224)], 0), Fill::Roomy);
+        assert_eq!(fill(&[macro_of(225)], 0), Fill::Nearly);
+        assert_eq!(fill(&[macro_of(250)], 0), Fill::Full);
+        assert!(fits(&[macro_of(249)], 0, 1).is_ok());
+        assert!(fits(&[macro_of(249)], 0, 2).is_err());
+        // Packets: many full macros fill the 48 packets before any one is full.
+        let mut list: Vec<Macro> = Vec::new();
+        while list.len() < 40 {
+            list.push(macro_of(60));
+            if packets_needed(&steps_of(&list)) >= 44 {
+                break;
+            }
+        }
+        assert_eq!(fill(&list, 0), Fill::Nearly);
+        while fits(&list, 0, 10).is_ok() {
+            list[0].steps.extend((0..10).map(|_| step(4, true)));
+        }
+        let e = fits(&list, 0, 10).unwrap_err();
+        assert!(e.contains("packets") || e.contains("full"), "{e}");
+        assert!(encode_macros(&steps_of(&list)).is_ok());
+    }
+
+    #[test]
+    fn insert_goes_above_or_below_and_respects_space() {
+        let mut t = MacrosTab::new(None);
+        let mut m = macro_of(0);
+        m.steps = vec![step(4, true), step(5, true), step(6, true)];
+        t.list = vec![m];
+        t.step_sel = Some(1);
+        t.do_insert(true, LegendSet::default());
+        let u: Vec<u8> = t.list[0].steps.iter().map(|s| s.usage).collect();
+        assert_eq!(u, [4, 5, 5, 6]);
+        assert_eq!(t.step_sel, Some(1));
+        t.do_insert(false, LegendSet::default());
+        assert_eq!(t.list[0].steps.len(), 5);
+        assert_eq!(t.step_sel, Some(2));
+        t.text = "a".into();
+        t.do_insert(false, LegendSet::default());
+        assert_eq!(t.list[0].steps.len(), 7, "a typed letter is down and up");
+        assert!(t.text.is_empty());
+        // Full: nothing is inserted.
+        t.list = vec![macro_of(250)];
+        t.step_sel = Some(0);
+        t.do_insert(true, LegendSet::default());
+        assert_eq!(t.list[0].steps.len(), 250);
+        assert!(matches!(t.io_note, Some((false, _))));
+    }
+
+    #[test]
+    fn names_cannot_be_empty() {
+        assert_eq!(settle_name("  Copy  ").unwrap(), "Copy");
+        assert_eq!(settle_name("  ").unwrap_err(), "Name cannot be empty.");
+    }
+
+    #[test]
+    fn export_and_import_round_trip() {
+        let mut m = macro_of(0);
+        m.name = "Mine".into();
+        m.mode = RunMode::PlayTimes;
+        m.count = 3;
+        m.steps = vec![
+            step(4, true),
+            MacroStep {
+                usage: 0xff,
+                down: true,
+                delay: 7,
+                kind: StepKind::Wheel,
+            },
+        ];
+        let back = import_json(&export_json(&[m.clone(), macro_of(1)])).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0], m);
+        assert!(import_json("nope").is_err());
+        assert!(import_json(r#"{"format":"other","macros":[]}"#).is_err());
+        assert!(import_json(r#"{"format":"nd75-macros/1","macros":[]}"#).is_err());
+        let blank =
+            r#"{"format":"nd75-macros/1","macros":[{"name":" ","mode":0,"count":1,"steps":[]}]}"#;
+        assert_eq!(import_json(blank).unwrap()[0].name, "Macro 1");
     }
 
     #[test]
