@@ -946,7 +946,7 @@ impl LightingTab {
         });
     }
 
-    fn favourites_ui(&mut self, ui: &mut Ui) {
+    pub(crate) fn favourites_ui(&mut self, ui: &mut Ui) {
         theme::panel(ui, |ui| {
             theme::heading(ui, "Favourites");
             ui.add_space(6.0);

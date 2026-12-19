@@ -35,6 +35,7 @@ mod settings;
 mod theme;
 mod tray;
 mod udev_install;
+mod wireless_music;
 mod worker;
 
 use std::sync::mpsc::Receiver;
@@ -95,7 +96,9 @@ struct App {
     screen: screen::ScreenTab,
     want_fake: bool,
     link: Link,
-    wireless: lighting::LightingTab,
+    music: Option<wireless_music::WirelessMusic>,
+    music_lit: u8,
+    music_rest: u8,
     wireless_err: Option<String>,
     wireless_dirty: bool,
     wireless_sent: Option<std::time::Instant>,
@@ -187,7 +190,9 @@ impl App {
             screen,
             want_fake,
             link: Link::Usb,
-            wireless: lighting::LightingTab::new(None, None),
+            music: None,
+            music_lit: 1,
+            music_rest: 0,
             wireless_err: None,
             wireless_dirty: false,
             wireless_sent: None,
@@ -354,6 +359,7 @@ impl App {
                 }
                 if r.clicked() {
                     if matches!(self.conn, Conn::Wireless) {
+                        self.music = None;
                         self.conn = Conn::Disconnected;
                     } else {
                         self.worker.send(Cmd::Disconnect);
@@ -432,7 +438,6 @@ impl App {
         use nd75_protocol::dongle::Dongle;
         match Dongle::open() {
             Ok(_) => {
-                self.wireless.state = self.lighting.state;
                 self.wireless_err = None;
                 self.wireless_dirty = false;
                 self.conn = Conn::Wireless;
@@ -451,18 +456,21 @@ impl App {
     }
 
     /// Lighting through the dongle. The keyboard can't be read this way, so
-    /// the values shown are what was last sent.
+    /// the values shown are what was last sent. The effect, colour and
+    /// favourites are the same ones as the Lighting tab over USB.
     fn wireless_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(
             RichText::new(
-                "Lighting over 2.4G. The keyboard can't be read wirelessly, so this shows what you last sent. Plug in the cable for keymap, macros, screen and settings.",
+                "Lighting over 2.4G. The keyboard can't be read wirelessly, so this shows what you last sent. Plug in the cable for keymap, macros, screen, per-key colours and settings.",
             )
             .color(MUTED)
             .size(13.5),
         );
-        let before = self.wireless.state;
-        self.wireless.effects_ui(ui);
-        if self.wireless.state != before {
+        let before = self.lighting.state;
+        self.lighting.effects_ui(ui);
+        ui.add_space(12.0);
+        self.lighting.favourites_ui(ui);
+        if self.lighting.state != before {
             self.wireless_dirty = true;
         }
         if self.wireless_dirty {
@@ -471,16 +479,84 @@ impl App {
                 gap.saturating_sub(t.elapsed())
             });
             if wait.is_zero() {
-                self.worker.send(Cmd::DongleRgb(self.wireless.state));
+                self.worker.send(Cmd::DongleRgb(self.lighting.state));
                 self.wireless_sent = Some(std::time::Instant::now());
                 self.wireless_dirty = false;
             } else {
                 ui.ctx().request_repaint_after(wait);
             }
         }
+        ui.add_space(12.0);
+        self.wireless_music_ui(ui);
         if let Some(e) = &self.wireless_err {
             ui.add_space(10.0);
             theme::note(ui, false, e);
+        }
+    }
+
+    fn wireless_music_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(m) = &self.music {
+            if let Some(e) = m.take_error() {
+                self.wireless_err = Some(e);
+            }
+            if !m.running() {
+                self.music = None;
+            }
+        }
+        let mut changed = false;
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "Music");
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "The keyboard draws 15 bars from what your PC plays. This keeps the radio busy, so expect more battery use while it runs.",
+                )
+                .color(MUTED)
+                .size(13.5),
+            );
+            for (title, value) in [
+                ("Bars", &mut self.music_lit),
+                ("Background", &mut self.music_rest),
+            ] {
+                ui.add_space(8.0);
+                ui.label(RichText::new(title).color(MUTED));
+                let cols = 6usize;
+                let gap = 8.0;
+                let w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+                egui::Grid::new(title).spacing([gap, gap]).show(ui, |ui| {
+                    for (i, (idx, name)) in wireless_music::COLOURS.iter().enumerate() {
+                        if theme::tile(ui, name, *value == *idx, w).clicked() {
+                            *value = *idx;
+                            changed = true;
+                        }
+                        if (i + 1) % cols == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            }
+            ui.add_space(10.0);
+            let running = self.music.is_some();
+            if theme::primary(ui, if running { "Stop" } else { "Start" }, true).clicked() {
+                self.music = if running {
+                    None
+                } else {
+                    self.wireless_err = None;
+                    Some(wireless_music::WirelessMusic::start(
+                        self.music_lit,
+                        self.music_rest,
+                    ))
+                };
+            }
+        });
+        if changed {
+            if let Some(m) = &self.music {
+                m.set_colours(self.music_lit, self.music_rest);
+            }
+        }
+        if self.music.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
 

@@ -542,6 +542,12 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 let result = nd75_protocol::dongle::Dongle::open()
                     .and_then(|mut g| g.write_rgb(&state))
                     .map(|_| ())
+                    // The echo can be eaten by the music thread's reads; the
+                    // write itself went out.
+                    .or_else(|e| match e {
+                        nd75_protocol::Error::Timeout(_) => Ok(()),
+                        e => Err(e),
+                    })
                     .map_err(|e| e.to_string());
                 emit(Event::Done {
                     what: "wireless",
