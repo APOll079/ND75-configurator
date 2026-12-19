@@ -4,6 +4,8 @@
 //! `ND75_FAKE=1 nd75` runs against a pretend keyboard.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The window watcher, tray, receiver notice and some helpers are Linux-only.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 mod actions;
 mod autostart;

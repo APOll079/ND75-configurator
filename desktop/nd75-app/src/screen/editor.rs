@@ -914,7 +914,7 @@ fn save_draft(path: &Path, doc: &Doc) -> std::io::Result<()> {
     out.extend_from_slice(&(doc.frames.len() as u16).to_le_bytes());
     for (f, ms) in doc.frames.iter().zip(&doc.delays) {
         out.extend_from_slice(&ms.to_le_bytes());
-        out.extend(f.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+        out.extend(f.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]));
     }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, out)?;
@@ -940,7 +940,9 @@ fn load_draft(path: &Path) -> Option<Doc> {
         doc.delays.push(ms);
         doc.frames.push(
             rec[2..]
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .flat_map(|p| [p[0], p[1], p[2], 255])
                 .collect(),
         );
