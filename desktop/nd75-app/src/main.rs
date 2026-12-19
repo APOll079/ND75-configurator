@@ -86,6 +86,8 @@ struct App {
     /// Started with `--hide`: minimise on the first frame.
     start_hidden: bool,
     battery: Option<u8>,
+    /// Battery percent reported by the 2.4G dongle.
+    dongle: Option<u8>,
     install: Install,
     install_rx: Option<Receiver<Result<(), String>>>,
     tray: Option<tray::Tray>,
@@ -170,6 +172,7 @@ impl App {
             want_fake,
             start_hidden: std::env::args().any(|a| a == "--hide"),
             battery: None,
+            dongle: None,
             install: Install::Idle,
             install_rx: None,
             tray,
@@ -194,6 +197,7 @@ impl App {
                 }
                 Event::ConnectFailed(m) => self.conn = Conn::Failed(m),
                 Event::Battery(b) => self.battery = b,
+                Event::Dongle(p) => self.dongle = p,
                 Event::Debounce { wrote, result } => self.settings.on_debounce(wrote, result),
                 Event::Sleep { wrote, result } => self.settings.on_sleep(wrote, result),
                 Event::Flags { wrote, result } => self.settings.on_flags(wrote, result),
@@ -294,6 +298,13 @@ impl App {
                             .color(light),
                     );
                 }
+            }
+            if let Some(p) = self.dongle {
+                ui.label(
+                    RichText::new(format!("2.4G dongle \u{b7} Battery {p}%"))
+                        .font(semibold(15.0))
+                        .color(light),
+                );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let r = ui

@@ -9,6 +9,8 @@
 pub mod commands;
 pub mod config;
 pub mod device;
+#[cfg(feature = "hid")]
+pub mod dongle;
 pub mod fake;
 pub mod input;
 pub mod keycodes;

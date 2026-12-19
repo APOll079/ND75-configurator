@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
 /// How often to check that the keyboard is still on the USB bus.
+const DONGLE_EVERY: Duration = Duration::from_secs(15);
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 
 pub enum Change {
@@ -174,6 +175,8 @@ pub enum Event {
     UploadProgress(usize, usize),
     /// Battery bucket 0..=5; None when the keyboard didn't answer.
     Battery(Option<u8>),
+    /// Battery percent from the 2.4G dongle; None when there is no dongle or it didn't answer.
+    Dongle(Option<u8>),
     /// Debounce preset read from the keyboard; `wrote` when it follows a write.
     Debounce {
         wrote: bool,
@@ -272,6 +275,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
     let mut keep = Keeper::default();
     // When the battery is read next (only while connected).
     let mut battery_due: Option<Instant> = None;
+    // The 2.4G dongle is read every DONGLE_EVERY, whether or not the keyboard is on USB.
+    let mut dongle_due = Some(Instant::now());
+    let mut dongle_seen = false;
     // Watching a real keyboard: when to look again, and whether it went away.
     let mut watch_due: Option<Instant> = None;
     let mut lost = false;
@@ -288,6 +294,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                 }
             }),
             battery_due.map(|t| t.saturating_duration_since(Instant::now())),
+            dongle_due.map(|t| t.saturating_duration_since(Instant::now())),
             watch_due.map(|t| t.saturating_duration_since(Instant::now())),
             dev.as_ref()
                 .is_some_and(|d| d.live_active())
@@ -389,6 +396,21 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
         }
         if let Some(d) = dev.as_mut() {
             d.close_if_open();
+        }
+        if dongle_due.is_some_and(|t| Instant::now() >= t) {
+            dongle_due = Some(Instant::now() + DONGLE_EVERY);
+            let read = nd75_protocol::dongle::Dongle::open().and_then(|mut g| g.battery_percent());
+            match read {
+                Ok(p) => {
+                    dongle_seen = true;
+                    emit(Event::Dongle(p));
+                }
+                Err(_) if dongle_seen => {
+                    dongle_seen = false;
+                    emit(Event::Dongle(None));
+                }
+                Err(_) => {}
+            }
         }
         if let (Some(d), Some(t)) = (dev.as_mut(), battery_due) {
             if Instant::now() >= t {
