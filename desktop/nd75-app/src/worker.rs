@@ -56,6 +56,8 @@ pub enum Cmd {
         change: Change,
     },
     SetRgb(RgbState),
+    /// Lighting through the 2.4G dongle (no USB connection needed).
+    DongleRgb(RgbState),
     /// Read the keyboard's current lighting (read-only, 0x12).
     ReadRgb,
     /// Send RGB565 frames (tft.rs format) to the screen.
@@ -533,6 +535,16 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 };
                 emit(Event::Done {
                     what: "screen",
+                    result,
+                });
+            }
+            Cmd::DongleRgb(state) => {
+                let result = nd75_protocol::dongle::Dongle::open()
+                    .and_then(|mut g| g.write_rgb(&state))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                emit(Event::Done {
+                    what: "wireless",
                     result,
                 });
             }

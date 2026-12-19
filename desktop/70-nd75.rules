@@ -2,7 +2,7 @@
 # Install:  sudo cp 70-nd75.rules /etc/udev/rules.d/ && sudo udevadm control --reload
 # then unplug and replug the keyboard.
 KERNEL=="hidraw*", ATTRS{idVendor}=="36b5", ATTRS{idProduct}=="2ba7", MODE="0660", TAG+="uaccess"
-# 2.4G dongle: only so the app can tell it is plugged in.
+# 2.4G dongles: detection, battery and lighting.
 KERNEL=="hidraw*", ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="024f", MODE="0660", TAG+="uaccess"
 # Microdia 2.4G dongle revision (0c45:fefe), same purpose.
 KERNEL=="hidraw*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="fefe", MODE="0660", TAG+="uaccess"

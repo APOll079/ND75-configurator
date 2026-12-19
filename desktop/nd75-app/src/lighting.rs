@@ -54,7 +54,7 @@ struct Favourite {
 }
 
 pub struct LightingTab {
-    state: RgbState,
+    pub(crate) state: RgbState,
     pub status: Option<Result<(), String>>,
     pub sending: bool,
     favourites: Vec<Favourite>,
@@ -592,7 +592,7 @@ impl LightingTab {
         }
     }
 
-    fn effects_ui(&mut self, ui: &mut Ui) {
+    pub(crate) fn effects_ui(&mut self, ui: &mut Ui) {
         ui.add_space(16.0);
         theme::panel(ui, |ui| {
             theme::heading(ui, "Effect");

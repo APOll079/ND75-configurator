@@ -3,6 +3,8 @@
 
 pub const KEYBOARD: (u16, u16) = (0x36b5, 0x2ba7);
 pub const DONGLE: (u16, u16) = (0x05ac, 0x024f);
+/// The Microdia revision.
+pub const DONGLE_ALT: (u16, u16) = (0x0c45, 0xfefe);
 
 /// What is plugged in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,13 +23,13 @@ impl Seen {
         let mut s = Self::default();
         for id in ids {
             s.keyboard |= id == KEYBOARD;
-            s.dongle |= id == DONGLE;
+            s.dongle |= id == DONGLE || id == DONGLE_ALT;
         }
         s
     }
 }
 
-pub const DONGLE_NOTE: &str = "Found the 2.4G dongle. Settings over 2.4G aren't supported yet.";
+pub const DONGLE_NOTE: &str = "Found the 2.4G dongle. Pick 2.4G dongle above to use its lighting.";
 
 fn hex(s: &str) -> Option<u16> {
     u16::from_str_radix(s.trim(), 16).ok()

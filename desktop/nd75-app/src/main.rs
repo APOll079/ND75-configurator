@@ -56,9 +56,20 @@ enum Tab {
 
 enum Conn {
     Connecting,
-    Connected { firmware: String, fake: bool },
+    Connected {
+        firmware: String,
+        fake: bool,
+    },
+    /// Linked through the 2.4G dongle: lighting only.
+    Wireless,
     Failed(String),
     Disconnected,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    Usb,
+    Dongle,
 }
 
 enum Install {
@@ -83,6 +94,11 @@ struct App {
     profiles: profiles_ui::ProfilesPanel,
     screen: screen::ScreenTab,
     want_fake: bool,
+    link: Link,
+    wireless: lighting::LightingTab,
+    wireless_err: Option<String>,
+    wireless_dirty: bool,
+    wireless_sent: Option<std::time::Instant>,
     /// Started with `--hide`: minimise on the first frame.
     start_hidden: bool,
     battery: Option<u8>,
@@ -170,6 +186,11 @@ impl App {
             profiles: profiles_ui::ProfilesPanel::new(),
             screen,
             want_fake,
+            link: Link::Usb,
+            wireless: lighting::LightingTab::new(None, None),
+            wireless_err: None,
+            wireless_dirty: false,
+            wireless_sent: None,
             start_hidden: std::env::args().any(|a| a == "--hide"),
             battery: None,
             dongle: None,
@@ -254,6 +275,10 @@ impl App {
                     self.lighting.status = Some(result);
                 }
                 Event::Done {
+                    what: "wireless",
+                    result,
+                } => self.wireless_err = result.err(),
+                Event::Done {
                     what: "live",
                     result,
                 } => self.lighting.live.on_done(result),
@@ -299,6 +324,13 @@ impl App {
                     );
                 }
             }
+            if matches!(self.conn, Conn::Wireless) {
+                ui.label(
+                    RichText::new("Connected by 2.4G dongle")
+                        .font(semibold(15.0))
+                        .color(light),
+                );
+            }
             if let Some(p) = self.dongle {
                 ui.label(
                     RichText::new(format!("2.4G dongle \u{b7} Battery {p}%"))
@@ -321,7 +353,11 @@ impl App {
                     );
                 }
                 if r.clicked() {
-                    self.worker.send(Cmd::Disconnect);
+                    if matches!(self.conn, Conn::Wireless) {
+                        self.conn = Conn::Disconnected;
+                    } else {
+                        self.worker.send(Cmd::Disconnect);
+                    }
                 }
                 if let Some(label) = self.screen.keeping_label() {
                     ui.add_space(14.0);
@@ -345,6 +381,10 @@ impl App {
                 }
             });
         });
+        if matches!(self.conn, Conn::Wireless) {
+            ui.add_space(12.0);
+            return;
+        }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -388,6 +428,62 @@ impl App {
         });
     }
 
+    fn connect_dongle(&mut self) {
+        use nd75_protocol::dongle::Dongle;
+        match Dongle::open() {
+            Ok(_) => {
+                self.wireless.state = self.lighting.state;
+                self.wireless_err = None;
+                self.wireless_dirty = false;
+                self.conn = Conn::Wireless;
+            }
+            Err(nd75_protocol::Error::Permission) => {
+                self.conn = Conn::Failed(
+                    "No permission to open the dongle. Install the udev rule below, then replug it."
+                        .into(),
+                );
+            }
+            Err(nd75_protocol::Error::NotFound) => {
+                self.conn = Conn::Failed("2.4G dongle not found. Is it plugged in?".into());
+            }
+            Err(e) => self.conn = Conn::Failed(e.to_string()),
+        }
+    }
+
+    /// Lighting through the dongle. The keyboard can't be read this way, so
+    /// the values shown are what was last sent.
+    fn wireless_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "Lighting over 2.4G. The keyboard can't be read wirelessly, so this shows what you last sent. Plug in the cable for keymap, macros, screen and settings.",
+            )
+            .color(MUTED)
+            .size(13.5),
+        );
+        let before = self.wireless.state;
+        self.wireless.effects_ui(ui);
+        if self.wireless.state != before {
+            self.wireless_dirty = true;
+        }
+        if self.wireless_dirty {
+            let gap = std::time::Duration::from_millis(250);
+            let wait = self.wireless_sent.map_or(std::time::Duration::ZERO, |t| {
+                gap.saturating_sub(t.elapsed())
+            });
+            if wait.is_zero() {
+                self.worker.send(Cmd::DongleRgb(self.wireless.state));
+                self.wireless_sent = Some(std::time::Instant::now());
+                self.wireless_dirty = false;
+            } else {
+                ui.ctx().request_repaint_after(wait);
+            }
+        }
+        if let Some(e) = &self.wireless_err {
+            ui.add_space(10.0);
+            theme::note(ui, false, e);
+        }
+    }
+
     fn connect_screen(&mut self, ui: &mut egui::Ui) {
         ui.add_space(60.0);
         ui.vertical_centered(|ui| {
@@ -395,11 +491,26 @@ impl App {
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.label(RichText::new("Connect your ND75").font(semibold(28.0)));
                 ui.add_space(10.0);
-                let steps = [
-                    "Plug the keyboard in with the USB cable.",
-                    "Switch it to USB mode with Fn+T.",
-                    "Click Connect.",
-                ];
+                theme::segmented(
+                    ui,
+                    "",
+                    &mut self.link,
+                    &[(Link::Usb, "USB cable"), (Link::Dongle, "2.4G dongle")],
+                );
+                ui.add_space(10.0);
+                let steps = if self.link == Link::Dongle {
+                    [
+                        "Plug in the 2.4G dongle.",
+                        "Switch the keyboard to 2.4G with Fn+R.",
+                        "Click Connect. Only lighting works over 2.4G for now.",
+                    ]
+                } else {
+                    [
+                        "Plug the keyboard in with the USB cable.",
+                        "Switch it to USB mode with Fn+T.",
+                        "Click Connect.",
+                    ]
+                };
                 for (i, s) in steps.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{}.", i + 1)).color(MUTED));
@@ -409,8 +520,12 @@ impl App {
                 ui.add_space(14.0);
                 let busy = matches!(self.conn, Conn::Connecting);
                 if theme::primary(ui, if busy { "Connecting…" } else { "Connect" }, !busy).clicked() {
-                    self.conn = Conn::Connecting;
-                    self.worker.send(Cmd::Connect { fake: self.want_fake });
+                    if self.link == Link::Dongle {
+                        self.connect_dongle();
+                    } else {
+                        self.conn = Conn::Connecting;
+                        self.worker.send(Cmd::Connect { fake: self.want_fake });
+                    }
                 }
                 if let Conn::Failed(m) = &self.conn {
                     ui.add_space(8.0);
@@ -577,7 +692,8 @@ impl eframe::App for App {
             self.keymap.pump(&|c| worker.send(c));
         }
 
-        if connected {
+        let wireless = matches!(self.conn, Conn::Wireless);
+        if connected || wireless {
             egui::TopBottomPanel::top("header")
                 .frame(
                     egui::Frame::new()
@@ -615,6 +731,10 @@ impl eframe::App for App {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 ui.set_max_width(1180.0);
+                                if wireless {
+                                    self.wireless_ui(ui);
+                                    return;
+                                }
                                 if !connected {
                                     self.connect_screen(ui);
                                     return;
