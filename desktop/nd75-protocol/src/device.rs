@@ -50,6 +50,7 @@ pub struct Nd75Device {
     /// When the last live frame was sent (`live_frame`).
     last_live: Option<Instant>,
     live_on: bool,
+    live_trace: Vec<String>,
 }
 
 impl Nd75Device {
@@ -62,6 +63,7 @@ impl Nd75Device {
             iso_keys_moved: false,
             last_live: None,
             live_on: false,
+            live_trace: Vec::new(),
         }
     }
     /// Send END if a failed command left a transaction open. No-op otherwise.
@@ -540,11 +542,16 @@ impl Nd75Device {
         self.last_live = Some(Instant::now());
         self.live_on = true;
         let began = Instant::now();
+        self.live_trace.clear();
         let sent = (|| {
             self.control
                 .send_feature(&command_packet_param(OP_LIVE, packets.len() as u8))?;
             ms(5);
             let reply = self.control.receive_feature()?;
+            self.live_trace.push(format!(
+                "begin reply {}",
+                crate::packet::to_hex(&reply[..reply.len().min(8)])
+            ));
             if !is_ack(&reply) {
                 let n = reply.len().min(8);
                 return Err(Error::Unexpected(format!(
@@ -560,13 +567,23 @@ impl Nd75Device {
                 ms(2);
             }
             self.control.send_feature(&end_packet())?;
-            self.control.receive_feature()?;
+            let end = self.control.receive_feature()?;
+            self.live_trace.push(format!(
+                "end reply {} after {} ms",
+                crate::packet::to_hex(&end[..end.len().min(8)]),
+                began.elapsed().as_millis()
+            ));
             Ok(())
         })();
         if sent.is_err() {
             self.live_on = false;
         }
         sent.map(|_| true)
+    }
+
+    /// What the keyboard answered during the last live frame (for diagnosis).
+    pub fn live_trace(&self) -> &[String] {
+        &self.live_trace
     }
 
     /// Stop streaming. Nothing more is sent: the keyboard returns to its
