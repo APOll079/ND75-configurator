@@ -16,6 +16,12 @@
 //! at levels 0 to 6) and prints which index is showing, so you can write down
 //! the colour of each. The keyboard returns to normal lighting by itself.
 //!
+//! `-- listen SECONDS` only READS: it opens interfaces 3 and 4 and prints every
+//! report the dongle sends on its own (nothing is written). The driver polls
+//! for `05 A6 FF 01` / `05 A6 FE 02` (link up / down?) and `05 A6 08..0B`
+//! (run-on-PC keys). Try, while it listens: switch the keyboard off and on,
+//! Fn+R, let it sleep and wake it, press a run-on-PC key.
+//!
 //! When sending reads, only two commands, both reads: 0x02 (device info) and 0x20 (battery
 //! percent), the same ones the Windows driver uses. Never sends a keymap,
 //! settings, lighting, macro, reset (0x0F / 0x1F) or any other write command.
@@ -65,6 +71,39 @@ fn main() {
         );
     }
     let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "listen") {
+        let secs: u64 = args.get(i + 1).and_then(|a| a.parse().ok()).unwrap_or(60);
+        let mut devs = Vec::new();
+        for want in [3, 4] {
+            if let Some(info) = found.iter().find(|d| d.interface_number() == want) {
+                match info.open_device(&api) {
+                    Ok(d) => devs.push((want, d)),
+                    Err(e) => println!("interface {want}: open failed: {e}"),
+                }
+            }
+        }
+        println!(
+            "listening {secs} s on {} interface(s), nothing is written",
+            devs.len()
+        );
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < secs {
+            for (n, d) in &devs {
+                let mut buf = [0u8; 64];
+                if let Ok(len) = d.read_timeout(&mut buf, 50) {
+                    if len > 0 {
+                        println!(
+                            "[{:6.1}s] interface {n}: {}",
+                            start.elapsed().as_secs_f32(),
+                            hex(&buf[..len])
+                        );
+                    }
+                }
+            }
+        }
+        println!("done");
+        return;
+    }
     if args.iter().any(|a| a == "music") {
         let mut dev = match nd75_protocol::dongle::Dongle::open() {
             Ok(d) => d,
