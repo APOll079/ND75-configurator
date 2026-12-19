@@ -24,6 +24,11 @@ fn frame(dev: &mut Nd75Device, name: &str, leds: &[(usize, [u8; 3])]) -> bool {
 /// Frames at the app's pace. Prints the first refusal with its frame number
 /// and the replies, then stops. Optionally reads the battery now and then.
 fn stream(dev: &mut Nd75Device, n: usize, battery: bool) -> bool {
+    stream_gap(dev, n, battery, 80)
+}
+
+/// Same, with the idle time after each frame as given (ms).
+fn stream_gap(dev: &mut Nd75Device, n: usize, battery: bool, gap_ms: u64) -> bool {
     for i in 0..n {
         let h = (i * 7 % 256) as u8;
         let c = [h, 255 - h, 128];
@@ -42,9 +47,9 @@ fn stream(dev: &mut Nd75Device, n: usize, battery: bool) -> bool {
         if battery && i % 20 == 19 {
             println!("   frame {i}: battery read -> {:?}", dev.battery_level());
         }
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(gap_ms));
     }
-    println!("   {n} frames accepted");
+    println!("   {n} frames accepted (gap {gap_ms} ms)");
     true
 }
 
@@ -92,5 +97,13 @@ fn main() {
         return;
     }
     wait(7, "let it revert");
+    println!("6. back-to-back frames, shrinking idle time after each frame");
+    for gap in [40, 20, 10, 5, 0] {
+        if !stream_gap(&mut dev, 30, false, gap) {
+            println!("Refused at a gap of {gap} ms.");
+            return;
+        }
+        wait(7, "let it revert");
+    }
     println!("Done. Paste this whole output.");
 }
