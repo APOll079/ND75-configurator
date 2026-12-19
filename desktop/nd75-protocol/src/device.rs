@@ -50,6 +50,8 @@ pub struct Nd75Device {
     /// When the last live frame was sent (`live_frame`).
     last_live: Option<Instant>,
     live_on: bool,
+    /// Frames sent since the stream started (for the error message).
+    live_count: u32,
     live_trace: Vec<String>,
 }
 
@@ -63,6 +65,7 @@ impl Nd75Device {
             iso_keys_moved: false,
             last_live: None,
             live_on: false,
+            live_count: 0,
             live_trace: Vec::new(),
         }
     }
@@ -540,6 +543,10 @@ impl Nd75Device {
             return Ok(false);
         }
         self.last_live = Some(Instant::now());
+        if !self.live_on {
+            self.live_count = 0;
+        }
+        self.live_count += 1;
         self.live_on = true;
         let began = Instant::now();
         self.live_trace.clear();
@@ -555,7 +562,8 @@ impl Nd75Device {
             if !is_ack(&reply) {
                 let n = reply.len().min(8);
                 return Err(Error::Unexpected(format!(
-                    "no acknowledge for the live frame (reply {})",
+                    "no acknowledge for the live frame {} (reply {})",
+                    self.live_count,
                     crate::packet::to_hex(&reply[..n])
                 )));
             }
