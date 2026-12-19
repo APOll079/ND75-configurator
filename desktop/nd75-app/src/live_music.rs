@@ -306,6 +306,9 @@ pub fn rhythm_frame(p: &RhythmParams, sp: &Spectrum, keys: &[LiveKey], t: f32) -
                         .fold(0.0, f32::max)
                 }
             };
+            // Squared: the bars climb less for the same sound, and only loud
+            // passes reach the top rows.
+            let level = level * level;
             // One row of height counts as lit at any level above zero.
             let lit = level > 0.02 && h <= level + 0.12;
             let c = if lit {
