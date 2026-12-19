@@ -882,7 +882,6 @@ impl KeymapTab {
             selected: self.selected,
             overrides: &overrides,
             built_in: &built_in,
-            fn_layer: self.layer == Layer::Fn,
             colors: self.testing.then_some(&test_colors),
             clickable: !self.testing,
             swappable: if self.testing { None } else { swappable },

@@ -9,6 +9,7 @@ use eframe::egui::{
 };
 use nd75_data::layout::{LayoutDef, PhysicalKey, ISO_ENTER_BOTTOM};
 use nd75_data::legends::{printed_fixed_legend, printed_legend, Legend, LegendSet};
+use nd75_protocol::KeyPage;
 use std::collections::HashMap;
 
 /// Points per 0.25u at scale 1 (1u = 56).
@@ -65,7 +66,7 @@ impl CaseColor {
     fn fill(self) -> Color32 {
         match self {
             CaseColor::PureWhite => Color32::from_rgb(0xec, 0xec, 0xea),
-            CaseColor::JetBlack => Color32::from_rgb(0x1e, 0x1e, 0x1e),
+            CaseColor::JetBlack => Color32::from_rgb(0x1b, 0x1b, 0x1b),
             CaseColor::MountainBlue => Color32::from_rgb(0x09, 0x80, 0x9d),
             CaseColor::ElegantPurple => Color32::from_rgb(0xb7, 0x8a, 0xba),
         }
@@ -138,34 +139,21 @@ fn aluminium(ctx: &egui::Context) -> egui::TextureHandle {
     t
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Alpha,
-}
-
 struct Palette {
     top: Color32,
     skirt: Color32,
-    fn_top: Color32,
     text: Color32,
     sub: Color32,
 }
 
-fn palette(k: Kind) -> Palette {
+fn palette() -> Palette {
     let c = Color32::from_rgb;
-    match k {
-        Kind::Alpha => Palette {
-            top: c(0xf7, 0xf5, 0xf0),
-            skirt: c(0xd6, 0xd1, 0xc6),
-            fn_top: c(0xf6, 0xe7, 0xdc),
-            text: c(0x1c, 0x1b, 0x19),
-            sub: c(0x7a, 0x75, 0x6b),
-        },
+    Palette {
+        top: c(0xf7, 0xf5, 0xf0),
+        skirt: c(0xd6, 0xd1, 0xc6),
+        text: c(0x1c, 0x1b, 0x19),
+        sub: c(0x7a, 0x75, 0x6b),
     }
-}
-
-fn kind_of(_k: &PhysicalKey) -> Kind {
-    Kind::Alpha
 }
 
 pub struct Keyboard<'a> {
@@ -176,7 +164,6 @@ pub struct Keyboard<'a> {
     pub overrides: &'a HashMap<usize, String>,
     /// Built-in Fn functions (drawn in red).
     pub built_in: &'a HashMap<usize, String>,
-    pub fn_layer: bool,
     /// Per-key colours (lighting preview). Keys become non-clickable.
     pub colors: Option<&'a HashMap<usize, Color32>>,
     pub clickable: bool,
@@ -379,20 +366,18 @@ impl Keyboard<'_> {
                 },
                 _ => legend.clone(),
             };
-            let kind = kind_of(k);
             let text = if over.is_some() {
                 REMAPPED
             } else if built.is_some() {
                 BUILT_IN
             } else {
-                palette(kind).text
+                palette().text
             };
             draw_cap(
                 &p,
                 &geo,
-                kind,
                 CapStyle {
-                    fn_layer: self.fn_layer,
+                    icon: icon_of(k),
                     color,
                     hovered,
                     selected: self.selected == Some(k.slot)
@@ -474,14 +459,13 @@ impl Keyboard<'_> {
             draw_cap(
                 &p,
                 &geo,
-                Kind::Alpha,
                 CapStyle {
-                    fn_layer: false,
+                    icon: Icon::None,
                     color,
                     hovered: false,
                     selected: led.is_some_and(|n| opts.selection.is_some_and(|s| s.contains(&n))),
                     dashed: led.is_none().then(|| case_color.dash()),
-                    text: palette(Kind::Alpha).text,
+                    text: palette().text,
                     neutral_ring: opts.lighting,
                     dim: led.is_some() && color.is_none(),
                 },
@@ -660,8 +644,78 @@ impl Geo {
     }
 }
 
+/// The little arrow symbols the driver's picture has on a few keys.
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    None,
+    Tab,
+    Shift,
+    Backspace,
+    Enter,
+}
+
+fn icon_of(k: &PhysicalKey) -> Icon {
+    let b = &k.default_base;
+    if b.page != KeyPage::Keyboard {
+        return Icon::None;
+    }
+    let usage = if b.usage_low == 0 && b.modifiers.count_ones() == 1 {
+        0xe0 + b.modifiers.trailing_zeros() as u8
+    } else {
+        b.usage_low
+    };
+    match usage {
+        0x2b => Icon::Tab,
+        0xe1 | 0xe5 => Icon::Shift,
+        0x2a => Icon::Backspace,
+        0x28 => Icon::Enter,
+        _ => Icon::None,
+    }
+}
+
+fn draw_icon(p: &egui::Painter, face: Rect, icon: Icon, color: Color32, s: f32) {
+    let st = Stroke::new(1.3 * s, color);
+    // A line from a to b with an arrow head at b.
+    let arrow = |a: Pos2, b: Pos2| {
+        let d = (b - a).normalized();
+        let n = vec2(-d.y, d.x);
+        p.line_segment([a, b], st);
+        p.line_segment([b, b - d * 3.5 * s + n * 2.8 * s], st);
+        p.line_segment([b, b - d * 3.5 * s - n * 2.8 * s], st);
+    };
+    let y = face.bottom() - 9.0 * s;
+    match icon {
+        Icon::None => {}
+        Icon::Tab => {
+            let x = face.left() + 8.0 * s;
+            arrow(pos2(x, y), pos2(x + 11.0 * s, y));
+            p.line_segment(
+                [
+                    pos2(x + 13.0 * s, y - 3.5 * s),
+                    pos2(x + 13.0 * s, y + 3.5 * s),
+                ],
+                st,
+            );
+        }
+        Icon::Shift => {
+            let x = face.left() + 12.0 * s;
+            arrow(pos2(x, y + 5.0 * s), pos2(x, y - 5.0 * s));
+        }
+        Icon::Backspace => {
+            let x = face.right() - 10.0 * s;
+            arrow(pos2(x, y), pos2(x - 14.0 * s, y));
+        }
+        Icon::Enter => {
+            let x = face.right() - 11.0 * s;
+            let top = face.top() + 18.0 * s;
+            p.line_segment([pos2(x, top), pos2(x, top + 7.0 * s)], st);
+            arrow(pos2(x, top + 7.0 * s), pos2(x - 11.0 * s, top + 7.0 * s));
+        }
+    }
+}
+
 struct CapStyle {
-    fn_layer: bool,
+    icon: Icon,
     color: Option<Color32>,
     hovered: bool,
     selected: bool,
@@ -673,9 +727,9 @@ struct CapStyle {
     dim: bool,
 }
 
-fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Legend) {
+fn draw_cap(p: &egui::Painter, geo: &Geo, st: CapStyle, legend: &Legend) {
     let s = geo.s;
-    let pal = palette(kind);
+    let pal = palette();
     let fade = |c: Color32| {
         if st.dashed.is_some() {
             c.gamma_multiply(0.6)
@@ -688,7 +742,7 @@ fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Leg
     let light = st
         .color
         .map(|c| (Color32::from_rgb(c.r(), c.g(), c.b()), c.a() as f32 / 255.0));
-    let mut top = if st.fn_layer { pal.fn_top } else { pal.top };
+    let mut top = pal.top;
     let mut skirt = pal.skirt;
     if let Some((c, k)) = light {
         top = lerp(top, c, 0.10 * k);
@@ -801,6 +855,7 @@ fn draw_cap(p: &egui::Painter, geo: &Geo, kind: Kind, st: CapStyle, legend: &Leg
 
     // Legends sit on the face; a two-line legend aligns to the top part.
     let face = geo.face_top;
+    draw_icon(p, face, st.icon, fade(st.text), s);
     let lx = face.left() + 6.0 * s;
     let max_w = face.width() - 10.0 * s;
     let text = fade(st.text);

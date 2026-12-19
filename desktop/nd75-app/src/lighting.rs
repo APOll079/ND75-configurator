@@ -466,7 +466,6 @@ impl LightingTab {
             selected: None,
             overrides: &empty,
             built_in: &empty,
-            fn_layer: false,
             colors: colors.as_ref(),
             clickable: per_key,
             swappable: None,
