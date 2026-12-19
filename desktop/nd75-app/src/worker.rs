@@ -720,4 +720,44 @@ mod tests {
         );
         assert!(matches!(r, Err(e) if e.contains("changed since your last read")));
     }
+
+    #[test]
+    fn v103_iso_keys_write_and_undo_in_the_old_numbering() {
+        let (c, sc, state) = FakeNd75::with_version(13);
+        let mut d = Nd75Device::new(c, Some(sc));
+        d.firmware_version().unwrap();
+        let before = d.read_keymap_raw(Layer::Base).unwrap();
+        let w = write(
+            &mut d,
+            Layer::Base,
+            &before,
+            Change::Slots(vec![(108, [2, 0, 0x1d, 0]), (107, [2, 0, 0x1b, 0])]),
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(changed_slots(&before, &w.after), vec![107, 108]);
+        assert_eq!(
+            read_slot_bytes(&state.lock().unwrap().base, 111),
+            [2, 0, 0x1d, 0]
+        );
+        assert_eq!(
+            read_slot_bytes(&state.lock().unwrap().base, 110),
+            [2, 0, 0x1b, 0]
+        );
+        let w2 = write(
+            &mut d,
+            Layer::Base,
+            &w.after,
+            Change::Restore(w.before),
+            &|_| {},
+        )
+        .unwrap();
+        assert!(changed_slots(&before, &w2.after).is_empty());
+        assert_eq!(state.lock().unwrap().base[6], {
+            let mut b = nd75_protocol::fake::default_base_layer();
+            nd75_protocol::keymap::swap_iso_keys(&mut b);
+            b[6]
+        });
+        assert!(state.lock().unwrap().violations.is_empty());
+    }
 }

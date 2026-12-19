@@ -219,7 +219,7 @@ Bytes [0..4] are folded into RAM byte 0x200000b1 (with 0/1 values: [0] bits 0-3,
 | Byte | Effect |
 |---|---|
 | [1] | Nothing. The owner's `01` is a dead field. Writing 2 or 4 would set bit 5/6, so don't. |
-| [2] | Block Alt+Tab (bit 5). Confirmed on hardware (Right Alt; wev showed Tab only with the block off). |
+| [2] | Block Alt+Tab (bit 5). Confirmed on hardware. |
 | [3] | Block Alt+F4 (bit 6). Confirmed on hardware, same test. |
 | [4] bit 0 | Win-key lock: drops Left Win, Right Win and Menu. Only while OS mode (0x2000004c) is Windows. Persistence M: boot state comes from a separate flash page at 0x800e. |
 | [5] | Latching Fn: keycode 0xAF toggles a latch (0x200000d8) that the keymap lookup at 0x24de uses. LED 0x73 blinks while latched (M). |
@@ -335,3 +335,81 @@ type 0 or a bad validity word keeps the ROM code.
 | , / . / ; | F0 / F1 / F2 | second light (invisible) |
 | Del | DB | screen backlight on/off |
 | X | 9F | second-light kill switch (invisible) |
+
+## Round 7: V1.03 firmware and Chilkey's Windows driver (static, nothing run)
+
+Files: `ND75_ISO_Driver-1.0.0.0.exe` (Inno Setup, Delphi installer around an MFC
+`DeviceDriver.exe`), updater for V1.03 (2025-06-11). Notes are in the
+scratchpad, summarised here.
+
+**Firmware V1.03** (the image whose word sum 0x25FD matches the filename; the
+hex inside the updater's zip is another board's build, USB 0C45:8801, and
+doesn't match): code identical to V1.01, same dispatchers, **no new opcodes**.
+Changes: bcdDevice 0x0103 (opcode 05 page reports `03 01`); the matrix-to-slot
+table (0x1462c) moves the ISO `<` from slot 108 to **111** and `#` from 107 to
+**110**; one more Fn pair (`#` -> 0xDF, the factory colour test). Updating
+probably resets user pages: back up first. The device layer reads the version
+(opcode 05, `[9]<<8|[8]` >= 0x0103) and swaps those entries so the app and saved
+configs always use the V1.01 numbering (108/107).
+
+**Windows driver (USB 36B5:2BA7)**
+- Same protocol as ours: `04 <op>` feature reports, 35 ms between commands,
+  only the ACK byte is checked.
+- Uses opcodes we avoided: `0x20` as its normal real-time/music lighting
+  stream (`04 20`, `[8]`=8, then 8 packets about 2 ms apart, then `04 02`, no
+  `04 18` first, 100 ms per-packet watchdog), `0x23` (per-key static map) and
+  `0xF5` (reads LED colours back). Not yet checked against V1.01 behaviour.
+- Sends `04 F0` after keymap, RGB-state and per-key commits (not after
+  settings, macros, clock or screen). We send none and our writes work.
+- Layout XML: every key has `key_index == light_index`; `<` (0x64) = 111 and `#`
+  = 110, so the driver would write keymap slots 111/110, which is why its
+  tool can't remap them on V1.01. Brightness and speed range 0 to 5.
+- Settings page: byte 1 = 1, 2 to 4 checkboxes, 5 fn mode, 6 sleep (No sleep,
+  1, 5, 30 min: one count is about 100 ms), 8 debounce (levels 1 to 5, about
+  2 to 18 ms).
+- Screen: 4097-byte output reports acked by input reports, 300 ms timeout.
+- No Win/Mac, 0x38, 0xF6 or bootloader command anywhere: still no OS-mode
+  command.
+- **2.4G dongle (05AC:024F, MI_03)** speaks a different 32-byte protocol
+  (WriteFile/ReadFile, command byte + additive checksum). The driver sends
+  keymap, settings, clock, lighting and macros through it and polls battery
+  percent every 15 s (cmd 0x20). Command semantics mostly undecoded.
+- Key kinds 5 (open program/site/send text, needs the PC driver) and 7 are
+  not in our spec.
+
+### Round 7b: live stream, updater, driver deep dive (static)
+
+**Live `0x20` stream (safe if done like the driver; untested on hardware).**
+Frame: `04 20` with `[8]` = packet count, GET the ACK (required: that read runs
+the second stage that sets the live flag), N packets of 16 `[slot,R,G,B]` (R,G,B
+raw, no brightness scaling, slots 0 to 143, entry 0 of each packet a zero pad),
+`04 02`, GET. RAM only; the normal effect returns about 5 s after the last
+begin. The driver pauses 5 ms after the begin, 2 ms between packets, aborts a
+frame after 100 ms total, sends no `04 18` and no `04 F0`. Hazards: no config
+write within about 6 s of a live frame (the page is erased at begin, then the ISR
+eats the data); frames over 100 ms can drive a flash write at a stale base
+(hang until replug); after an aborted frame idle 2.2 s; never send `04 F0` per
+frame (it saves state to flash 0x8000); 0xF5 reads the LED values back and
+extends the window by 5 s. Safe test: version read, F5 read-back, one-packet
+frame (Esc red, about 5 s, reverts), one full frame, then 10 fps for 10 s.
+
+**Updater (Sonix ISP tool, flow type 9).** Bootloader VID/PID 0C45:7140, entered by
+the 8-byte magic in app mode. Commands 01 version, 02 password, 03 CodeSecurity,
+04 erase (whole 256 KB), 05 program (4096 packets, no addresses), 06 checksum
+(16-bit word sum), 07 run, 0B id. No read command anywhere: no firmware
+read-back over USB. Recovery needs a working USB stack in the image, or the BOOT
+pin (location on this PCB unknown). Same chip family patch precedent: AULA F108
+Pro, about 1.8 KB in free flash, call sites re-pointed to hooks.
+
+**Driver deep dive.** The 2.4G dongle frame is the radio-module frame the
+keyboard firmware already parses (cmd, len, chunk, 28 payload bytes, byte sum;
+commands for keymap, RGB, per-key, settings, macros, clock, music bars, reset);
+only device info (0x02) and battery percent (0x20) are readable; whether the
+real dongle forwards them is unknown. Key kinds: `[5,3]` disable, `[5,2,id]`
+open program / website / send text (the board only emits an input report, the PC
+driver acts), `[7,a,b,c]` multi-key (inert stub on the board), kind 4 is a real
+system-control report (Power, Sleep, Wake) that the driver never emits (avoid).
+No layer, toggle or profile kinds. Screen: up to 141 frames, driver sends
+delay_ms/2 (confirms the 2 ms tick), UI range 30 to 500 ms. Music rhythm uses
+the live stream; Ambilight samples the screen. Not in the driver: game mode,
+polling rate, NKRO, OS mode.

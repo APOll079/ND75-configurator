@@ -13,6 +13,21 @@ pub type Layer9 = [Packet; 9];
 
 const KEYS_PER_PACKET: usize = PACKET_SIZE / KEY_ENTRY_SIZE;
 
+/// Exchange the entries of the ISO `<` and `#` keys between the V1.01
+/// numbering (slots 108 and 107) and V1.03's (111 and 110). It swaps, so
+/// applying it twice gives the original, and the other slots are untouched.
+pub fn swap_iso_keys(l: &mut Layer9) {
+    for (a, b) in [(108usize, 111usize), (107, 110)] {
+        let (pa, oa) = (a / KEYS_PER_PACKET, (a % KEYS_PER_PACKET) * KEY_ENTRY_SIZE);
+        let (pb, ob) = (b / KEYS_PER_PACKET, (b % KEYS_PER_PACKET) * KEY_ENTRY_SIZE);
+        for i in 0..KEY_ENTRY_SIZE {
+            let t = l[pa][oa + i];
+            l[pa][oa + i] = l[pb][ob + i];
+            l[pb][ob + i] = t;
+        }
+    }
+}
+
 /// Wire bytes for one binding, e.g. Ctrl+C -> [2, 1, 6, 0].
 pub fn encode_binding(b: &KeyBinding) -> [u8; 4] {
     if b.page != KeyPage::Macro && b.usage_low == 0 && b.usage_high == 0 && b.modifiers == 0 {
@@ -130,6 +145,18 @@ pub fn read_slot_bytes(packets: &Layer9, slot: usize) -> [u8; 4] {
         packets[p][o + 2],
         packets[p][o + 3],
     ]
+}
+
+/// A freshly erased board (after a firmware update) answers a keymap read
+/// with all zeros, terminator included: every key then uses the firmware
+/// default. Give such a layer its `AA 55` terminator so it can be patched and
+/// written like any other. A layer with any content is left alone.
+pub fn complete_blank_layer(l: &mut Layer9) {
+    if l.iter().all(|p| p.iter().all(|b| *b == 0)) {
+        let last = &mut l[KEYMAP_PACKET_COUNT - 1];
+        last[PACKET_SIZE - 2] = 0xaa;
+        last[PACKET_SIZE - 1] = 0x55;
+    }
 }
 
 /// Empty when the layer looks sane enough to patch and write back.

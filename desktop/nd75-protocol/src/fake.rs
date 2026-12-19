@@ -195,10 +195,18 @@ pub fn default_fn_layer() -> Layer9 {
 }
 
 impl FakeState {
-    fn new() -> Self {
+    /// `version` 13 and up behaves like firmware V1.03: the ISO `<` and `#`
+    /// keys live in slots 111 and 110.
+    fn with_version(version: u8) -> Self {
+        let mut base = default_base_layer();
+        let mut fn_layer = default_fn_layer();
+        if version >= 13 {
+            crate::keymap::swap_iso_keys(&mut base);
+            crate::keymap::swap_iso_keys(&mut fn_layer);
+        }
         Self {
-            base: default_base_layer(),
-            fn_layer: default_fn_layer(),
+            base,
+            fn_layer,
             ops: Vec::new(),
             writes: 0,
             writes_base: 0,
@@ -208,7 +216,7 @@ impl FakeState {
             uploads: 0,
             macros: Vec::new(),
             screen_chunks: Vec::new(),
-            version: 12,
+            version,
             battery: 4,
             settings: factory_settings_page(),
             settings_writes: 0,
@@ -460,7 +468,20 @@ impl FakeNd75 {
         Box<dyn Transport>,
         Arc<Mutex<FakeState>>,
     ) {
-        let state = Arc::new(Mutex::new(FakeState::new()));
+        Self::with_version(12)
+    }
+
+    /// A pretend keyboard with this firmware version (12 = V1.02-like old slots,
+    /// 13 = V1.03 slots).
+    #[allow(clippy::type_complexity)]
+    pub fn with_version(
+        version: u8,
+    ) -> (
+        Box<dyn Transport>,
+        Box<dyn Transport>,
+        Arc<Mutex<FakeState>>,
+    ) {
+        let state = Arc::new(Mutex::new(FakeState::with_version(version)));
         (
             Box::new(FakeControl(state.clone())),
             Box::new(FakeScreen(state.clone())),

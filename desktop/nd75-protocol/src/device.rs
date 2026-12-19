@@ -43,6 +43,10 @@ pub struct Nd75Device {
     /// taking data packets and would store the next command as page data,
     /// so wait out its ~2 s timeout before the next begin.
     quiet: bool,
+    /// Firmware V1.03 and later keep the ISO `<` and `#` keys in keymap
+    /// slots 111 and 110 instead of 108 and 107. Layers are exchanged in the
+    /// V1.01 numbering, so saved configs and the UI work on both.
+    iso_keys_moved: bool,
 }
 
 impl Nd75Device {
@@ -52,6 +56,7 @@ impl Nd75Device {
             screen,
             open: false,
             quiet: false,
+            iso_keys_moved: false,
         }
     }
     /// Send END if a failed command left a transaction open. No-op otherwise.
@@ -81,6 +86,9 @@ impl Nd75Device {
         ms(STEP_MS * 2);
         let payload = self.control.receive_feature()?;
         let version = format!("V{}", u32::from(payload[9]) * 10 + u32::from(payload[8]));
+        // bcdDevice 0x0100 on V1.01, 0x0103 on V1.03 (static analysis; 0x0101
+        // and 0x0102 were never seen and count as the old layout).
+        self.iso_keys_moved = u16::from_le_bytes([payload[8], payload[9]]) >= 0x0103;
         self.end_transaction()?;
         Ok(FirmwareInfo {
             version,
@@ -244,7 +252,12 @@ impl Nd75Device {
     }
 
     pub fn read_keymap_raw(&mut self, layer: Layer) -> Result<Layer9> {
-        self.read_pages(read_keymap_op(layer), "the keymap read")
+        let mut l = self.read_pages(read_keymap_op(layer), "the keymap read")?;
+        if self.iso_keys_moved {
+            crate::keymap::swap_iso_keys(&mut l);
+        }
+        crate::keymap::complete_blank_layer(&mut l);
+        Ok(l)
     }
 
     /// 9-packet read: `04 18`, `04 <op>` `[8]=9`, ACK, 9 packets, `04 02`.
@@ -287,7 +300,11 @@ impl Nd75Device {
 
     /// Sends the 9 packets exactly as given (END has `[8]=1`).
     pub fn write_keymap_raw(&mut self, layer: Layer, packets: &Layer9) -> Result<()> {
-        self.write_pages(write_keymap_op(layer), packets, "the keymap write")
+        let mut p = *packets;
+        if self.iso_keys_moved {
+            crate::keymap::swap_iso_keys(&mut p);
+        }
+        self.write_pages(write_keymap_op(layer), &p, "the keymap write")
     }
 
     /// A failed attempt leaves a half-written page, which the keyboard treats

@@ -7,6 +7,8 @@ use nd75_protocol::packet::to_hex;
 /// (opcode, packet count, name). Counts come from the firmware.
 const READS: &[(u8, u8, &str)] = &[
     (0x05, 2, "device info"),
+    (0x10, 9, "base keymap (raw, wire numbering)"),
+    (0x26, 9, "Fn keymap (raw, wire numbering)"),
     (0x12, 1, "lighting"),
     (0x14, 48, "macros"),
     (0x16, 1, "unknown 0x16"),

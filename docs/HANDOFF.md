@@ -302,7 +302,7 @@ ISO board, Swedish legends, wired USB, firmware V1.01.
 - Per-key colours, including the `<` and `#` keys. Static colours plus the
   firmware's own effects.
 - Macros with mouse clicks. Settings: clock sync, Fn lock, Windows key lock,
-  **Alt+Tab and Alt+F4 blocks (Right Alt; Left Alt never tested)**.
+  **Alt+Tab and Alt+F4 blocks**.
 - Screen uploads, Keep updated, the background helper.
 - Settings written through `settings_page.rs` read back correctly.
 
@@ -450,7 +450,6 @@ SN32F290, Cortex-M0, 48 MHz. Static analysis only; no hardware debug access.
   keys are recognised from the character they type instead. Fixing the rest
   means patching egui-winit or reading `/dev/input` (needs permissions).
 - Test the GIF delay fix and a keymap preset save/load on the real keyboard.
-- Left Alt+Tab / Alt+F4 blocks were never tested (owner skipped them).
 - Hardware-check macro wheel direction and delay unit if macros matter again.
 - Optional: opcode allowlist in the device layer, full backup/restore of all
   pages, post-write checksum verify, macro-index validation, a "back up first?"

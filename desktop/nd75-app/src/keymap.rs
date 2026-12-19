@@ -1858,4 +1858,17 @@ mod tests {
             assert!(reset_patches(&layout(v), &default_base_layer()).is_empty());
         }
     }
+
+    #[test]
+    fn v103_stock_iso_layer_needs_no_reset() {
+        use nd75_protocol::{fake::FakeNd75, Layer, Nd75Device};
+        let (c, sc, _st) = FakeNd75::with_version(13);
+        let mut d = Nd75Device::new(c, Some(sc));
+        d.firmware_version().unwrap();
+        let raw = d.read_keymap_raw(Layer::Base).unwrap();
+        assert!(reset_patches(&layout(Variant::Iso), &raw).is_empty());
+        let moved = patch_slot(&raw, 108, [2, 0, 0x1d, 0]);
+        let p = reset_patches(&layout(Variant::Iso), &moved);
+        assert_eq!(p.iter().map(|c| c.0).collect::<Vec<_>>(), vec![108]);
+    }
 }
