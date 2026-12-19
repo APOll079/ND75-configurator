@@ -133,10 +133,7 @@ fn hex(n: u8) -> String {
 }
 
 pub fn is_unbound(b: &KeyBinding) -> bool {
-    !matches!(b.page, KeyPage::Macro | KeyPage::Disabled)
-        && b.usage_low == 0
-        && b.usage_high == 0
-        && b.modifiers == 0
+    b.page != KeyPage::Macro && b.usage_low == 0 && b.usage_high == 0 && b.modifiers == 0
 }
 
 /// Short readable label, e.g. "Ö", "Ctrl+C", "F13", "Volume up".
@@ -183,7 +180,6 @@ pub fn binding_label(b: &KeyBinding, set: LegendSet) -> String {
             None => format!("Mouse {}", hex(b.usage_low)),
         },
         KeyPage::Macro => format!("Macro {}", b.usage_low as u16 + 1),
-        KeyPage::Disabled => "Disabled".into(),
     }
 }
 
@@ -193,7 +189,6 @@ pub fn binding_raw(b: &KeyBinding) -> String {
         KeyPage::Keyboard => "keyboard",
         KeyPage::Mouse => "mouse",
         KeyPage::Macro => "macro",
-        KeyPage::Disabled => "disabled",
         _ => "consumer",
     };
     let mod_ = if b.modifiers != 0 {
@@ -203,7 +198,6 @@ pub fn binding_raw(b: &KeyBinding) -> String {
     };
     match b.page {
         KeyPage::Keyboard | KeyPage::Mouse => format!("{page} {}{mod_}", hex(b.usage_low)),
-        KeyPage::Disabled => "disabled".into(),
         KeyPage::Macro => format!(
             "macro {} mode {} count {}",
             b.usage_low, b.usage_high, b.modifiers

@@ -204,17 +204,3 @@ fn scroll_and_macro_bindings_round_trip() {
     assert_eq!((up.page, up.usage_high), (KeyPage::Mouse, MOUSE_WHEEL));
     assert_eq!(decode_binding([6, 0, 0, 0]).page, KeyPage::Macro);
 }
-
-#[test]
-fn disabled_key_round_trips_as_kind_5_3() {
-    let b = KeyBinding {
-        page: KeyPage::Disabled,
-        usage_low: 0,
-        usage_high: 0,
-        modifiers: 0,
-    };
-    assert_eq!(encode_binding(&b), [5, 3, 0, 0]);
-    assert_eq!(decode_binding([5, 3, 0, 0]), b);
-    // Other kind-5 bytes stay unknown, not disabled.
-    assert_eq!(decode_binding([5, 2, 7, 0]), KeyBinding::unbound());
-}
