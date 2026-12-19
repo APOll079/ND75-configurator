@@ -1,6 +1,7 @@
 //! Screen tab. Port of `ScreenView.tsx`: pick what the keyboard's small
 //! screen shows (text, weather, a picture or a widget), preview it, and send it
 //! only when asked.
+mod editor;
 mod info;
 mod live;
 mod picture;
@@ -70,15 +71,17 @@ enum Mode {
     Text,
     Weather,
     Picture,
+    Draw,
     Calendar,
     Mail,
 }
 
 /// Everything that can be shown, in the order of "What to show".
-const MODES: [Mode; 5] = [
+const MODES: [Mode; 6] = [
     Mode::Text,
     Mode::Weather,
     Mode::Picture,
+    Mode::Draw,
     Mode::Calendar,
     Mode::Mail,
 ];
@@ -89,6 +92,7 @@ impl Mode {
             Mode::Text => "Text",
             Mode::Weather => "Weather",
             Mode::Picture => "Image or GIF",
+            Mode::Draw => "Draw",
             Mode::Calendar => "Next event",
             Mode::Mail => "Unread mail",
         }
@@ -100,19 +104,23 @@ impl Mode {
             Mode::Weather => JobMode::Weather,
             Mode::Calendar => JobMode::Calendar,
             Mode::Mail => JobMode::Mail,
-            Mode::Text | Mode::Picture => return None,
+            Mode::Text | Mode::Picture | Mode::Draw => return None,
         })
     }
 
     /// Modes drawn from local data that changes by itself.
     fn is_live(self) -> bool {
-        !matches!(self, Mode::Text | Mode::Weather | Mode::Picture)
+        !matches!(
+            self,
+            Mode::Text | Mode::Weather | Mode::Picture | Mode::Draw
+        )
     }
 
     fn id(self) -> &'static str {
         match self.job_mode() {
             Some(j) => j.id(),
             None if self == Mode::Text => "text",
+            None if self == Mode::Draw => "draw",
             None => "picture",
         }
     }
@@ -386,6 +394,7 @@ pub struct ScreenTab {
     preset_name: String,
 
     picture: Option<Picture>,
+    draw: editor::Editor,
     /// An edit to put on the picture being loaded.
     pending_edit: Option<picture::Edit>,
     pending_name: Option<String>,
@@ -453,6 +462,7 @@ impl ScreenTab {
             live: Live::new(),
             live_at: Instant::now(),
             picture: None,
+            draw: editor::Editor::new(&dir),
             pending_edit: None,
             pending_name: None,
             push_after_picture: false,
@@ -558,6 +568,7 @@ impl ScreenTab {
 
     /// Everything chosen on this tab, as text for the app's storage.
     pub fn settings_json(&self) -> String {
+        self.draw.save_draft();
         let job = Job {
             location: self.location.clone(),
             page: self.page,
@@ -616,7 +627,9 @@ impl ScreenTab {
     }
 
     fn animated(&self) -> bool {
-        !self.use_custom && self.theme().animate.is_some() && self.mode != Mode::Picture
+        !self.use_custom
+            && self.theme().animate.is_some()
+            && !matches!(self.mode, Mode::Picture | Mode::Draw)
     }
 
     /// The colours to draw with now.
@@ -715,7 +728,7 @@ impl ScreenTab {
                 };
                 widgets::render_weather(view, c, self.page)
             }
-            Mode::Picture => return None,
+            Mode::Picture | Mode::Draw => return None,
             m => {
                 let job = self.job_for(m.job_mode()?);
                 self.live.render(&job, c)?
@@ -1062,12 +1075,26 @@ impl ScreenTab {
         });
     }
 
+    /// Send every frame of the drawing. Not filed in the history: it would
+    /// only ever send the current draft again.
+    fn push_draw(&mut self, send: &dyn Fn(Cmd)) {
+        let (rgb565, frame_delays) = self.draw.doc.upload_data();
+        self.pending_history = None;
+        self.sending = Some((0, 0));
+        self.status = Status::None;
+        send(Cmd::Upload {
+            rgb565,
+            frame_delays,
+        });
+    }
+
     /// "Show on keyboard" for the current mode.
     fn show_on_keyboard(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
         // Showing something once replaces what was being kept up to date.
         self.keeping = None;
         match self.mode {
             Mode::Picture => self.push_picture(send),
+            Mode::Draw => self.push_draw(send),
             Mode::Weather => {
                 self.start_weather(ctx, true);
                 if self.weather_busy {
@@ -1085,6 +1112,7 @@ impl ScreenTab {
     /// Called every frame, on every tab. The updates themselves run on the
     /// USB thread, so they carry on when the window isn't being drawn.
     pub fn tick(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
+        self.draw.tick();
         self.poll(ctx, send);
         let want = self.background_job();
         if want != self.kept {
@@ -1158,7 +1186,7 @@ impl ScreenTab {
 
     fn advance_animation(&mut self, ctx: &Context) {
         let now = Instant::now();
-        if self.mode != Mode::Picture {
+        if !matches!(self.mode, Mode::Picture | Mode::Draw) {
             // Also drives the animated swatches in the colour picker.
             if now.duration_since(self.last_phase) >= Duration::from_millis(50) {
                 self.phase = (self.phase + 0.012) % 1.0;
@@ -1213,6 +1241,7 @@ impl ScreenTab {
                 let i = self.frame;
                 self.picture.as_mut().map(|p| p.frame(i).to_vec())
             }
+            Mode::Draw => Some(self.draw.current().to_vec()),
             _ => self.render().map(|c| c.rgba),
         };
         let rgba = rgba.unwrap_or_else(|| [0u8, 0, 0, 255].repeat(SCREEN_WIDTH * SCREEN_HEIGHT));
@@ -1321,10 +1350,15 @@ impl ScreenTab {
             Mode::Text => self.text_section(ui),
             Mode::Weather => self.weather_section(ui, ctx),
             Mode::Picture => self.picture_section(ui, ctx),
+            Mode::Draw => {
+                if self.draw.section(ui, ctx) {
+                    self.dirty = true;
+                }
+            }
             Mode::Calendar => self.path_section(ui, "Calendar", "Path to an .ics file", true),
             Mode::Mail => self.path_section(ui, "Mail", "Path to a Maildir, e.g. ~/Mail", false),
         }
-        if self.mode != Mode::Picture {
+        if !matches!(self.mode, Mode::Picture | Mode::Draw) {
             self.colours_section(ui);
         }
         self.history_section(ui, ctx);
@@ -1752,6 +1786,7 @@ impl ScreenTab {
     fn send_section(&mut self, ui: &mut Ui, ctx: &Context, send: &dyn Fn(Cmd)) {
         let can = match self.mode {
             Mode::Picture => self.picture.is_some(),
+            Mode::Draw => true,
             Mode::Weather => !self.location.trim().is_empty(),
             Mode::Calendar => !self.x.calendar.trim().is_empty(),
             Mode::Mail => !self.x.mail.trim().is_empty(),
