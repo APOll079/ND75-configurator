@@ -489,6 +489,24 @@ impl KeymapTab {
         }
     }
 
+    /// Put one base-layer key back to stock (same confirm and write as Reset).
+    fn start_reset_key(&mut self, k: &nd75_data::layout::PhysicalKey) {
+        let ReadState::Ok(r) = &self.read else {
+            return;
+        };
+        let old = read_slot_bytes(&r.raw_base, k.slot);
+        let new = default_bytes(&k.default_base);
+        if old == new || old == [0; 4] {
+            return;
+        }
+        self.config_note = None;
+        self.picker = None;
+        self.write = WriteStatus::Idle;
+        self.pending = Some(Pending::Reset {
+            patches: vec![(k.slot, old, new)],
+        });
+    }
+
     fn start_reset(&mut self, layout: &LayoutDef) {
         let ReadState::Ok(r) = &self.read else {
             return;
@@ -1032,6 +1050,7 @@ impl KeymapTab {
         let mut close = false;
         let mut change = false;
         let mut open_run = false;
+        let mut reset_key = false;
         let mut run_do = Do::Nothing;
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width().min(760.0));
@@ -1126,9 +1145,17 @@ impl KeymapTab {
                 None => {
                     let label =
                         format!("Change on {} layer", layer_name(self.layer).to_lowercase());
+                    let off_stock = self.layer == Layer::Base
+                        && read.is_some_and(|r| {
+                            let now = read_slot_bytes(&r.raw_base, k.slot);
+                            now != [0; 4] && now != default_bytes(&k.default_base)
+                        });
                     ui.horizontal(|ui| {
                         if theme::primary(ui, &label, true).clicked() {
                             change = true;
+                        }
+                        if off_stock && theme::secondary(ui, "Reset to stock", true).clicked() {
+                            reset_key = true;
                         }
                         if theme::secondary(ui, "Run on this PC", true).clicked() {
                             open_run = true;
@@ -1157,6 +1184,10 @@ impl KeymapTab {
         if change {
             self.run = None;
             self.open_picker(k.slot);
+        }
+        if reset_key {
+            self.run = None;
+            self.start_reset_key(k);
         }
     }
 
@@ -1505,9 +1536,10 @@ impl KeymapTab {
             .frame(theme::card_frame().inner_margin(egui::Margin::same(26)))
             .show(ctx, |ui| {
                 ui.set_width(520.0);
-                let title = match p {
+                let title = match &p {
                     Pending::Change { .. } => "Change this key?",
                     Pending::Undo { .. } => "Undo the last change?",
+                    Pending::Reset { patches } if patches.len() == 1 => "Reset this key?",
                     Pending::Reset { .. } => "Reset the base layer?",
                     Pending::Swap { .. } => "Swap these keys?",
                     Pending::Load { official: true, .. } => "Import this profile?",

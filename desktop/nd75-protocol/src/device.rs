@@ -52,6 +52,8 @@ pub struct Nd75Device {
     live_on: bool,
     /// Frames sent since the stream started (for the error message).
     live_count: u32,
+    /// The last live frame failed because the keyboard refused the begin.
+    live_refused: bool,
     live_trace: Vec<String>,
 }
 
@@ -66,6 +68,7 @@ impl Nd75Device {
             last_live: None,
             live_on: false,
             live_count: 0,
+            live_refused: false,
             live_trace: Vec::new(),
         }
     }
@@ -550,6 +553,7 @@ impl Nd75Device {
         self.live_on = true;
         let began = Instant::now();
         self.live_trace.clear();
+        self.live_refused = false;
         let sent = (|| {
             self.control
                 .send_feature(&command_packet_param(OP_LIVE, packets.len() as u8))?;
@@ -561,6 +565,7 @@ impl Nd75Device {
             ));
             if !is_ack(&reply) {
                 let n = reply.len().min(8);
+                self.live_refused = true;
                 return Err(Error::Unexpected(format!(
                     "no acknowledge for the live frame {} (reply {})",
                     self.live_count,
@@ -587,6 +592,12 @@ impl Nd75Device {
             self.live_on = false;
         }
         sent.map(|_| true)
+    }
+
+    /// True when the last live frame failed only because the keyboard refused
+    /// the begin: nothing was started, so the next frame may simply try again.
+    pub fn live_refused(&self) -> bool {
+        self.live_refused
     }
 
     /// What the keyboard answered during the last live frame (for diagnosis).

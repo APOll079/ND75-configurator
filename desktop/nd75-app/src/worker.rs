@@ -99,6 +99,9 @@ pub enum Cmd {
 
 /// Live lighting is off until the owner switches it on in the UI.
 static LIVE_ARMED: AtomicBool = AtomicBool::new(false);
+/// Refused live frames in a row. One is skipped; this many stop the stream.
+static LIVE_REFUSALS: AtomicUsize = AtomicUsize::new(0);
+const MAX_LIVE_REFUSALS: usize = 3;
 
 pub fn set_live_armed(on: bool) {
     LIVE_ARMED.store(on, Ordering::SeqCst);
@@ -422,15 +425,24 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                     return;
                 }
                 if let Some(d) = dev.as_mut() {
-                    if let Err(e) = d.live_frame(&f) {
-                        d.live_stop();
-                        // Stop sending: the keyboard needs about 2 s of quiet
-                        // after a failed frame, and nothing retries by itself.
-                        set_live_armed(false);
-                        emit(Event::Done {
-                            what: "live",
-                            result: Err(e.to_string()),
-                        });
+                    match d.live_frame(&f) {
+                        Ok(_) => LIVE_REFUSALS.store(0, Ordering::SeqCst),
+                        // A refused begin started nothing: skip that frame and
+                        // carry on, unless it keeps happening.
+                        Err(_)
+                            if d.live_refused()
+                                && LIVE_REFUSALS.fetch_add(1, Ordering::SeqCst) + 1
+                                    < MAX_LIVE_REFUSALS => {}
+                        Err(e) => {
+                            d.live_stop();
+                            // Stop sending: the keyboard needs about 2 s of quiet
+                            // after a failed frame, and nothing retries by itself.
+                            set_live_armed(false);
+                            emit(Event::Done {
+                                what: "live",
+                                result: Err(e.to_string()),
+                            });
+                        }
                     }
                 }
             }
