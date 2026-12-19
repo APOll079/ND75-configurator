@@ -511,3 +511,22 @@ sends `04 18`, `04 13` (+ data packet), `04 02`, `04 F0`. So dongle `0x05` is
 the twin of USB `0x13`. `probe_dongle -- rgb MODE R G B BRIGHT SPEED` sends
 it twice (brightness changed, then the given values). Result: see below once
 run.
+
+### Round 9d: other dongle write frames (partly decoded, nothing sent)
+
+Frames the driver builds before `0x44f4d0` (first bytes = command, length;
+chunk is byte 2). "Twin" is by data shape and the `AA 55` word, M only:
+
+| Dongle cmd/len | Driver function | Looks like |
+|---|---|---|
+| `05` / `01` | `0x434900` (mode 2) | lighting state, twin of USB `0x13` (accepted on the owner's dongle, effect unconfirmed) |
+| `05` / `10` | `0x42b1c0`, `0x44bd70` | lighting state again, 16-byte form; `0x44bd70` sets `0x80` (per-key mode) in data byte 0 and brightness at data byte 9 |
+| `09` / `1c` | `0x42e030` | chunked big write, 28 data bytes per chunk, chunk index in byte 2: probably the keymap |
+| `14` / n | `0x44bf90` | chunked write, chunk index to 0x15 and 0x07: probably macros |
+| `7f` / `03` | `0x4237d0` | screen image upload |
+| `0f`, `1f` | `0x4350f0`, `0x4345e9` | resets (never send) |
+
+The dongle has no read command for any of these (only `02` and `20`), so a
+keymap or macro written through it can only be checked over USB afterwards.
+Writing them was not attempted: the layout of the chunks (count, order, any
+begin/end frame) is not decoded, and a bad keymap write has no read-back.
