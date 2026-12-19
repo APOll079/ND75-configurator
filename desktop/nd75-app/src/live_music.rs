@@ -168,9 +168,45 @@ pub enum ColourMode {
     /// One hue that cycles over time.
     SpectrumCycle,
     Solid,
+    /// The driver's fixed colour presets.
+    White,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Cyan,
+    Blue,
+    Purple,
 }
 
 impl ColourMode {
+    /// The fixed presets, as in the driver's list.
+    pub const FIXED: [ColourMode; 8] = [
+        ColourMode::White,
+        ColourMode::Red,
+        ColourMode::Orange,
+        ColourMode::Yellow,
+        ColourMode::Green,
+        ColourMode::Cyan,
+        ColourMode::Blue,
+        ColourMode::Purple,
+    ];
+
+    /// The colour of a fixed preset.
+    pub fn fixed(self) -> Option<[u8; 3]> {
+        Some(match self {
+            ColourMode::White => [255, 255, 255],
+            ColourMode::Red => [255, 0, 0],
+            ColourMode::Orange => [255, 128, 0],
+            ColourMode::Yellow => [255, 255, 0],
+            ColourMode::Green => [0, 255, 0],
+            ColourMode::Cyan => [0, 255, 255],
+            ColourMode::Blue => [0, 0, 255],
+            ColourMode::Purple => [160, 0, 255],
+            _ => return None,
+        })
+    }
+
     pub const ALL: [ColourMode; 6] = [
         ColourMode::GreenYellowRed,
         ColourMode::Rainbow,
@@ -187,6 +223,14 @@ impl ColourMode {
             ColourMode::Gradient => "Gradient",
             ColourMode::SpectrumCycle => "Spectrum Cycle",
             ColourMode::Solid => "Solid",
+            ColourMode::White => "White",
+            ColourMode::Red => "Red",
+            ColourMode::Orange => "Orange",
+            ColourMode::Yellow => "Yellow",
+            ColourMode::Green => "Green",
+            ColourMode::Cyan => "Cyan",
+            ColourMode::Blue => "Blue",
+            ColourMode::Purple => "Purple",
         }
     }
 }
@@ -200,6 +244,8 @@ pub struct RhythmParams {
     pub bg: Option<ColourMode>,
     pub bg_colour: [u8; 3],
     pub brightness: u8,
+    /// Background brightness 1..5, separate from the bars.
+    pub bg_brightness: u8,
 }
 
 impl Default for RhythmParams {
@@ -211,6 +257,7 @@ impl Default for RhythmParams {
             bg: None,
             bg_colour: [20, 40, 120],
             brightness: 5,
+            bg_brightness: 2,
         }
     }
 }
@@ -234,6 +281,7 @@ fn layer_colour(m: ColourMode, own: [u8; 3], other: [u8; 3], h: f32, x: f32, t: 
         ColourMode::Gradient => lerp(own, other, h),
         ColourMode::SpectrumCycle => hsv(t * 0.1),
         ColourMode::Solid => own,
+        fixed => fixed.fixed().unwrap_or(own),
     }
 }
 
@@ -256,7 +304,10 @@ pub fn rhythm_frame(p: &RhythmParams, sp: &Spectrum, keys: &[LiveKey], t: f32) -
             let c = if lit {
                 layer_colour(p.fg, p.fg_colour, p.bg_colour, h, k.x, t)
             } else if let Some(bg) = p.bg {
-                scale(layer_colour(bg, p.bg_colour, p.fg_colour, h, k.x, t), 0.3)
+                scale(
+                    layer_colour(bg, p.bg_colour, p.fg_colour, h, k.x, t),
+                    brightness_factor(p.bg_brightness),
+                )
             } else {
                 [0; 3]
             };
@@ -476,6 +527,28 @@ mod tests {
     }
 
     #[test]
+    fn fixed_presets_light_bars_and_background_brightness_is_separate() {
+        let sp = Spectrum {
+            amp: 0.5,
+            ..Default::default()
+        };
+        let mk = |bg_brightness| RhythmParams {
+            mode: RhythmMode::Amplitude,
+            fg: ColourMode::Orange,
+            bg: Some(ColourMode::Blue),
+            brightness: 5,
+            bg_brightness,
+            ..Default::default()
+        };
+        let f = rhythm_frame(&mk(5), &sp, &column(), 0.0);
+        assert_eq!(f[3].1, [255, 128, 0]);
+        assert_eq!(f[0].1, [0, 0, 255]);
+        let dim = rhythm_frame(&mk(1), &sp, &column(), 0.0);
+        assert_eq!(dim[0].1, [0, 0, 51]);
+        assert_eq!(dim[3].1, [255, 128, 0]);
+    }
+
+    #[test]
     fn spectrum_uses_the_column_band_and_background_fills_the_rest() {
         let p = RhythmParams {
             mode: RhythmMode::Spectrum,
@@ -501,7 +574,7 @@ mod tests {
         sp.bands[0] = 1.0;
         let f = rhythm_frame(&p, &sp, &keys, 0.0);
         assert_eq!(f[0].1, [255, 0, 0]);
-        assert_eq!(f[1].1, [0, 30, 0]);
+        assert_eq!(f[1].1, [0, 40, 0]);
     }
 
     #[test]

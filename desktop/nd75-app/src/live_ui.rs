@@ -121,6 +121,7 @@ impl LiveUi {
                     ui.add_space(8.0);
                     ui.label(RichText::new("Colour").color(MUTED));
                     colour_modes(ui, "live_fg", &mut r.fg);
+                    fixed_colours(ui, "live_fg_fixed", &mut r.fg);
                     if matches!(r.fg, ColourMode::Solid | ColourMode::Gradient) {
                         colour_row(ui, &mut r.fg_colour);
                     }
@@ -132,9 +133,13 @@ impl LiveUi {
                     }
                     if let Some(bg) = r.bg.as_mut() {
                         colour_modes(ui, "live_bg", bg);
+                        fixed_colours(ui, "live_bg_fixed", bg);
                         if matches!(bg, ColourMode::Solid | ColourMode::Gradient) {
                             colour_row(ui, &mut r.bg_colour);
                         }
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Background brightness").color(MUTED));
+                        steps(ui, "live_bg_brightness", &mut r.bg_brightness);
                     }
                 }
                 Source::Screen => {
@@ -165,6 +170,11 @@ impl LiveUi {
                 .request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
+}
+
+fn fixed_colours(ui: &mut Ui, id: &str, m: &mut ColourMode) {
+    let opts: Vec<_> = ColourMode::FIXED.iter().map(|c| (*c, c.name())).collect();
+    ui.push_id(id, |ui| theme::segmented(ui, "", m, &opts));
 }
 
 fn colour_modes(ui: &mut Ui, id: &str, m: &mut ColourMode) {
