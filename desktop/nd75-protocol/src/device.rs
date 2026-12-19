@@ -563,6 +563,21 @@ impl Nd75Device {
                 "begin reply {}",
                 crate::packet::to_hex(&reply[..reply.len().min(8)])
             ));
+            // The driver sends the begin once more at once when the status
+            // byte is 0xFF (busy), and drops the frame if that fails too.
+            let reply = if reply.get(3) == Some(&0xff) {
+                self.control
+                    .send_feature(&command_packet_param(OP_LIVE, packets.len() as u8))?;
+                ms(5);
+                let again = self.control.receive_feature()?;
+                self.live_trace.push(format!(
+                    "begin retry reply {}",
+                    crate::packet::to_hex(&again[..again.len().min(8)])
+                ));
+                again
+            } else {
+                reply
+            };
             if !is_ack(&reply) {
                 let n = reply.len().min(8);
                 self.live_refused = true;
@@ -588,7 +603,9 @@ impl Nd75Device {
             ));
             Ok(())
         })();
-        if sent.is_err() {
+        // A refused begin started nothing, so the stream stays on; the caller
+        // decides when to give up.
+        if sent.is_err() && !self.live_refused {
             self.live_on = false;
         }
         sent.map(|_| true)

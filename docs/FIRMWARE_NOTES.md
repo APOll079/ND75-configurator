@@ -413,3 +413,49 @@ No layer, toggle or profile kinds. Screen: up to 141 frames, driver sends
 delay_ms/2 (confirms the 2 ms tick), UI range 30 to 500 ms. Music rhythm uses
 the live stream; Ambilight samples the screen. Not in the driver: game mode,
 polling rate, NKRO, OS mode.
+
+### Round 8: Windows driver unpacked (static, nothing run)
+
+`ND75_ISO_Driver-1.0.0.0.exe` is Inno Setup 6.1 with one LZMA stream. Inno
+stores x86 files with call/jump targets made absolute; undo that before
+disassembling or every `call` lands mid-instruction. Contents: `DeviceDriver.exe`
+(MFC, 32-bit), `MUI` UI library DLL (`CustomLightMode`, `KeyboardCtrl`,
+`DrawMusicMode`, `UpdateSpectrumEffect`), the MFC and C++ runtime DLLs,
+`config.xml` (USB IDs 36B5:2BA7 and 0C45:8016, dongle 05AC:024F), language
+files, 120 or so PNGs. Profiles live in SQLite (`t_musiclayer_data`,
+`t_customlight_data`, `t_ledlayer_data`, `t_macro_data` and so on).
+
+**HID layer.** `hid.dll` is loaded at run time. One SetFeature wrapper (65-byte
+buffer, report id 0) and one GetFeature wrapper (`DeviceIoControl` 0xB0192).
+Single command (<= 0x41 bytes): `Sleep(5)`, SetFeature, `Sleep(5)`, GetFeature.
+Reply byte `[3]` (our `reply[3]`): `01` ok; **`FF` busy: the same packet is sent
+once more at once** and read again; anything else fails. Bulk data (> 0x41):
+per 64-byte packet SetFeature then `Sleep(2)`, whole frame aborted after 100 ms.
+A frame whose begin fails is dropped; the next tick starts clean. Nothing stops
+the stream on a refusal. Command-with-ACK sends read the ACK with up to 10
+retries and a configured delay (about 35 ms).
+
+**Live frame writers.** Two builders of `04 20`: `[8]` = 8 (0x200 bytes) or 3
+(0xC0 bytes, depends on a flag at object +0x7AC), entries `[slot,R,G,B]` with
+RGB scaled by brightness (x * b >> 8). Sequence: begin, bulk, `04 02`. A
+dispatcher picks the writer by mode (6 or 7) inside `timeBeginPeriod(1)`. The
+frame thread ticks every 30 ms (period 0x1E). It also polls the keyboard's
+input endpoint every 200 ms and reacts to `05 A6 FF 01` / `05 A6 FE 02`
+reports; we never read those.
+
+**Music.** WASAPI loopback, shared mode, flag 0x20000 (`AUDCLNT_STREAMFLAGS_LOOPBACK`),
+default device or a chosen one. Settings per layer: device, foreground mode,
+amplitude, background mode, background brightness. Colour modes in the UI:
+Green/Yellow/Red, Rainbow, Reverse Rainbow, Gradient, Spectrum Cycle, and fixed
+White, Red, Orange, Yellow, Green, Cyan, Blue, Purple, Off; plus Ambilight.
+
+**Ambilight.** GDI `StretchBlt` of the desktop to 480x270, then reduced to
+**18 x 6** cells.
+
+**UI strings** (en/zh, one file): 8 real-time effects (Static On, Starlight,
+Fluttering, Dynamic Breathing, Colorful Fountain, Rainbow Wave, Following
+Currents, Peak Revolving) and 17 "custom" ones (Gravitational Wave and so on,
+computed by the UI library per key). Key functions include Disable Key, Double
+Click, Open Program/Website/File, Send Text, Multi-Key. Key response levels
+1 to 5: wired about 2-3, 5-6, 8-9, 13-14, 17-18 ms. GIF: up to 141 frames,
+30 to 500 ms per frame.

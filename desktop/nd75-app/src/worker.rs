@@ -99,11 +99,27 @@ pub enum Cmd {
 
 /// Live lighting is off until the owner switches it on in the UI.
 static LIVE_ARMED: AtomicBool = AtomicBool::new(false);
-/// Refused live frames in a row. One is skipped; this many stop the stream.
-static LIVE_REFUSALS: AtomicUsize = AtomicUsize::new(0);
-const MAX_LIVE_REFUSALS: usize = 3;
+/// When a live frame was last accepted (or the stream started). Refused frames
+/// are dropped, as the driver does, until nothing got through for this long.
+static LIVE_PROGRESS: Mutex<Option<Instant>> = Mutex::new(None);
+const LIVE_GIVE_UP: Duration = Duration::from_secs(3);
+
+fn live_progress(now: Option<Instant>) {
+    if let Ok(mut g) = LIVE_PROGRESS.lock() {
+        *g = now;
+    }
+}
+
+fn live_stalled() -> bool {
+    LIVE_PROGRESS
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_none_or(|t| t.elapsed() > LIVE_GIVE_UP)
+}
 
 pub fn set_live_armed(on: bool) {
+    live_progress(on.then(Instant::now));
     LIVE_ARMED.store(on, Ordering::SeqCst);
 }
 
@@ -426,13 +442,11 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 }
                 if let Some(d) = dev.as_mut() {
                     match d.live_frame(&f) {
-                        Ok(_) => LIVE_REFUSALS.store(0, Ordering::SeqCst),
-                        // A refused begin started nothing: skip that frame and
-                        // carry on, unless it keeps happening.
-                        Err(_)
-                            if d.live_refused()
-                                && LIVE_REFUSALS.fetch_add(1, Ordering::SeqCst) + 1
-                                    < MAX_LIVE_REFUSALS => {}
+                        Ok(true) => live_progress(Some(Instant::now())),
+                        Ok(false) => {}
+                        // A refused begin started nothing: drop that frame and
+                        // carry on, like the driver, unless nothing gets through.
+                        Err(_) if d.live_refused() && !live_stalled() => {}
                         Err(e) => {
                             d.live_stop();
                             // Stop sending: the keyboard needs about 2 s of quiet
