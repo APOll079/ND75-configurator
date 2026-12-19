@@ -12,7 +12,10 @@ use std::sync::{Arc, Mutex};
 pub const SAMPLE_RATE: u32 = 44_100;
 /// Samples per analysis window.
 pub const WINDOW: usize = 1024;
-pub const BANDS: usize = 16;
+/// Frequency bands, log spaced like the driver's 64 bars.
+pub const BANDS: usize = 64;
+/// Bands one key column listens to (the loudest of them counts).
+const COLUMN_SPAN: usize = 4;
 const F_LOW: f32 = 50.0;
 const F_HIGH: f32 = 12_000.0;
 
@@ -295,8 +298,12 @@ pub fn rhythm_frame(p: &RhythmParams, sp: &Spectrum, keys: &[LiveKey], t: f32) -
             let level = match p.mode {
                 RhythmMode::Amplitude => sp.amp,
                 RhythmMode::Spectrum => {
-                    let i = ((k.x * BANDS as f32) as usize).min(BANDS - 1);
-                    sp.bands[i]
+                    let first =
+                        (k.x.clamp(0.0, 1.0) * (BANDS - COLUMN_SPAN) as f32).round() as usize;
+                    sp.bands[first..first + COLUMN_SPAN]
+                        .iter()
+                        .copied()
+                        .fold(0.0, f32::max)
                 }
             };
             // One row of height counts as lit at any level above zero.
