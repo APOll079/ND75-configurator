@@ -11,6 +11,11 @@
 //! gave (your current lighting, from the app's Lighting tab). RAM/flash
 //! lighting only; no keymap, macro, settings or reset command is sent.
 //!
+//! `-- music` is a second RAM-only write: it steps the music-bar colour index
+//! of the lit LEDs from 0 to 14 (2.5 s each, 15 frames a second, 15 columns
+//! at levels 0 to 6) and prints which index is showing, so you can write down
+//! the colour of each. The keyboard returns to normal lighting by itself.
+//!
 //! When sending reads, only two commands, both reads: 0x02 (device info) and 0x20 (battery
 //! percent), the same ones the Windows driver uses. Never sends a keymap,
 //! settings, lighting, macro, reset (0x0F / 0x1F) or any other write command.
@@ -60,6 +65,28 @@ fn main() {
         );
     }
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "music") {
+        let mut dev = match nd75_protocol::dongle::Dongle::open() {
+            Ok(d) => d,
+            Err(e) => {
+                println!("open failed: {e}");
+                return;
+            }
+        };
+        let levels: [u8; 15] = std::array::from_fn(|i| (i % 7) as u8);
+        for idx in 0..=14u8 {
+            println!("lit colour index {idx} (rest index 0)");
+            for _ in 0..38 {
+                if let Err(e) = dev.write_music(idx, 0, &levels) {
+                    println!("   {e}");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(66));
+            }
+        }
+        println!("done; the keyboard should return to normal lighting in a moment");
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "rgb") {
         let n: Vec<u8> = args[i + 1..]
             .iter()

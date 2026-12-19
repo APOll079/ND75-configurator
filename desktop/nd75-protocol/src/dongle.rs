@@ -16,6 +16,29 @@ pub const CMD_BATTERY: u8 = 0x20;
 /// Writes the lighting state (the radio twin of USB 0x13). One frame, data is
 /// the first 28 bytes of the 64-byte state packet (its `AA 55` sits at 14, 15).
 pub const CMD_RGB: u8 = 0x05;
+/// Music bars: the keyboard draws 15 columns of up to 6 LEDs itself, from a
+/// level per column and a colour index for lit and unlit LEDs (RAM only; it
+/// returns to the normal lighting by itself when frames stop).
+pub const CMD_MUSIC: u8 = 0x0b;
+/// Columns the keyboard draws.
+pub const MUSIC_COLUMNS: usize = 15;
+/// Highest level per column.
+pub const MUSIC_ROWS: u8 = 6;
+
+/// The bars frame, report id included: `[3]` colour index of lit LEDs, `[4]`
+/// of the rest, `[6..21]` the column levels (0..=6).
+pub fn music_frame(lit: u8, rest: u8, levels: &[u8; MUSIC_COLUMNS]) -> [u8; 33] {
+    let mut f = [0u8; 33];
+    f[1] = CMD_MUSIC;
+    f[2] = 0x1c;
+    f[4] = lit;
+    f[5] = rest;
+    for (i, l) in levels.iter().enumerate() {
+        f[7 + i] = (*l).min(MUSIC_ROWS);
+    }
+    f[32] = f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    f
+}
 
 /// A frame with report id 0 in front, ready for `HidDevice::write`.
 pub fn frame(cmd: u8, len: u8) -> [u8; 33] {
@@ -118,6 +141,17 @@ impl Dongle {
         Err(Error::Timeout("the dongle"))
     }
 
+    /// One bars frame. The reply (an echo) is read if it is there but not
+    /// waited for. Returns an error only when the write itself fails.
+    pub fn write_music(&mut self, lit: u8, rest: u8, levels: &[u8; MUSIC_COLUMNS]) -> Result<()> {
+        self.dev
+            .write(&music_frame(lit, rest, levels))
+            .map_err(|e| Error::Io(e.to_string()))?;
+        let mut buf = [0u8; 64];
+        let _ = self.dev.read_timeout(&mut buf, 5);
+        Ok(())
+    }
+
     /// The keyboard's own info page, forwarded: bytes 3..31 of the reply.
     pub fn info(&mut self) -> Result<[u8; 28]> {
         let r = self.ask(CMD_INFO, 0)?;
@@ -144,6 +178,20 @@ mod tests {
         assert_eq!((f[0], f[1], f[2], f[32]), (0, 2, 0, 2));
         let f = frame(CMD_BATTERY, 1);
         assert_eq!((f[1], f[2], f[3], f[32]), (0x20, 1, 0, 0x21));
+    }
+
+    #[test]
+    fn music_frame_layout() {
+        let mut lv = [0u8; MUSIC_COLUMNS];
+        lv[0] = 6;
+        lv[14] = 9;
+        let f = music_frame(3, 1, &lv);
+        // payload [0]=cmd [1]=len [2]=chunk [3]=lit [4]=rest [5]=0 [6..21]=levels
+        assert_eq!(&f[1..5], &[0x0b, 0x1c, 0, 3]);
+        assert_eq!((f[5], f[6]), (1, 0));
+        assert_eq!((f[7], f[21]), (6, 6));
+        let sum = f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        assert_eq!(f[32], sum);
     }
 
     #[test]
