@@ -90,6 +90,11 @@ enum Pending {
         layer: Layer,
         patches: Vec<(usize, [u8; 4], [u8; 4])>,
     },
+    /// Keys bound to a macro get the macro's current run mode and count.
+    Rebind {
+        layer: Layer,
+        patches: Vec<(usize, [u8; 4], [u8; 4])>,
+    },
     /// Write a saved config, one layer at a time (base first, then Fn).
     Load {
         file: String,
@@ -106,9 +111,10 @@ enum Pending {
 impl Pending {
     fn layer(&self) -> Layer {
         match self {
-            Self::Change { layer, .. } | Self::Undo { layer, .. } | Self::Swap { layer, .. } => {
-                *layer
-            }
+            Self::Change { layer, .. }
+            | Self::Undo { layer, .. }
+            | Self::Swap { layer, .. }
+            | Self::Rebind { layer, .. } => *layer,
             Self::Reset { .. } => Layer::Base,
             Self::Load { layer, .. } => *layer,
         }
@@ -117,7 +123,9 @@ impl Pending {
         match self {
             Self::Change { slot, .. } => Some(*slot),
             Self::Undo { slot, .. } => *slot,
-            Self::Reset { .. } | Self::Swap { .. } | Self::Load { .. } => None,
+            Self::Reset { .. } | Self::Swap { .. } | Self::Rebind { .. } | Self::Load { .. } => {
+                None
+            }
         }
     }
 }
@@ -348,7 +356,9 @@ impl KeymapTab {
                 self.undo = match &p {
                     Pending::Change { layer, slot, .. } => Some((*layer, Some(*slot), w.before)),
                     Pending::Reset { .. } => Some((Layer::Base, None, w.before)),
-                    Pending::Swap { layer, .. } => Some((*layer, None, w.before)),
+                    Pending::Swap { layer, .. } | Pending::Rebind { layer, .. } => {
+                        Some((*layer, None, w.before))
+                    }
                     Pending::Undo { .. } | Pending::Load { .. } => None,
                 };
                 if mismatch.is_empty() {
@@ -403,6 +413,12 @@ impl KeymapTab {
                         ),
                         Pending::Reset { patches } => format!(
                             "Base layer reset: {} key{} back to stock.",
+                            patches.len(),
+                            if patches.len() == 1 { "" } else { "s" }
+                        ),
+                        Pending::Rebind { layer, patches } => format!(
+                            "{} layer: {} macro key{} updated. Checked by reading it back.",
+                            layer_name(*layer),
                             patches.len(),
                             if patches.len() == 1 { "" } else { "s" }
                         ),
@@ -487,6 +503,34 @@ impl KeymapTab {
             self.open_after_read = Some(slot);
             self.start_read(send);
         }
+    }
+
+    /// Keys on the shown layer bound to a macro whose run mode or count differs
+    /// from the Macros tab: (slot, now, new).
+    fn stale_macro_keys(&self, layout: &LayoutDef) -> Vec<(usize, [u8; 4], [u8; 4])> {
+        let ReadState::Ok(r) = &self.read else {
+            return Vec::new();
+        };
+        let raw = r.raw(self.layer);
+        layout
+            .keys
+            .iter()
+            .filter_map(|k| {
+                let now = read_slot_bytes(raw, k.slot);
+                let (_, mode, count) = self.macros.get(now[1] as usize).filter(|_| now[0] == 6)?;
+                let new = [
+                    6,
+                    now[1],
+                    *mode as u8,
+                    if *mode == RunMode::PlayTimes {
+                        *count
+                    } else {
+                        0
+                    },
+                ];
+                (new != now).then_some((k.slot, now, new))
+            })
+            .collect()
     }
 
     /// Put one base-layer key back to stock (same confirm and write as Reset).
@@ -828,6 +872,28 @@ impl KeymapTab {
         }
         if let Some((ok, t)) = &self.config_note {
             theme::note(ui, *ok, t);
+        }
+        let stale = self.stale_macro_keys(layout);
+        if !stale.is_empty() && !self.busy() && self.pending.is_none() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} key{} on the {} layer play a macro with an older run mode.",
+                        stale.len(),
+                        if stale.len() == 1 { "" } else { "s" },
+                        layer_name(self.layer).to_lowercase()
+                    ))
+                    .color(MUTED),
+                );
+                if theme::secondary(ui, "Update keys", true).clicked() {
+                    self.picker = None;
+                    self.write = WriteStatus::Idle;
+                    self.pending = Some(Pending::Rebind {
+                        layer: self.layer,
+                        patches: stale,
+                    });
+                }
+            });
         }
         if self.pending.is_none() {
             let mut undo_clicked = false;
@@ -1542,6 +1608,7 @@ impl KeymapTab {
                     Pending::Reset { patches } if patches.len() == 1 => "Reset this key?",
                     Pending::Reset { .. } => "Reset the base layer?",
                     Pending::Swap { .. } => "Swap these keys?",
+                    Pending::Rebind { .. } => "Update the macro keys?",
                     Pending::Load { official: true, .. } => "Import this profile?",
                     Pending::Load { .. } => "Load this config?",
                 };
@@ -1603,10 +1670,17 @@ impl KeymapTab {
                     ui.add_space(4.0);
                     ui.label(RichText::new("No undo. Save the current config first.").color(MUTED).size(13.5));
                 } else if let Some(patches) = match &p {
-                    Pending::Reset { patches } | Pending::Swap { patches, .. } => Some(patches),
+                    Pending::Reset { patches }
+                    | Pending::Swap { patches, .. }
+                    | Pending::Rebind { patches, .. } => Some(patches),
                     _ => None,
                 } {
-                    let text = if matches!(p, Pending::Swap { .. }) {
+                    let text = if matches!(p, Pending::Rebind { .. }) {
+                        format!(
+                            "These keys play their macro with the run mode set in the Macros tab. {} layer.",
+                            layer_name(p.layer())
+                        )
+                    } else if matches!(p, Pending::Swap { .. }) {
                         format!(
                             "These two keys trade places on the {} layer.",
                             layer_name(p.layer()).to_lowercase()
@@ -1727,7 +1801,9 @@ impl KeymapTab {
                 },
                 Pending::Undo { before, .. } => Change::Restore(before),
                 Pending::Load { target, .. } => Change::Restore(target),
-                Pending::Reset { patches } | Pending::Swap { patches, .. } => {
+                Pending::Reset { patches }
+                | Pending::Swap { patches, .. }
+                | Pending::Rebind { patches, .. } => {
                     Change::Slots(patches.into_iter().map(|(s, _, new)| (s, new)).collect())
                 }
             };
