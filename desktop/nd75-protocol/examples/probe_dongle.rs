@@ -1,8 +1,11 @@
-//! Read-only look at the 2.4G dongle (USB 05AC:024F). Run it yourself with the
-//! dongle plugged in and the keyboard switched to 2.4G (Fn+R):
+//! Read-only look at the 2.4G dongle. Run it yourself with the dongle plugged
+//! in and the keyboard switched to 2.4G (Fn+R):
 //! `cargo run -p nd75-protocol --example probe_dongle 2>&1 | tee dongle.txt`
+//! By default it only lists the dongle's interfaces and sends nothing. To send
+//! the two reads, add `-- send IFACE` (the interface number to try).
+//! Matches 05AC:024F (the driver's dongle) and 0C45:FEFE (Microdia dongle).
 //!
-//! Sends only two commands, both reads: 0x02 (device info) and 0x20 (battery
+//! When sending, only two commands, both reads: 0x02 (device info) and 0x20 (battery
 //! percent), the same ones the Windows driver uses. Never sends a keymap,
 //! settings, lighting, macro, reset (0x0F / 0x1F) or any other write command.
 //! Frame (32 bytes, shown without a report id): [0] command, [1] length,
@@ -10,8 +13,7 @@
 use hidapi::HidApi;
 use std::time::Duration;
 
-const VID: u16 = 0x05AC;
-const PID: u16 = 0x024F;
+const IDS: [(u16, u16); 2] = [(0x05AC, 0x024F), (0x0C45, 0xFEFE)];
 
 fn frame(cmd: u8, len: u8) -> [u8; 33] {
     let mut f = [0u8; 33]; // f[0] is the report id (0)
@@ -33,15 +35,17 @@ fn main() {
     let api = HidApi::new().expect("hidapi");
     let found: Vec<_> = api
         .device_list()
-        .filter(|d| d.vendor_id() == VID && d.product_id() == PID)
+        .filter(|d| IDS.contains(&(d.vendor_id(), d.product_id())))
         .collect();
     if found.is_empty() {
-        println!("no 05AC:024F on the bus (dongle not plugged in?)");
+        println!("no 05AC:024F or 0C45:FEFE visible to hidapi (no hidraw node?)");
         return;
     }
     for d in &found {
         println!(
-            "interface {} usage {:04x}/{:04x} path {:?} product {:?}",
+            "{:04x}:{:04x} interface {} usage {:04x}/{:04x} path {:?} product {:?}",
+            d.vendor_id(),
+            d.product_id(),
             d.interface_number(),
             d.usage_page(),
             d.usage(),
@@ -49,8 +53,18 @@ fn main() {
             d.product_string()
         );
     }
-    let Some(info) = found.iter().find(|d| d.interface_number() == 3) else {
-        println!("no interface 3 (MI_03); nothing sent");
+    let args: Vec<String> = std::env::args().collect();
+    let Some(want) = args
+        .iter()
+        .position(|a| a == "send")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|n| n.parse::<i32>().ok())
+    else {
+        println!("listing only; nothing sent (add `-- send IFACE` to try the reads)");
+        return;
+    };
+    let Some(info) = found.iter().find(|d| d.interface_number() == want) else {
+        println!("no interface {want}; nothing sent");
         return;
     };
     let dev = match info.open_device(&api) {
