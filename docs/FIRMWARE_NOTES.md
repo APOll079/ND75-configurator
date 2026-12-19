@@ -509,8 +509,8 @@ chunk 0 with the first 28 bytes of the lighting-state packet as data (`AA 55`
 at packet offsets 14, 15, i.e. frame bytes 17, 18). On USB the same function
 sends `04 18`, `04 13` (+ data packet), `04 02`, `04 F0`. So dongle `0x05` is
 the twin of USB `0x13`. `probe_dongle -- rgb MODE R G B BRIGHT SPEED` sends
-it twice (brightness changed, then the given values). Result: see below once
-run.
+it twice (brightness changed, then the given values). Result: the keys
+changed both times (H). The reply is just the echoed frame.
 
 ### Round 9d: other dongle write frames (partly decoded, nothing sent)
 
@@ -519,7 +519,7 @@ chunk is byte 2). "Twin" is by data shape and the `AA 55` word, M only:
 
 | Dongle cmd/len | Driver function | Looks like |
 |---|---|---|
-| `05` / `01` | `0x434900` (mode 2) | lighting state, twin of USB `0x13` (accepted on the owner's dongle, effect unconfirmed) |
+| `05` / `01` | `0x434900` (mode 2) | lighting state, twin of USB `0x13` (**confirmed on the owner's 0C45:FEFE dongle**: brightness changed, then restored, both times) |
 | `05` / `10` | `0x42b1c0`, `0x44bd70` | lighting state again, 16-byte form; `0x44bd70` sets `0x80` (per-key mode) in data byte 0 and brightness at data byte 9 |
 | `09` / `1c` | `0x42e030` | chunked big write, 28 data bytes per chunk, chunk index in byte 2: probably the keymap |
 | `14` / n | `0x44bf90` | chunked write, chunk index to 0x15 and 0x07: probably macros |
