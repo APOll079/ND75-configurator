@@ -100,8 +100,6 @@ struct App {
     music_lit: u8,
     music_rest: u8,
     wireless_err: Option<String>,
-    wireless_dirty: bool,
-    wireless_sent: Option<std::time::Instant>,
     /// Started with `--hide`: minimise on the first frame.
     start_hidden: bool,
     battery: Option<u8>,
@@ -194,8 +192,6 @@ impl App {
             music_lit: 1,
             music_rest: 0,
             wireless_err: None,
-            wireless_dirty: false,
-            wireless_sent: None,
             start_hidden: std::env::args().any(|a| a == "--hide"),
             battery: None,
             dongle: None,
@@ -213,6 +209,7 @@ impl App {
         for e in self.worker.poll() {
             match e {
                 Event::Connected { firmware, fake } => {
+                    worker::set_wireless(false);
                     self.conn = Conn::Connected { firmware, fake };
                     self.battery = None;
                     self.keymap = keymap::KeymapTab::new();
@@ -360,6 +357,8 @@ impl App {
                 if r.clicked() {
                     if matches!(self.conn, Conn::Wireless) {
                         self.music = None;
+                        worker::set_wireless(false);
+                        self.lighting.wireless = false;
                         self.conn = Conn::Disconnected;
                     } else {
                         self.worker.send(Cmd::Disconnect);
@@ -439,7 +438,8 @@ impl App {
         match Dongle::open() {
             Ok(_) => {
                 self.wireless_err = None;
-                self.wireless_dirty = false;
+                self.lighting.enter_wireless();
+                worker::set_wireless(true);
                 self.conn = Conn::Wireless;
             }
             Err(nd75_protocol::Error::Permission) => {
@@ -455,37 +455,19 @@ impl App {
         }
     }
 
-    /// Lighting through the dongle. The keyboard can't be read this way, so
-    /// the values shown are what was last sent. The effect, colour and
-    /// favourites are the same ones as the Lighting tab over USB.
+    /// The full Lighting tab, with its writes going through the dongle. The
+    /// keyboard can't be read this way, so the board shows what was last
+    /// written from here.
     fn wireless_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(
             RichText::new(
-                "Lighting over 2.4G. The keyboard can't be read wirelessly, so this shows what you last sent. Plug in the cable for keymap, macros, screen, per-key colours and settings.",
+                "Over 2.4G. The keyboard can't be read wirelessly, so this shows what you last wrote from here. Plug in the cable for keymap, macros, screen and settings.",
             )
             .color(MUTED)
             .size(13.5),
         );
-        let before = self.lighting.state;
-        self.lighting.effects_ui(ui);
-        ui.add_space(12.0);
-        self.lighting.favourites_ui(ui);
-        if self.lighting.state != before {
-            self.wireless_dirty = true;
-        }
-        if self.wireless_dirty {
-            let gap = std::time::Duration::from_millis(250);
-            let wait = self.wireless_sent.map_or(std::time::Duration::ZERO, |t| {
-                gap.saturating_sub(t.elapsed())
-            });
-            if wait.is_zero() {
-                self.worker.send(Cmd::DongleRgb(self.lighting.state));
-                self.wireless_sent = Some(std::time::Instant::now());
-                self.wireless_dirty = false;
-            } else {
-                ui.ctx().request_repaint_after(wait);
-            }
-        }
+        let send = |c: Cmd| self.worker.send(c);
+        self.lighting.ui(ui, &self.layout, self.legends, &send);
         ui.add_space(12.0);
         self.wireless_music_ui(ui);
         if let Some(e) = &self.wireless_err {

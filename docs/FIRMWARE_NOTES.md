@@ -560,3 +560,22 @@ the keymap, macros, settings or colours (H, from the firmware, not just the
 driver). Keymap writes erase a flash page when a word lands on a 1 KB boundary,
 and 37 chunks of 28 bytes overrun the 1 KB page by 12 bytes, so the driver's
 chunk handling matters. Not attempted.
+
+### Round 9f: per-key colours and music over the dongle (decoded)
+
+* **Per-key colours:** dongle command `0x14`, 21 frames, chunk `0..20` in byte 2,
+  length `0x1c` (28 data bytes), the last one `0x10`. The data is the same
+  576-byte page the USB path writes (144 slots of `[slot, r, g, b]`, `AA 55` at
+  offset 574). Driver `0x44bf90` (a second branch sends 7 frames of a 192-byte
+  page for the other board size). Firmware: writes 7 words at
+  `0x9C00 + chunk*0x1C` and erases the page when frame 0 lands. 588 bytes fit
+  in the 1 KB page, so there is no overrun (unlike the 37-frame keymap).
+  Each frame is echoed. Not yet run on hardware.
+* **Music bars:** command `0x0B`, length `0x1c`: `[3]` colour index of lit LEDs,
+  `[4]` of the rest, `[6..21]` 15 column levels 0..6. Indices (firmware
+  `0x63C2`): 0 off, 1 green/yellow/red by row, 2 rainbow, 3 reverse rainbow,
+  4 gradient, 5 spectrum cycle, 6 white, 7 red, 8 orange, 9 yellow, 10 blue,
+  11 green. The driver sends it every 30 ms (`0x432b00`, mode 2).
+* **Link events:** the driver polls an input report every 200 ms: `05 A6 FF 01`
+  and `05 A6 FE 02` set and clear a link flag; `05 A6 08..0B` are the run-on-PC
+  events. `probe_dongle -- listen` prints what the dongle sends.

@@ -69,6 +69,8 @@ pub struct LightingTab {
     pub need_read: bool,
     /// The keyboard's per-key page has been read since connecting.
     perkey_loaded: bool,
+    /// Over the 2.4G dongle: nothing can be read, and live lighting is not available.
+    pub(crate) wireless: bool,
     /// Per-key colours were changed here, so a late read won't replace them.
     perkey_edited: bool,
     /// Read the keyboard's lighting on the next frame.
@@ -122,6 +124,7 @@ impl LightingTab {
             selection: HashSet::new(),
             need_read: state.mode == MODE_PER_KEY,
             perkey_loaded: false,
+            wireless: false,
             perkey_edited: false,
             need_rgb: false,
             touched: false,
@@ -236,7 +239,17 @@ impl LightingTab {
     }
 
     /// A keyboard connected: load its lighting when the tab is shown.
+    /// Over 2.4G the stored colours are all there is to show.
+    pub(crate) fn enter_wireless(&mut self) {
+        self.wireless = true;
+        self.need_rgb = false;
+        self.need_read = false;
+        self.perkey_loaded = true;
+        self.status = None;
+    }
+
     pub fn on_connect(&mut self) {
+        self.wireless = false;
         self.need_rgb = true;
         // Unwritten edits survive a reconnect.
         self.touched = self.unwritten();
@@ -518,8 +531,10 @@ impl LightingTab {
         }
         ui.add_space(12.0);
         self.favourites_ui(ui);
-        ui.add_space(12.0);
-        self.live.ui(ui, layout);
+        if !self.wireless {
+            ui.add_space(12.0);
+            self.live.ui(ui, layout);
+        }
     }
 
     /// Clicks, strokes and shortcuts on the board.

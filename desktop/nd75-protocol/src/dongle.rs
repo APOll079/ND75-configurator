@@ -20,6 +20,31 @@ pub const CMD_RGB: u8 = 0x05;
 /// level per column and a colour index for lit and unlit LEDs (RAM only; it
 /// returns to the normal lighting by itself when frames stop).
 pub const CMD_MUSIC: u8 = 0x0b;
+/// Per-key colours: the same 576-byte page the USB path writes to flash
+/// `0x9C00`, in 21 frames of 28 bytes (the last one 16). The keyboard erases
+/// the page when frame 0 lands, so all frames must follow.
+pub const CMD_PERKEY: u8 = 0x14;
+pub const PERKEY_FRAMES: usize = 21;
+const PERKEY_BYTES: usize = 576;
+
+/// The frames for a per-key page (report id included).
+pub fn perkey_frames(page: &crate::keymap::Layer9) -> Vec<[u8; 33]> {
+    let flat: Vec<u8> = page.iter().flatten().copied().collect();
+    debug_assert_eq!(flat.len(), PERKEY_BYTES);
+    (0..PERKEY_FRAMES)
+        .map(|i| {
+            let start = i * 28;
+            let n = (PERKEY_BYTES - start).min(28);
+            let mut f = [0u8; 33];
+            f[1] = CMD_PERKEY;
+            f[2] = if n == 28 { 0x1c } else { n as u8 };
+            f[3] = i as u8;
+            f[4..4 + n].copy_from_slice(&flat[start..start + n]);
+            f[32] = f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            f
+        })
+        .collect()
+}
 /// Columns the keyboard draws.
 pub const MUSIC_COLUMNS: usize = 15;
 /// Highest level per column.
@@ -141,6 +166,34 @@ impl Dongle {
         Err(Error::Timeout("the dongle"))
     }
 
+    /// Writes a whole per-key page. Every frame must be echoed back (the
+    /// driver waits up to 20 reads for each); stops at the first that is not.
+    pub fn write_perkey(&mut self, page: &crate::keymap::Layer9) -> Result<()> {
+        for (i, f) in perkey_frames(page).iter().enumerate() {
+            self.dev.write(f).map_err(|e| Error::Io(e.to_string()))?;
+            let mut acked = false;
+            for _ in 0..20 {
+                let mut buf = [0u8; 64];
+                match self.dev.read_timeout(&mut buf, 10) {
+                    Ok(n) if n >= 32 && buf[..3] == f[1..4] => {
+                        acked = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => return Err(Error::Io(e.to_string())),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !acked {
+                return Err(Error::Unexpected(format!(
+                    "the keyboard did not acknowledge per-key chunk {i} of {PERKEY_FRAMES}"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+
     /// One bars frame. The reply (an echo) is read if it is there but not
     /// waited for. Returns an error only when the write itself fails.
     pub fn write_music(&mut self, lit: u8, rest: u8, levels: &[u8; MUSIC_COLUMNS]) -> Result<()> {
@@ -178,6 +231,30 @@ mod tests {
         assert_eq!((f[0], f[1], f[2], f[32]), (0, 2, 0, 2));
         let f = frame(CMD_BATTERY, 1);
         assert_eq!((f[1], f[2], f[3], f[32]), (0x20, 1, 0, 0x21));
+    }
+
+    #[test]
+    fn perkey_frames_reassemble_the_page() {
+        use crate::perkey::{blank_perkey, patch_perkey};
+        let page = patch_perkey(
+            &blank_perkey(),
+            &[(3, Some([1, 2, 3])), (143, Some([9, 8, 7]))],
+        );
+        let frames = perkey_frames(&page);
+        assert_eq!(frames.len(), PERKEY_FRAMES);
+        let mut data = Vec::new();
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!((f[1], f[3] as usize), (CMD_PERKEY, i));
+            let n = if i == PERKEY_FRAMES - 1 { 16 } else { 28 };
+            assert_eq!(f[2] as usize, if n == 28 { 0x1c } else { n });
+            data.extend_from_slice(&f[4..4 + n]);
+            assert!(f[4 + n..32].iter().all(|&b| b == 0));
+            assert_eq!(f[32], f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b)));
+        }
+        let flat: Vec<u8> = page.iter().flatten().copied().collect();
+        assert_eq!(data, flat);
+        // The page's AA 55 sits at offset 574, in the last frame.
+        assert_eq!(&data[574..], &[0xaa, 0x55]);
     }
 
     #[test]

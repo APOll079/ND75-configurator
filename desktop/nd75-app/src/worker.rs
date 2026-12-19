@@ -24,6 +24,33 @@ use std::time::{Duration, Instant};
 
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
 /// How often to check that the keyboard is still on the USB bus.
+/// The app is linked through the 2.4G dongle: lighting commands go there.
+static WIRELESS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_wireless(on: bool) {
+    WIRELESS.store(on, Ordering::SeqCst);
+}
+
+fn wireless() -> bool {
+    WIRELESS.load(Ordering::SeqCst)
+}
+
+/// Lighting (and per-key colours first) through the dongle.
+fn dongle_lighting(
+    page: Option<nd75_protocol::keymap::Layer9>,
+    state: &RgbState,
+) -> Result<(), String> {
+    use nd75_protocol::dongle::Dongle;
+    let mut g = Dongle::open().map_err(|e| e.to_string())?;
+    if let Some(page) = page {
+        g.write_perkey(&page).map_err(|e| e.to_string())?;
+    }
+    match g.write_rgb(state) {
+        Ok(_) | Err(nd75_protocol::Error::Timeout(_)) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 const DONGLE_EVERY: Duration = Duration::from_secs(15);
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 
@@ -56,8 +83,6 @@ pub enum Cmd {
         change: Change,
     },
     SetRgb(RgbState),
-    /// Lighting through the 2.4G dongle (no USB connection needed).
-    DongleRgb(RgbState),
     /// Read the keyboard's current lighting (read-only, 0x12).
     ReadRgb,
     /// Send RGB565 frames (tft.rs format) to the screen.
@@ -538,25 +563,10 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                     result,
                 });
             }
-            Cmd::DongleRgb(state) => {
-                let result = nd75_protocol::dongle::Dongle::open()
-                    .and_then(|mut g| g.write_rgb(&state))
-                    .map(|_| ())
-                    // The echo can be eaten by the music thread's reads; the
-                    // write itself went out.
-                    .or_else(|e| match e {
-                        nd75_protocol::Error::Timeout(_) => Ok(()),
-                        e => Err(e),
-                    })
-                    .map_err(|e| e.to_string());
-                emit(Event::Done {
-                    what: "wireless",
-                    result,
-                });
-            }
             Cmd::SetRgb(state) => {
                 let result = match dev.as_mut() {
                     Some(d) => d.set_rgb_state(&state).map_err(|e| e.to_string()),
+                    None if wireless() => dongle_lighting(None, &state),
                     None => Err("Not connected".into()),
                 };
                 emit(Event::Done {
@@ -621,6 +631,15 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                         .set_perkey(&changes)
                         .and_then(|_| d.set_rgb_state(&state))
                         .map_err(|e| e.to_string()),
+                    // Nothing can be read over 2.4G: the whole page is built
+                    // from the colours the app holds.
+                    None if wireless() => {
+                        let page = nd75_protocol::perkey::patch_perkey(
+                            &nd75_protocol::perkey::blank_perkey(),
+                            &changes,
+                        );
+                        dongle_lighting(Some(page), &state)
+                    }
                     None => Err("Not connected".into()),
                 };
                 emit(Event::Done {
