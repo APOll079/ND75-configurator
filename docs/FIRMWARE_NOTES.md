@@ -459,3 +459,29 @@ computed by the UI library per key). Key functions include Disable Key, Double
 Click, Open Program/Website/File, Send Text, Multi-Key. Key response levels
 1 to 5: wired about 2-3, 5-6, 8-9, 13-14, 17-18 ms. GIF: up to 141 frames,
 30 to 500 ms per frame.
+
+### Round 9: 2.4G dongle frame (driver, static)
+
+Decoded from `DeviceDriver.exe` (`0x44f4d0` generic send, `0x44f670` device
+info, `0x435875` battery poll). H for the frame and the two read commands.
+
+* Transport: HID output report, report id 0, 33 bytes on the wire (id + 32).
+  Reply: 32 bytes, no report id (reply[k] equals sent[k+1] in the driver).
+* Frame: `[0]` command, `[1]` length, `[2]` chunk, `[3..30]` data, `[31]` sum of
+  bytes 0..30 (low 8 bits).
+* Timing: write; if the write fails, Sleep(10) and write once more; Sleep(5);
+  then read (5 ms timeout) up to 20 times with Sleep(10) between, until reply
+  bytes 0..2 equal the sent command, length, chunk.
+* Device info: command `0x02`, length 0, chunk 0 (checksum 02). Reply must echo
+  `02 00 00`. Reply data not decoded.
+* Battery: command `0x20`, length 1, chunk 0, polled every 15 s only while the
+  connection mode is 2.4G. Reply `20 .. .. pct`: byte `[3]` is the percent
+  (0 is ignored, above 100 is clamped to 100).
+* Other commands seen as the first bytes of driver frames (writes, not probed):
+  `05` len `10` (keymap page chunks, `AA 55` validity word in the frame),
+  `09` len `1c`, `14`, `7f`, and the resets `0F` and `1F` (never send).
+* Mode and device selection use the object list at `0x44fe10`, matched on
+  interface and a mode number 0 (USB), 1, 2 (dongle).
+
+`examples/probe_dongle.rs` sends only `0x02` and `0x20`. Nothing else is
+written to the dongle until those replies are seen on hardware.
