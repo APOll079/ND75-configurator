@@ -28,9 +28,9 @@ pub const STALE: Duration = Duration::from_millis(1000);
 /// No config write this soon after the last frame.
 pub const CONFIG_GUARD: Duration = Duration::from_secs(6);
 
-/// Packets for one frame: `(LED slot, RGB)` entries in order. Unused entries
-/// of the last packet repeat the final entry, so they re-set the same LED to
-/// the same colour. Only slots that have an LED are accepted.
+/// Packets for one frame: `(LED slot, RGB)` entries in order, always 8
+/// packets as the driver sends them (0x200 bytes). Unused entries are zero.
+/// Only slots that have an LED are accepted.
 pub fn encode_frame(leds: &[(usize, [u8; 3])]) -> Result<Vec<Packet>> {
     if leds.is_empty() {
         return Err(Error::Unexpected("empty live frame".into()));
@@ -41,16 +41,15 @@ pub fn encode_frame(leds: &[(usize, [u8; 3])]) -> Result<Vec<Packet>> {
     if let Some((s, _)) = leds.iter().find(|(s, _)| !has_led(*s)) {
         return Err(Error::Unexpected(format!("slot {s} has no LED")));
     }
-    let last = *leds.last().unwrap();
-    let n = leds.len().div_ceil(ENTRIES_PER_PACKET);
-    Ok((0..n)
+    // Like the driver: always 8 packets, unused entries zero (slot 0, black).
+    Ok((0..MAX_PACKETS)
         .map(|p| {
             let mut pk = [0u8; PACKET_SIZE];
             for i in 0..ENTRIES_PER_PACKET {
                 let (s, [r, g, b]) = leds
                     .get(p * ENTRIES_PER_PACKET + i)
                     .copied()
-                    .unwrap_or(last);
+                    .unwrap_or((0, [0; 3]));
                 pk[(i + 1) * 4..(i + 1) * 4 + 4].copy_from_slice(&[s as u8, r, g, b]);
             }
             pk
@@ -72,13 +71,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pads_with_the_last_entry() {
+    fn pads_with_zero_entries_to_eight_packets() {
         let p = encode_frame(&[(1, [1, 2, 3]), (2, [4, 5, 6])]).unwrap();
-        assert_eq!(p.len(), 1);
+        assert_eq!(p.len(), 8);
         let d = decode_frame(&p);
-        assert_eq!(d.len(), 15);
+        assert_eq!(d.len(), 120);
         assert_eq!(d[0], (1, [1, 2, 3]));
-        assert!(d[1..].iter().all(|e| *e == (2, [4, 5, 6])));
+        assert_eq!(d[1], (2, [4, 5, 6]));
+        assert!(d[2..].iter().all(|e| *e == (0, [0; 3])));
     }
 
     #[test]
@@ -90,6 +90,6 @@ mod tests {
             .iter()
             .map(|&s| (s, [0; 3]))
             .collect();
-        assert_eq!(encode_frame(&all).unwrap().len(), 6);
+        assert_eq!(encode_frame(&all).unwrap().len(), 8);
     }
 }
