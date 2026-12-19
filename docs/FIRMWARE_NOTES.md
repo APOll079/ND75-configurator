@@ -501,3 +501,13 @@ both vendor `FF60/0061`. The driver's frame works on **interface 3** (H).
 * Interface 4 not tried. Nothing but these two reads has been sent.
 * The udev rules now include 0C45:FEFE. Until installed, a one-off
   `setfacl -m u:$USER:rw /dev/hidrawN` works (owner uses `doas`).
+
+### Round 9c: dongle lighting write (decoded, untested)
+
+Driver function `0x434900` (mode 2 = dongle) sends command `0x05`, length 1,
+chunk 0 with the first 28 bytes of the lighting-state packet as data (`AA 55`
+at packet offsets 14, 15, i.e. frame bytes 17, 18). On USB the same function
+sends `04 18`, `04 13` (+ data packet), `04 02`, `04 F0`. So dongle `0x05` is
+the twin of USB `0x13`. `probe_dongle -- rgb MODE R G B BRIGHT SPEED` sends
+it twice (brightness changed, then the given values). Result: see below once
+run.

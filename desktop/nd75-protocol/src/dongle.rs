@@ -13,6 +13,9 @@ const INTERFACE: i32 = 3;
 
 pub const CMD_INFO: u8 = 0x02;
 pub const CMD_BATTERY: u8 = 0x20;
+/// Writes the lighting state (the radio twin of USB 0x13). One frame, data is
+/// the first 28 bytes of the 64-byte state packet (its `AA 55` sits at 14, 15).
+pub const CMD_RGB: u8 = 0x05;
 
 /// A frame with report id 0 in front, ready for `HidDevice::write`.
 pub fn frame(cmd: u8, len: u8) -> [u8; 33] {
@@ -77,6 +80,32 @@ impl Dongle {
             let mut buf = [0u8; 64];
             match self.dev.read_timeout(&mut buf, 10) {
                 Ok(n) if n >= 32 && reply_ok(&buf[..n], cmd, len) => {
+                    let mut r = [0u8; 32];
+                    r.copy_from_slice(&buf[..32]);
+                    return Ok(r);
+                }
+                Ok(_) => {}
+                Err(e) => return Err(Error::Io(e.to_string())),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(Error::Timeout("the dongle"))
+    }
+
+    /// Sends the lighting state and returns the raw 32-byte reply. Only for the
+    /// hardware probe; the app does not call this yet.
+    pub fn write_rgb(&mut self, state: &crate::rgb::RgbState) -> Result<[u8; 32]> {
+        let page = crate::rgb::encode_rgb_state(state);
+        let mut f = [0u8; 33];
+        f[1] = CMD_RGB;
+        f[2] = 1;
+        f[4..32].copy_from_slice(&page[..28]);
+        f[32] = f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        self.dev.write(&f).map_err(|e| Error::Io(e.to_string()))?;
+        for _ in 0..20 {
+            let mut buf = [0u8; 64];
+            match self.dev.read_timeout(&mut buf, 10) {
+                Ok(n) if n >= 32 && buf[0] == CMD_RGB => {
                     let mut r = [0u8; 32];
                     r.copy_from_slice(&buf[..32]);
                     return Ok(r);

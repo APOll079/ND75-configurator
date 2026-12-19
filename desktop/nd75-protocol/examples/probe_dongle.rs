@@ -5,7 +5,13 @@
 //! the two reads, add `-- send IFACE` (the interface number to try).
 //! Matches 05AC:024F (the driver's dongle) and 0C45:FEFE (Microdia dongle).
 //!
-//! When sending, only two commands, both reads: 0x02 (device info) and 0x20 (battery
+//! `-- rgb MODE R G B BRIGHT SPEED` is the one WRITE: it sends the lighting
+//! state through the dongle (the radio twin of USB 0x13), first with the
+//! brightness changed so you can see it, then again with the values you
+//! gave (your current lighting, from the app's Lighting tab). RAM/flash
+//! lighting only; no keymap, macro, settings or reset command is sent.
+//!
+//! When sending reads, only two commands, both reads: 0x02 (device info) and 0x20 (battery
 //! percent), the same ones the Windows driver uses. Never sends a keymap,
 //! settings, lighting, macro, reset (0x0F / 0x1F) or any other write command.
 //! Frame (32 bytes, shown without a report id): [0] command, [1] length,
@@ -54,6 +60,46 @@ fn main() {
         );
     }
     let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "rgb") {
+        let n: Vec<u8> = args[i + 1..]
+            .iter()
+            .filter_map(|a| a.parse().ok())
+            .collect();
+        let Ok([mode, r, g, b, bright, speed]) = <[u8; 6]>::try_from(n.as_slice()) else {
+            println!("usage: -- rgb MODE R G B BRIGHT SPEED (mode 0..19, bright and speed 1..5)");
+            return;
+        };
+        if !found.iter().any(|d| d.interface_number() == 3) {
+            println!("no interface 3; nothing sent");
+            return;
+        }
+        let mut dev = match nd75_protocol::dongle::Dongle::open() {
+            Ok(d) => d,
+            Err(e) => {
+                println!("open failed: {e}");
+                return;
+            }
+        };
+        let cur = nd75_protocol::rgb::RgbState {
+            mode,
+            color: nd75_protocol::rgb::Color { r, g, b },
+            rainbow: false,
+            brightness: bright.clamp(1, 5),
+            speed: speed.clamp(1, 5),
+            direction: 0,
+        };
+        let mut changed = cur;
+        changed.brightness = if cur.brightness >= 3 { 1 } else { 5 };
+        for (name, st) in [("changed brightness", changed), ("your values again", cur)] {
+            println!("{name}: brightness {}", st.brightness);
+            match dev.write_rgb(&st) {
+                Ok(r) => println!("   reply {}", hex(&r)),
+                Err(e) => println!("   {e}"),
+            }
+            std::thread::sleep(Duration::from_secs(4));
+        }
+        return;
+    }
     let Some(want) = args
         .iter()
         .position(|a| a == "send")
