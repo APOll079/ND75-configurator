@@ -26,10 +26,12 @@ mod macros;
 mod paths;
 mod profiles;
 mod profiles_ui;
+mod receiver;
 mod run_editor;
 mod screen;
 mod settings;
 mod theme;
+mod tray;
 mod udev_install;
 mod worker;
 
@@ -84,6 +86,12 @@ struct App {
     battery: Option<u8>,
     install: Install,
     install_rx: Option<Receiver<Result<(), String>>>,
+    tray: Option<tray::Tray>,
+    close: settings::CloseAction,
+    /// Quit from the tray menu: let the close request through.
+    quitting: bool,
+    seen: receiver::Seen,
+    seen_at: Option<std::time::Instant>,
 }
 
 const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x00, 0x8b, 0x77);
@@ -96,11 +104,15 @@ const K_LEGENDS: &str = "legends";
 const K_CASE: &str = "case";
 const K_SCREEN_COLOURS: &str = "screen-colours";
 const K_TAB: &str = "tab";
+const K_CLOSE: &str = "close";
 const K_SCREEN: &str = "screen";
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, tray: Option<tray::Tray>) -> Self {
         theme::install(&cc.egui_ctx);
+        if let Some(t) = &tray {
+            t.set_ctx(&cc.egui_ctx);
+        }
         let get = |k: &str| cc.storage.and_then(|s| s.get_string(k));
         let variant = match get(K_VARIANT).as_deref() {
             Some("ansi") => Variant::Ansi,
@@ -158,6 +170,11 @@ impl App {
             battery: None,
             install: Install::Idle,
             install_rx: None,
+            tray,
+            close: settings::CloseAction::from_key(&get(K_CLOSE).unwrap_or_default()),
+            quitting: false,
+            seen: receiver::Seen::default(),
+            seen_at: None,
         }
     }
 
@@ -385,6 +402,21 @@ impl App {
                     ui.add_space(8.0);
                     theme::note(ui, false, m);
                 }
+                if cfg!(target_os = "linux") {
+                    let due = self
+                        .seen_at
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
+                    if due {
+                        self.seen = receiver::scan();
+                        self.seen_at = Some(std::time::Instant::now());
+                    }
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs(2));
+                    if self.seen.dongle_only() {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(receiver::DONGLE_NOTE).color(TEXT_2));
+                    }
+                }
                 ui.add_space(26.0);
                 theme::rule(ui);
                 ui.add_space(12.0);
@@ -406,7 +438,7 @@ impl App {
                         })
                         .color(TEXT_2),
                     );
-                    let rule = udev_install::RULE_LINE;
+                    let rule = udev_install::RULE_TEXT;
                     ui.add_space(4.0);
                     theme::card_frame().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
                         ui.label(RichText::new(rule).monospace().size(12.5));
@@ -473,11 +505,44 @@ impl App {
     }
 }
 
+impl App {
+    /// Minimise, and with a tray icon also take it off the screen. Wayland
+    /// ignores hiding, so the minimise is what counts there.
+    fn hide_window(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        if self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
         if std::mem::take(&mut self.start_hidden) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            self.hide_window(ctx);
+        }
+        let events = self.tray.as_ref().map(|t| t.poll()).unwrap_or_default();
+        for e in events {
+            match e {
+                tray::TrayEvent::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                tray::TrayEvent::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.tray.is_some()
+            && self.close == settings::CloseAction::Tray
+            && !self.quitting
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_window(ctx);
         }
         if let Some(rx) = &self.install_rx {
             if let Ok(result) = rx.try_recv() {
@@ -558,6 +623,7 @@ impl eframe::App for App {
                                             &mut self.variant,
                                             &mut self.legends,
                                             &mut self.case,
+                                            self.tray.is_some().then_some(&mut self.close),
                                             &send,
                                         );
                                         if self.variant != before {
@@ -573,6 +639,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(t) = &self.tray {
+            t.shutdown();
+        }
         if self.want_fake {
             return;
         }
@@ -597,6 +666,7 @@ impl eframe::App for App {
         );
         storage.set_string(K_LEGENDS, self.legends.key().into());
         storage.set_string(K_CASE, self.case.key().into());
+        storage.set_string(K_CLOSE, self.close.key().into());
         storage.set_string(macros::STORAGE_KEY, self.macros.to_json());
         storage.set_string(lighting::STORAGE_KEY, self.lighting.to_json());
         storage.set_string(lighting::PERKEY_KEY, self.lighting.perkey_json());
@@ -636,5 +706,10 @@ fn main() -> eframe::Result {
         vsync: false,
         ..Default::default()
     };
-    eframe::run_native("ND75", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    let tray = tray::start();
+    eframe::run_native(
+        "ND75",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, tray)))),
+    )
 }

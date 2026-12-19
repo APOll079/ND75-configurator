@@ -7,6 +7,14 @@ use std::process::Command;
 
 pub const RULE_PATH: &str = "/etc/udev/rules.d/70-nd75.rules";
 pub const RULE_LINE: &str = "KERNEL==\"hidraw*\", ATTRS{idVendor}==\"36b5\", ATTRS{idProduct}==\"2ba7\", MODE=\"0660\", TAG+=\"uaccess\"";
+/// The 2.4G dongle, so it can be detected. The app never writes to it.
+pub const RULE_LINE_DONGLE: &str = "KERNEL==\"hidraw*\", ATTRS{idVendor}==\"05ac\", ATTRS{idProduct}==\"024f\", MODE=\"0660\", TAG+=\"uaccess\"";
+/// Both lines, as shown and installed.
+pub const RULE_TEXT: &str = concat!(
+    "KERNEL==\"hidraw*\", ATTRS{idVendor}==\"36b5\", ATTRS{idProduct}==\"2ba7\", MODE=\"0660\", TAG+=\"uaccess\"",
+    "\n",
+    "KERNEL==\"hidraw*\", ATTRS{idVendor}==\"05ac\", ATTRS{idProduct}==\"024f\", MODE=\"0660\", TAG+=\"uaccess\""
+);
 
 /// The rule file already exists (we don't check its contents: if someone
 /// put something else there under this name, the manual steps still apply).
@@ -27,7 +35,7 @@ pub fn pkexec_available() -> bool {
 /// call this on a background thread.
 pub fn install() -> Result<(), String> {
     let script = format!(
-        "set -e; printf '%s\\n' '{RULE_LINE}' > '{RULE_PATH}'; udevadm control --reload; udevadm trigger -s usb"
+        "set -e; printf '%s\\n' '{RULE_LINE}' '{RULE_LINE_DONGLE}' > '{RULE_PATH}'; udevadm control --reload; udevadm trigger -s usb"
     );
     let out = Command::new("pkexec")
         .args(["sh", "-c", &script])
@@ -55,6 +63,8 @@ mod tests {
     fn rule_line_matches_the_shipped_file() {
         let shipped = include_str!("../../70-nd75.rules");
         assert!(shipped.contains(RULE_LINE));
+        assert!(shipped.contains(RULE_LINE_DONGLE));
+        assert_eq!(RULE_TEXT, format!("{RULE_LINE}\n{RULE_LINE_DONGLE}"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! Per-program profiles. On Hyprland the active window's class arrives on the
-//! `.socket2` event socket (`activewindow>>class,title`). A profile is applied
+//! Per-program profiles. The active window's class comes from Hyprland's
+//! `.socket2` event socket, `swaymsg` events on Sway, `kdotool` on KDE or
+//! `xprop` on X11 (the last two are polled). A profile is applied
 //! only after the same class has been active for 2 s, and never more often
 //! than every 10 s, because applying writes to the keyboard's flash. Off by
 //! default. The watcher is its own thread, so it works while the window is
@@ -131,49 +132,237 @@ impl Debounce {
     }
 }
 
+/// Where the active window comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Hyprland,
+    Sway,
+    Kde,
+    X11,
+}
+
+/// What the choice of backend depends on.
+#[derive(Clone, Debug, Default)]
+pub struct Env {
+    pub hyprland: bool,
+    pub swaysock: bool,
+    pub swaymsg: bool,
+    pub desktop: String,
+    pub session_type: String,
+    pub display: bool,
+    pub xprop: bool,
+    pub kdotool: bool,
+}
+
+impl Env {
+    pub fn current() -> Self {
+        let var = |k: &str| std::env::var(k).unwrap_or_default();
+        Self {
+            hyprland: !var("HYPRLAND_INSTANCE_SIGNATURE").is_empty(),
+            swaysock: !var("SWAYSOCK").is_empty(),
+            swaymsg: on_path("swaymsg"),
+            desktop: var("XDG_CURRENT_DESKTOP"),
+            session_type: var("XDG_SESSION_TYPE"),
+            display: !var("DISPLAY").is_empty(),
+            xprop: on_path("xprop"),
+            kdotool: on_path("kdotool"),
+        }
+    }
+}
+
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .any(|d| d.join(name).is_file())
+}
+
+impl Backend {
+    /// The first backend that fits. Plain X11 is skipped on a Wayland
+    /// session, where it would only see XWayland windows.
+    pub fn detect(e: &Env) -> Option<Self> {
+        if e.hyprland {
+            Some(Self::Hyprland)
+        } else if e.swaysock && e.swaymsg {
+            Some(Self::Sway)
+        } else if e.kdotool && e.desktop.to_ascii_uppercase().contains("KDE") {
+            Some(Self::Kde)
+        } else if e.display && e.xprop && !e.session_type.eq_ignore_ascii_case("wayland") {
+            Some(Self::X11)
+        } else {
+            None
+        }
+    }
+}
+
+/// The window id in `_NET_ACTIVE_WINDOW(WINDOW): window id # 0x3a00007`.
+pub fn x11_active_id(out: &str) -> Option<&str> {
+    let id = out.split('#').nth(1)?.trim().split(',').next()?.trim();
+    (id.starts_with("0x") && id.trim_start_matches("0x").chars().any(|c| c != '0')).then_some(id)
+}
+
+/// The class in `WM_CLASS(STRING) = "navigator", "firefox"` (the second one).
+pub fn x11_class(out: &str) -> Option<String> {
+    let rest = out.split('=').nth(1)?;
+    let last = rest.split(',').next_back()?.trim();
+    let c = last.strip_prefix('"')?.strip_suffix('"')?;
+    Some(c.to_owned())
+}
+
+/// The class from one `swaymsg -t subscribe '["window"]'` event, for focus
+/// changes only: `app_id` on Wayland windows, else the X11 class.
+pub fn sway_class(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    if v.get("change")?.as_str()? != "focus" {
+        return None;
+    }
+    let c = v.get("container")?;
+    let id = c.get("app_id").and_then(|a| a.as_str()).unwrap_or("");
+    if !id.is_empty() {
+        return Some(id.to_owned());
+    }
+    Some(
+        c.get("window_properties")
+            .and_then(|w| w.get("class"))
+            .and_then(|a| a.as_str())
+            .unwrap_or("")
+            .to_owned(),
+    )
+}
+
+#[cfg(unix)]
+mod watch {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::Sender;
+
+    fn run(prog: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Asks once a second; sends the class when it changes.
+    fn poll(tx: &Sender<String>, mut now: impl FnMut() -> Option<String>) {
+        let mut last: Option<String> = None;
+        loop {
+            if let Some(c) = now() {
+                if last.as_deref() != Some(&c) {
+                    if tx.send(c.clone()).is_err() {
+                        return;
+                    }
+                    last = Some(c);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    fn hyprland(tx: &Sender<String>) {
+        use std::os::unix::net::UnixStream;
+        let (Some(run), Some(sig)) = (
+            std::env::var_os("XDG_RUNTIME_DIR"),
+            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
+        ) else {
+            return;
+        };
+        let sock = PathBuf::from(run)
+            .join("hypr")
+            .join(sig)
+            .join(".socket2.sock");
+        let Ok(stream) = UnixStream::connect(sock) else {
+            return;
+        };
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { return };
+            if let Some(c) = class_of(&line) {
+                if tx.send(c.to_owned()).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn sway(tx: &Sender<String>) {
+        let Ok(mut child) = Command::new("swaymsg")
+            .args(["-t", "subscribe", "-m", "[\"window\"]"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        if let Some(out) = child.stdout.take() {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if let Some(c) = sway_class(&line) {
+                    if tx.send(c).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn x11(tx: &Sender<String>) {
+        poll(tx, || {
+            let root = run("xprop", &["-root", "_NET_ACTIVE_WINDOW"])?;
+            let Some(id) = x11_active_id(&root) else {
+                return Some(String::new());
+            };
+            x11_class(&run("xprop", &["-id", id, "WM_CLASS"])?)
+        });
+    }
+
+    fn kde(tx: &Sender<String>) {
+        poll(tx, || {
+            let id = run("kdotool", &["getactivewindow"])?;
+            let class = run("kdotool", &["getwindowclassname", id.trim()])?;
+            Some(class.trim().to_owned())
+        });
+    }
+
+    /// Returns when the source ends or fails.
+    pub fn read(b: Backend, tx: &Sender<String>) {
+        match b {
+            Backend::Hyprland => hyprland(tx),
+            Backend::Sway => sway(tx),
+            Backend::X11 => x11(tx),
+            Backend::Kde => kde(tx),
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn spawn(send: crate::worker::Handle) {
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixStream;
-    let (Some(run), Some(sig)) = (
-        std::env::var_os("XDG_RUNTIME_DIR"),
-        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
-    ) else {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let Some(backend) = Backend::detect(&Env::current()) else {
         return;
     };
-    let sock = PathBuf::from(run)
-        .join("hypr")
-        .join(sig)
-        .join(".socket2.sock");
     let _ = std::thread::Builder::new()
         .name("nd75-windows".into())
         .spawn(move || loop {
-            let Ok(stream) = UnixStream::connect(&sock) else {
-                std::thread::sleep(Duration::from_secs(5));
-                continue;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let mut reader = BufReader::new(stream);
+            let (tx, rx) = channel();
+            let _ = std::thread::Builder::new()
+                .name("nd75-windows-src".into())
+                .spawn(move || watch::read(backend, &tx));
             let mut db = Debounce::default();
             let mut applied: Option<String> = None;
-            let mut line = String::new();
             loop {
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if line.ends_with('\n') {
-                            if let Some(c) = class_of(&line) {
-                                db.changed(c, Instant::now());
-                            }
-                            line.clear();
-                        }
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(_) => break,
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(c) => db.changed(&c, Instant::now()),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
                 let now = Instant::now();
                 let Some(class) = db.due(now) else { continue };
@@ -193,7 +382,7 @@ pub fn spawn(send: crate::worker::Handle) {
                     send.send(crate::worker::Cmd::ApplyProfile(Box::new(p)));
                 }
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(5));
         });
 }
 
@@ -213,6 +402,93 @@ mod tests {
         assert_eq!(class_of("activewindow>>,\n"), Some(""));
         assert_eq!(class_of("workspace>>2\n"), None);
         assert_eq!(class_of("activewindowv2>>abc\n"), None);
+    }
+
+    fn env() -> Env {
+        Env::default()
+    }
+
+    #[test]
+    fn picks_the_backend_from_the_environment() {
+        assert_eq!(Backend::detect(&env()), None);
+        let hypr = Env {
+            hyprland: true,
+            swaysock: true,
+            swaymsg: true,
+            ..env()
+        };
+        assert_eq!(Backend::detect(&hypr), Some(Backend::Hyprland));
+        let sway = Env {
+            swaysock: true,
+            swaymsg: true,
+            display: true,
+            xprop: true,
+            ..env()
+        };
+        assert_eq!(Backend::detect(&sway), Some(Backend::Sway));
+        let no_msg = Env {
+            swaysock: true,
+            ..env()
+        };
+        assert_eq!(Backend::detect(&no_msg), None);
+        let kde = Env {
+            kdotool: true,
+            desktop: "KDE".into(),
+            session_type: "wayland".into(),
+            ..env()
+        };
+        assert_eq!(Backend::detect(&kde), Some(Backend::Kde));
+        let x11 = Env {
+            display: true,
+            xprop: true,
+            session_type: "x11".into(),
+            ..env()
+        };
+        assert_eq!(Backend::detect(&x11), Some(Backend::X11));
+        // KDE on X11 without kdotool still works through xprop.
+        let kde_x = Env {
+            desktop: "KDE".into(),
+            ..x11.clone()
+        };
+        assert_eq!(Backend::detect(&kde_x), Some(Backend::X11));
+        // XWayland alone isn't enough.
+        let xwl = Env {
+            session_type: "wayland".into(),
+            ..x11
+        };
+        assert_eq!(Backend::detect(&xwl), None);
+    }
+
+    #[test]
+    fn parses_x11_output() {
+        assert_eq!(
+            x11_active_id("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x3a00007\n"),
+            Some("0x3a00007")
+        );
+        assert_eq!(
+            x11_active_id("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x0\n"),
+            None
+        );
+        assert_eq!(x11_active_id("_NET_ACTIVE_WINDOW:  not found.\n"), None);
+        assert_eq!(
+            x11_class("WM_CLASS(STRING) = \"navigator\", \"firefox\"\n"),
+            Some("firefox".into())
+        );
+        assert_eq!(x11_class("WM_CLASS:  not found.\n"), None);
+    }
+
+    #[test]
+    fn parses_sway_events() {
+        let ev = |change: &str, c: &str| format!(r#"{{"change":"{change}","container":{c}}}"#);
+        let wl = ev("focus", r#"{"app_id":"foot","window_properties":null}"#);
+        assert_eq!(sway_class(&wl), Some("foot".into()));
+        let x = ev(
+            "focus",
+            r#"{"app_id":null,"window_properties":{"class":"Gimp"}}"#,
+        );
+        assert_eq!(sway_class(&x), Some("Gimp".into()));
+        assert_eq!(sway_class(&ev("title", r#"{"app_id":"foot"}"#)), None);
+        assert_eq!(sway_class("not json"), None);
     }
 
     #[test]
