@@ -848,6 +848,7 @@ impl LightingTab {
                     ("Left to right", Direction::Horizontal),
                     ("Top to bottom", Direction::Vertical),
                     ("Diagonal", Direction::Diagonal),
+                    ("Centre out", Direction::Radial),
                 ] {
                     if theme::secondary(ui, text, some).clicked() {
                         self.begin_edit();
@@ -860,6 +861,24 @@ impl LightingTab {
                             }
                         }
                         self.remember_later(from);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Rainbow").color(MUTED).size(13.5));
+                for (text, dir) in [
+                    ("Left to right", Direction::Horizontal),
+                    ("Top to bottom", Direction::Vertical),
+                    ("Centre out", Direction::Radial),
+                ] {
+                    if theme::secondary(ui, text, some).clicked() {
+                        self.begin_edit();
+                        for (slot, c) in lighting_tools::rainbow(layout, &self.selection, dir) {
+                            if let Some(led) = led_slot(slot) {
+                                self.put(led, c);
+                            }
+                        }
                     }
                 }
             });

@@ -53,7 +53,7 @@ fn tft_constants_and_begin_packet() {
 fn chunking_header_and_padding() {
     let chunks = chunk_image(&[1, 2, 3], &[7, 9]);
     assert_eq!(chunks.len(), 1);
-    assert_eq!(&chunks[0][..3], &[2, 7, 9]);
+    assert_eq!(&chunks[0][..3], &[2, 9, 7]);
     assert_eq!(chunks[0][3], 0xff);
     assert_eq!(&chunks[0][256..259], &[1, 2, 3]);
     assert_eq!(chunks[0][259], 0xff);
@@ -81,4 +81,20 @@ fn rgba_to_rgb565_little_endian() {
 #[should_panic(expected = "multiple of 4")]
 fn rgba_length_must_be_multiple_of_4() {
     rgba_to_rgb565(&[0; 3]);
+}
+
+#[test]
+fn delays_are_ticks_of_two_ms_within_the_keyboards_range() {
+    assert_eq!(TICK_MS, 2);
+    assert_eq!(ticks_from_ms(0), MIN_TICKS);
+    assert_eq!(ticks_from_ms(40), MIN_TICKS);
+    assert_eq!(ticks_from_ms(100), 50);
+    assert_eq!(ticks_from_ms(5000), 255);
+}
+
+#[test]
+fn each_header_wait_belongs_to_the_next_frame() {
+    let pixels = vec![0u8; FRAME_BYTES * 3];
+    let c = chunk_image(&pixels, &[10, 20, 30]);
+    assert_eq!(&c[0][..4], &[3, 20, 30, 10]);
 }

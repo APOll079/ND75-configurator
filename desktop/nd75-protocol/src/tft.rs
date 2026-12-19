@@ -27,9 +27,24 @@ pub fn tft_begin_packet(chunk_count: usize) -> Packet {
     p
 }
 
+/// One firmware delay tick, in milliseconds.
+pub const TICK_MS: u32 = 2;
+/// Shortest wait the keyboard keeps between frames, in ticks (about 50 ms);
+/// anything lower is played as this.
+pub const MIN_TICKS: u8 = 25;
+
+/// A wait in milliseconds as the byte the keyboard stores: ticks of
+/// [`TICK_MS`], from [`MIN_TICKS`] to 255 (about 510 ms).
+pub fn ticks_from_ms(ms: u32) -> u8 {
+    (ms / TICK_MS).clamp(MIN_TICKS as u32, 255) as u8
+}
+
 /// Split RGB565 pixel data (all frames concatenated) into 4096-byte chunks.
 /// Chunk 0 starts with `[frame_count, delay_0.., 0xFF padding]` (256 bytes),
 /// then pixels. Unused space is 0xFF. `frame_delays` empty counts as 1 frame.
+/// `frame_delays[i]` is how long frame `i` is shown, in ticks. The keyboard
+/// reads header byte `1 + k` as the wait before frame `k + 1`, so the list
+/// is stored shifted by one (the last wait goes with the loop back to frame 0).
 pub fn chunk_image(pixel_data: &[u8], frame_delays: &[u8]) -> Vec<Vec<u8>> {
     let frame_count = frame_delays.len().max(1);
     let chunk_count = (pixel_data.len() + TFT_HEADER_BYTES).div_ceil(TFT_CHUNK_BYTES);
@@ -38,7 +53,8 @@ pub fn chunk_image(pixel_data: &[u8], frame_delays: &[u8]) -> Vec<Vec<u8>> {
     for i in 0..frame_count {
         // Like the TS, a header slot past 255 would overlap pixel data; the
         // firmware caps GIFs at 60 frames.
-        chunks[0][1 + i] = frame_delays.get(i).copied().unwrap_or(0);
+        let shown = (i + 1) % frame_count;
+        chunks[0][1 + i] = frame_delays.get(shown).copied().unwrap_or(0);
     }
     // Pixels start at offset 256 of chunk 0 and are contiguous afterwards.
     for (pos, &b) in (TFT_HEADER_BYTES..).zip(pixel_data) {

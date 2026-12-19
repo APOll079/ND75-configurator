@@ -158,12 +158,20 @@ pub struct KeymapTab {
     open_dialog: Option<OpenDialog>,
     /// When the system file dialog was started.
     pick_started: Option<std::time::Instant>,
+    /// Key tester: keys held now and keys pressed since it was switched on.
+    testing: bool,
+    down: std::collections::HashSet<usize>,
+    seen: std::collections::HashSet<usize>,
+    /// Keys only known from the character they typed, held for a moment.
+    pulses: HashMap<usize, std::time::Instant>,
 }
 
 /// Open config: type a path, or pick from the saved configs.
 struct OpenDialog {
     official: bool,
     path: String,
+    /// Name for saving the keyboard's current keymap as a preset.
+    name: String,
     files: Vec<(std::path::PathBuf, String)>,
 }
 
@@ -193,6 +201,7 @@ impl OpenDialog {
         Self {
             official,
             path: String::new(),
+            name: String::new(),
             files,
         }
     }
@@ -248,6 +257,10 @@ impl KeymapTab {
             official_next: false,
             open_dialog: None,
             pick_started: None,
+            testing: false,
+            down: Default::default(),
+            seen: Default::default(),
+            pulses: Default::default(),
         }
     }
 
@@ -502,6 +515,7 @@ impl KeymapTab {
         let mut open: Option<std::path::PathBuf> = None;
         let mut browse = false;
         let mut close = false;
+        let mut save_as: Option<String> = None;
         let title = if d.official {
             "Import official profile"
         } else {
@@ -533,6 +547,20 @@ impl KeymapTab {
                     }
                 });
                 ui.add_space(8.0);
+                if !d.official {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut d.name)
+                                .hint_text("Save the keyboard's keymap as…")
+                                .desired_width(340.0),
+                        );
+                        if theme::secondary(ui, "Save preset", !d.name.trim().is_empty()).clicked()
+                        {
+                            save_as = Some(d.name.trim().to_string());
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
                 ui.label(RichText::new("Saved configs").color(MUTED).size(13.5));
                 if d.files.is_empty() {
                     ui.label(RichText::new("None yet.").color(MUTED));
@@ -551,6 +579,17 @@ impl KeymapTab {
                     close = true;
                 }
             });
+        if let Some(name) = save_as {
+            if let ReadState::Ok(r) = &self.read {
+                self.config_note = Some(
+                    match crate::config_file::save_named(&name, &r.raw_base, &r.raw_fn) {
+                        Ok(p) => (true, format!("Preset saved to {}", p.display())),
+                        Err(e) => (false, format!("Couldn't save the preset: {e}")),
+                    },
+                );
+            }
+            close = true;
+        }
         if browse {
             self.pick_config(ctx, d.official);
         } else if let Some(p) = open {
@@ -728,6 +767,18 @@ impl KeymapTab {
             if theme::segmented(ui, "Layer", &mut fn_on, &[(false, "Base"), (true, "Fn")]) {
                 self.layer = if fn_on { Layer::Fn } else { Layer::Base };
             }
+            let mut tester = self.testing;
+            if theme::segmented(
+                ui,
+                "Key tester",
+                &mut tester,
+                &[(false, "Off"), (true, "On")],
+            ) {
+                self.testing = tester;
+                self.down.clear();
+                self.seen.clear();
+                self.pulses.clear();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let t = match &self.read {
                     ReadState::Ok(r) => format!("Read from the keyboard at {}", r.at),
@@ -804,6 +855,23 @@ impl KeymapTab {
             }
         }
 
+        let mut test_colors: HashMap<usize, egui::Color32> = HashMap::new();
+        if self.testing {
+            ui.label(
+                RichText::new(
+                    "Press keys. Shift, Ctrl and Alt light both sides. Caps Lock, Fn and Win can't be seen.",
+                )
+                .color(MUTED),
+            );
+            self.track_keys(ui.ctx(), layout, legends);
+            for s in &self.seen {
+                test_colors.insert(*s, egui::Color32::from_rgba_unmultiplied(0, 139, 119, 150));
+            }
+            for s in &self.down {
+                test_colors.insert(*s, egui::Color32::from_rgb(0xff, 0x7a, 0x00));
+            }
+            ui.ctx().request_repaint();
+        }
         let layer_now = self.layer;
         let can_swap = move |slot: usize| Self::can_swap(layer_now, slot);
         let swappable = (ok && !self.busy() && self.pending.is_none() && self.picker.is_none())
@@ -815,9 +883,9 @@ impl KeymapTab {
             overrides: &overrides,
             built_in: &built_in,
             fn_layer: self.layer == Layer::Fn,
-            colors: None,
-            clickable: true,
-            swappable,
+            colors: self.testing.then_some(&test_colors),
+            clickable: !self.testing,
+            swappable: if self.testing { None } else { swappable },
         }
         .show_drag(ui);
         if let Some(slot) = clicked {
@@ -840,6 +908,89 @@ impl KeymapTab {
 
         self.picker_ui(ui.ctx(), layout, legends);
         self.confirm_ui(ui.ctx(), layout, legends, send);
+    }
+
+    /// Follow the OS key events: which board keys are held, and which have
+    /// been pressed since the tester was switched on.
+    fn track_keys(&mut self, ctx: &egui::Context, layout: &LayoutDef, legends: LegendSet) {
+        let map = match &self.read {
+            ReadState::Ok(r) => Some(r.map(self.layer)),
+            _ => None,
+        };
+        let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        // The two ISO keys have no key event; they are known by what they type.
+        let now = std::time::Instant::now();
+        for e in &events {
+            if let egui::Event::Text(t) = e {
+                for c in t.chars() {
+                    let u = nd75_data::typing::usage_of_char(c, legends);
+                    if let Some(u @ (0x32 | 0x64)) = u {
+                        for s in crate::key_tester::slots_for(layout, map, u) {
+                            self.pulses.insert(s, now);
+                            self.seen.insert(s);
+                        }
+                    }
+                }
+            }
+        }
+        let gone: Vec<usize> = self
+            .pulses
+            .iter()
+            .filter(|(_, t)| now.duration_since(**t) >= std::time::Duration::from_millis(250))
+            .map(|(s, _)| *s)
+            .collect();
+        for s in gone {
+            self.pulses.remove(&s);
+            self.down.remove(&s);
+        }
+        for s in self.pulses.keys() {
+            self.down.insert(*s);
+        }
+        for e in events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat: false,
+                ..
+            } = e
+            {
+                let Some(u) = crate::key_tester::usage_of(physical_key.unwrap_or(key)) else {
+                    continue;
+                };
+                for s in crate::key_tester::slots_for(layout, map, u) {
+                    if pressed {
+                        self.down.insert(s);
+                        self.seen.insert(s);
+                    } else {
+                        self.down.remove(&s);
+                    }
+                }
+            }
+        }
+        // The OS reports modifiers as a state, not as key events, and not per side.
+        let mut held = Vec::new();
+        for (on, pair) in [
+            (mods.shift, [0xe1, 0xe5]),
+            (mods.ctrl, [0xe0, 0xe4]),
+            (mods.alt, [0xe2, 0xe6]),
+        ] {
+            let slots: Vec<usize> = pair
+                .iter()
+                .flat_map(|u| crate::key_tester::slots_for(layout, map, *u))
+                .collect();
+            for s in slots {
+                if on {
+                    held.push(s);
+                } else {
+                    self.down.remove(&s);
+                }
+            }
+        }
+        for s in held {
+            self.down.insert(s);
+            self.seen.insert(s);
+        }
     }
 
     fn details(&mut self, ui: &mut Ui, k: &PhysicalKey, legends: LegendSet) {
@@ -1182,6 +1333,31 @@ impl KeymapTab {
         let busy = matches!(self.write, WriteStatus::Busy(_));
         let from = key.map(|k| read_slot_bytes(read.raw(p.layer()), k.slot));
         let expect = Box::new(*read.raw(p.layer()));
+        // What a Load changes on the layer being written: key, now, new.
+        let load_rows: Vec<(String, String, String)> = match &p {
+            Pending::Load { layer, target, .. } => {
+                let now = read.raw(*layer);
+                changed_slots(now, target)
+                    .into_iter()
+                    .map(|s| {
+                        let name = layout
+                            .keys
+                            .iter()
+                            .find(|k| k.slot == s)
+                            .map(|k| printed_legend(k, legends).label)
+                            .unwrap_or_else(|| format!("slot {s}"));
+                        let show = |l: &Layer9| {
+                            binding_label(
+                                &nd75_protocol::keymap::decode_binding(read_slot_bytes(l, s)),
+                                legends,
+                            )
+                        };
+                        (name, show(now), show(target))
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let mut confirm = false;
         let mut cancel = false;
         let mut save = false;
@@ -1225,6 +1401,23 @@ impl KeymapTab {
                     }
                     for l in lines {
                         ui.label(l);
+                    }
+                    if !load_rows.is_empty() {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                            egui::Grid::new("load-diff").num_columns(3).spacing([20.0, 5.0]).show(ui, |ui| {
+                                ui.label(RichText::new("Key").color(MUTED));
+                                ui.label(RichText::new("Now").color(MUTED));
+                                ui.label(RichText::new("New").color(MUTED));
+                                ui.end_row();
+                                for (k, a, b) in &load_rows {
+                                    ui.label(k);
+                                    ui.label(a);
+                                    ui.label(b);
+                                    ui.end_row();
+                                }
+                            });
+                        });
                     }
                     if !skipped.is_empty() {
                         ui.add_space(6.0);

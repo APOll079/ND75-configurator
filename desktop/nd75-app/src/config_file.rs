@@ -103,6 +103,30 @@ pub fn save(base: &Layer9, fn_layer: &Layer9) -> std::io::Result<PathBuf> {
     write_config(&folder(), "nd75-config", "%Y%m%d%H%M%S", base, fn_layer)
 }
 
+/// A named preset: `<folder>/<name>.json`. Characters a file name can't hold
+/// become `-`; an existing preset of that name is replaced.
+pub fn save_named(name: &str, base: &Layer9, fn_layer: &Layer9) -> std::io::Result<PathBuf> {
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || " -_.()".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let clean = clean.trim_matches(|c| c == '.' || c == ' ');
+    if clean.is_empty() {
+        return Err(std::io::Error::other("give it a name"));
+    }
+    let path = write_config(&folder(), clean, "", base, fn_layer)?;
+    let target = folder().join(format!("{clean}.json"));
+    std::fs::rename(&path, &target)?;
+    Ok(target)
+}
+
 /// How many automatic backups are kept.
 const KEEP_BACKUPS: usize = 10;
 
@@ -153,7 +177,11 @@ fn write_config(
         "keyboardJson1": as_official(fn_layer),
     });
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("{prefix}-{}.json", now.format(stamp)));
+    let path = if stamp.is_empty() {
+        dir.join(format!("{prefix}.tmp.json"))
+    } else {
+        dir.join(format!("{prefix}-{}.json", now.format(stamp)))
+    };
     std::fs::write(
         &path,
         serde_json::to_string_pretty(&data).unwrap_or_default(),

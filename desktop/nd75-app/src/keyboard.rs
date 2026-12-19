@@ -340,6 +340,14 @@ impl Keyboard<'_> {
             } else {
                 None
             };
+            let resp = match resp {
+                Some(r) if k.slot == nd75_data::layout::ISO_LESS_SLOT => Some(r.on_hover_text(
+                    "This key couldn't be changed, because Chilkey sold an ISO keyboard and \
+                     built software with no entry for its ISO key. Total garbage, Chilkey. \
+                     It's fixed now.",
+                )),
+                r => r,
+            };
             let hovered = resp.as_ref().is_some_and(|r| r.hovered());
             rects.push((k.slot, geo.skirt_bounds()));
             if opts.brush && (opts.enabled)(k.slot) {

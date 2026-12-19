@@ -127,7 +127,7 @@ pub const MAX_TEXT_CHARS: usize = 120;
 const TEXT_PAD: f32 = 5.0;
 /// Frames of a scroll, and the wait after each (the same unit as a GIF's).
 pub const MAX_SCROLL_FRAMES: usize = 60;
-pub const SCROLL_DELAY: u8 = 100;
+pub const SCROLL_DELAY: u8 = 50;
 /// Most a scroll moves between two frames, so it stays readable.
 const MAX_SCROLL_STEP: usize = 10;
 const SCROLL_SIZE: f32 = 26.0;

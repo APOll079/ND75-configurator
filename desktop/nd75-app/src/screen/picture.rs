@@ -3,6 +3,7 @@ use super::raster::{H, W};
 use image::{
     codecs::gif::GifDecoder, imageops, AnimationDecoder, ImageFormat, ImageReader, RgbaImage,
 };
+use nd75_protocol::tft::ticks_from_ms;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
@@ -67,7 +68,7 @@ pub struct Picture {
     pub path: PathBuf,
     /// The frames as read, shrunk if large.
     source: Vec<RgbaImage>,
-    /// Per-frame delay in ms, clamped to a byte (what the keyboard stores).
+    /// Per-frame delay in keyboard ticks (what it stores, see `tft::ticks_from_ms`).
     pub delays: Vec<u8>,
     pub edit: Edit,
     /// The edited 135x240 RGBA frames, drawn when first needed.
@@ -188,7 +189,7 @@ pub fn load(path: &Path) -> Result<Picture, String> {
         for f in dec.into_frames().take(MAX_FRAMES) {
             let f = f.map_err(bad)?;
             let (n, d) = f.delay().numer_denom_ms();
-            delays.push((n as f32 / d.max(1) as f32).round().clamp(0.0, 255.0) as u8);
+            delays.push(ticks_from_ms((n as f32 / d.max(1) as f32).round() as u32));
             frames.push(shrink(f.into_buffer(), 480));
         }
         (frames, delays)

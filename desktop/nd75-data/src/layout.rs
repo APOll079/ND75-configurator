@@ -18,7 +18,7 @@ pub struct PhysicalKey {
     pub iso_enter: bool,
 }
 
-/// Drawn but has no slot (ISO key left of Z).
+/// Drawn but has no keymap slot (none at present).
 #[derive(Clone, Debug)]
 pub struct FixedKey {
     pub label: &'static str,
@@ -273,13 +273,11 @@ fn row4_tail() -> Vec<Def> {
 fn row4(iso: bool) -> Vec<PhysicalKey> {
     let mut defs = vec![dw(4, 9, "SHIFT", if iso { 5 } else { 9 }, 0xe1)];
     if iso {
-        // Placeholder for the slotless FixedKey so columns advance.
-        defs.push(d(255, 255, "", 0));
+        // The ISO key left of Z: slot 108, which the official layout omits.
+        defs.push(ds(6, 12, "<", ">", HID_NON_US_BACKSLASH));
     }
     defs.extend(row4_tail());
-    let mut keys = layout_row(4, defs, None);
-    keys.retain(|k| k.page != 255);
-    keys
+    layout_row(4, defs, None)
 }
 
 fn row5() -> Vec<PhysicalKey> {
@@ -306,8 +304,8 @@ pub const HID_NON_US_HASH: u8 = 0x32;
 pub const HID_NON_US_BACKSLASH: u8 = 0x64;
 /// Slot of the ISO key between ' and Enter (page 6, pageNumber 11).
 pub const ISO_HASH_SLOT: usize = 6 * 16 + 11;
-/// Per-key slot of the ISO `<` key's LED (LED 85, between Left Shift and Z).
-pub const ISO_LESS_LED: usize = 7 * 16 - 1;
+/// Slot of the ISO key left of Z (page 6, pageNumber 12).
+pub const ISO_LESS_SLOT: usize = 6 * 16 + 12;
 /// Slot of the ANSI backslash (page 4, pageNumber 3), absent on ISO.
 pub const ANSI_BACKSLASH_SLOT: usize = 4 * 16 + 3;
 
@@ -319,21 +317,7 @@ pub fn layout(v: Variant) -> LayoutDef {
     keys.extend(if iso { row3_iso() } else { row3_ansi() });
     keys.extend(row4(iso));
     keys.extend(row5());
-    let fixed_keys = if iso {
-        vec![FixedKey {
-            label: "<",
-            sublabel: Some(">"),
-            row: 4,
-            col: 5,
-            width: U,
-            usage: Some(HID_NON_US_BACKSLASH),
-            note: "This key can't be changed, because Chilkey sold an ISO keyboard and built \
-                   software with no entry for its ISO key. Total garbage, Chilkey.",
-            led: Some(ISO_LESS_LED),
-        }]
-    } else {
-        Vec::new()
-    };
+    let fixed_keys = Vec::new();
     let f_row_gap = 1;
     LayoutDef {
         variant: v,

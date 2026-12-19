@@ -2,10 +2,11 @@ use nd75_data::labels::{binding_label, binding_raw, is_unbound};
 use nd75_data::layout::{
     layout, row_y, LayoutDef, PhysicalKey, Variant, FN_SLOT, ISO_ENTER_BOTTOM,
 };
-use nd75_data::legends::{printed_fixed_legend, printed_legend, LegendSet};
+use nd75_data::legends::{printed_legend, LegendSet};
 use nd75_data::{KeyBinding, KeyPage};
 
 const ISO_HASH_SLOT: usize = 6 * 16 + 11;
+const ISO_LESS_SLOT: usize = 6 * 16 + 12;
 const ANSI_BACKSLASH_SLOT: usize = 4 * 16 + 3;
 
 // page.pageNumber of every key in the official ISO export, row by row.
@@ -56,6 +57,8 @@ fn iso_uses_exactly_the_official_slots_minus_the_ansi_backslash() {
         .filter(|s| **s != "4.3")
         .map(|s| s.to_string())
         .collect();
+    // The `<` key (slot 108) is not in the official layout.
+    expected.push("6.12".into());
     expected.sort();
     let mut got: Vec<String> = iso().keys.iter().map(id).collect();
     got.sort();
@@ -113,14 +116,15 @@ fn iso_enter_is_5_5_in_rows_2_3() {
 }
 
 #[test]
-fn iso_left_shift_split_with_slotless_key_sending_0x64() {
+fn iso_left_shift_split_with_the_less_key_on_slot_108_sending_0x64() {
     let d = iso();
     let shift = slot(&d, 4 * 16 + 9);
     let z = slot(&d, 4 * 16 + 10);
     assert_eq!((shift.row, shift.col, shift.width), (4, 0, 5));
-    assert_eq!(d.fixed_keys.len(), 1);
-    let f = &d.fixed_keys[0];
-    assert_eq!((f.row, f.col, f.width, f.usage), (4, 5, 4, Some(0x64)));
+    assert!(d.fixed_keys.is_empty());
+    let f = slot(&d, ISO_LESS_SLOT);
+    assert_eq!((f.row, f.col, f.width), (4, 5, 4));
+    assert_eq!(f.default_base, KeyBinding::key(0x64));
     assert_eq!(z.col, 9);
 }
 
@@ -246,7 +250,7 @@ fn ansi_is_unchanged() {
     assert!(a.keys.iter().any(|k| k.slot == ANSI_BACKSLASH_SLOT));
     assert!(a.fixed_keys.is_empty());
     assert_eq!(a.keys.len(), 80);
-    assert_eq!(iso().keys.len(), 80);
+    assert_eq!(iso().keys.len(), 81);
     assert_eq!((a.width, a.height, a.f_row_gap), (64, 25, 1));
     let i = iso();
     assert_eq!((i.name, i.width, i.height, i.f_row_gap), ("ISO", 64, 25, 1));
@@ -287,7 +291,7 @@ fn swedish_legends_on_default_set() {
         printed_legend(slot(&d, 4 * 16 + 11), LegendSet::Swedish).label,
         "X"
     );
-    let f = printed_fixed_legend(&d.fixed_keys[0], LegendSet::Swedish);
+    let f = printed_legend(slot(&d, ISO_LESS_SLOT), LegendSet::Swedish);
     assert_eq!((f.label.as_str(), f.altgr.as_deref()), ("<", Some("|")));
 }
 

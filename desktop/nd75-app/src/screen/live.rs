@@ -37,7 +37,7 @@ pub struct Frames {
 /// Frames of an animated colour theme, and the wait after each. The colours
 /// go round once in about four seconds, like the preview.
 pub const ANIM_FRAMES: usize = 40;
-pub const ANIM_DELAY: u8 = 100;
+pub const ANIM_DELAY: u8 = 50;
 
 impl Frames {
     pub fn one(c: Canvas) -> Self {

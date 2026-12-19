@@ -8,6 +8,7 @@
 mod background;
 mod colour_picker;
 mod config_file;
+mod key_tester;
 mod keyboard;
 mod keymap;
 mod light_preview;

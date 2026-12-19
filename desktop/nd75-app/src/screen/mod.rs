@@ -21,7 +21,7 @@ use eframe::egui::{
 };
 pub use live::{fetch_remote, is_remote, job_frames, Frames, Live, Remote};
 use live::{ANIM_DELAY, ANIM_FRAMES};
-use nd75_protocol::tft::{rgba_to_rgb565, SCREEN_HEIGHT, SCREEN_WIDTH};
+use nd75_protocol::tft::{rgba_to_rgb565, SCREEN_HEIGHT, SCREEN_WIDTH, TICK_MS};
 use picture::Picture;
 use raster::{Canvas, HAlign, VAlign};
 use std::collections::HashMap;
@@ -1166,7 +1166,8 @@ impl ScreenTab {
         if self.mode == Mode::Picture {
             if let Some(p) = &self.picture {
                 if p.len() > 1 {
-                    let delay = Duration::from_millis((p.delays[self.frame] as u64).max(40));
+                    let delay = Duration::from_millis(p.delays[self.frame] as u64 * TICK_MS as u64)
+                        .max(Duration::from_millis(40));
                     if now.duration_since(self.frame_at) >= delay {
                         self.frame = (self.frame + 1) % p.len();
                         self.frame_at = now;
@@ -1177,7 +1178,7 @@ impl ScreenTab {
             }
         }
         if let Some(plan) = self.scroll_plan() {
-            let every = Duration::from_millis(widgets::SCROLL_DELAY as u64);
+            let every = Duration::from_millis(widgets::SCROLL_DELAY as u64 * TICK_MS as u64);
             if now.duration_since(self.scroll_at) >= every {
                 self.scroll_frame = (self.scroll_frame + 1) % plan.frames;
                 self.scroll_at = now;

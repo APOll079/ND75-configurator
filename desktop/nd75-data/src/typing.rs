@@ -168,6 +168,11 @@ fn table(set: LegendSet) -> HashMap<char, Press> {
     map
 }
 
+/// The key (HID usage) that types `c` on this layout, if any.
+pub fn usage_of_char(c: char, set: LegendSet) -> Option<u8> {
+    table(set).get(&c).map(|p| p.usage)
+}
+
 /// Key down/up steps that type `text`. Shift and AltGr are held across
 /// neighbouring characters that need them.
 pub fn text_to_steps(text: &str, set: LegendSet) -> Typed {

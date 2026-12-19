@@ -27,6 +27,10 @@ pub fn has_led(slot: usize) -> bool {
 /// confirmed). Slot 67 is the ANSI `\` key's LED, not used by an ISO key.
 const ISO_HASH_SLOT: usize = 107;
 const ISO_HASH_LED: usize = 110;
+/// The ISO `<` key (left of Z) has keymap slot 108, also without an LED
+/// entry; its LED is the table's slot 111 (hardware confirmed).
+const ISO_LESS_SLOT: usize = 108;
+const ISO_LESS_LED: usize = 111;
 
 /// The per-key page slot that lights the key with keymap slot `slot`.
 pub fn led_slot(slot: usize) -> Option<usize> {
@@ -34,6 +38,8 @@ pub fn led_slot(slot: usize) -> Option<usize> {
         Some(slot)
     } else if slot == ISO_HASH_SLOT {
         Some(ISO_HASH_LED)
+    } else if slot == ISO_LESS_SLOT {
+        Some(ISO_LESS_LED)
     } else {
         None
     }

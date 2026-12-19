@@ -128,6 +128,8 @@ pub enum Direction {
     Horizontal,
     Vertical,
     Diagonal,
+    /// From the middle of the selection outwards.
+    Radial,
 }
 
 fn to_linear(c: u8) -> f32 {
@@ -148,6 +150,42 @@ fn to_srgb(l: f32) -> u8 {
     (c.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// Where each selected key sits along the gradient, 0 to 1.
+fn spread(layout: &LayoutDef, selection: &HashSet<usize>, dir: Direction) -> Vec<(usize, f32)> {
+    let keys: Vec<Item> = items(layout)
+        .into_iter()
+        .filter(|k| selection.contains(&k.slot))
+        .collect();
+    let xy = |k: &Item| ((k.col as f32 + k.width as f32 / 2.0) / 4.0, k.row as f32);
+    let n = keys.len().max(1) as f32;
+    let (cx, cy) = keys.iter().fold((0.0, 0.0), |a, k| {
+        let (x, y) = xy(k);
+        (a.0 + x / n, a.1 + y / n)
+    });
+    let pos = |k: &Item| {
+        let (x, y) = xy(k);
+        match dir {
+            Direction::Horizontal => x,
+            Direction::Vertical => y,
+            Direction::Diagonal => x + y,
+            // Rows are taller than the columns are wide.
+            Direction::Radial => ((x - cx).powi(2) + ((y - cy) * 1.5).powi(2)).sqrt(),
+        }
+    };
+    let lo = keys.iter().map(pos).fold(f32::MAX, f32::min);
+    let hi = keys.iter().map(pos).fold(f32::MIN, f32::max);
+    keys.iter()
+        .map(|k| {
+            let t = if hi > lo {
+                (pos(k) - lo) / (hi - lo)
+            } else {
+                0.0
+            };
+            (k.slot, t)
+        })
+        .collect()
+}
+
 /// Colours for the selected keys, blending from `from` to `to` across the
 /// selection in linear light. Returns (selection id, colour).
 pub fn gradient(
@@ -157,34 +195,15 @@ pub fn gradient(
     to: [u8; 3],
     dir: Direction,
 ) -> Vec<(usize, [u8; 3])> {
-    let pos = |k: &Item| {
-        let x = (k.col as f32 + k.width as f32 / 2.0) / 4.0;
-        let y = k.row as f32;
-        match dir {
-            Direction::Horizontal => x,
-            Direction::Vertical => y,
-            Direction::Diagonal => x + y,
-        }
-    };
-    let keys: Vec<Item> = items(layout)
+    spread(layout, selection, dir)
         .into_iter()
-        .filter(|k| selection.contains(&k.slot))
-        .collect();
-    let lo = keys.iter().map(&pos).fold(f32::MAX, f32::min);
-    let hi = keys.iter().map(&pos).fold(f32::MIN, f32::max);
-    keys.iter()
-        .map(|k| {
-            let t = if hi > lo {
-                (pos(k) - lo) / (hi - lo)
-            } else {
-                0.0
-            };
+        .map(|(slot, t)| {
             let mix = |a: u8, b: u8| {
                 let (a, b) = (to_linear(a), to_linear(b));
                 to_srgb(a + (b - a) * t)
             };
             (
-                k.slot,
+                slot,
                 [
                     mix(from[0], to[0]),
                     mix(from[1], to[1]),
@@ -193,6 +212,32 @@ pub fn gradient(
             )
         })
         .collect()
+}
+
+/// Every hue from red to violet across the selection.
+pub fn rainbow(
+    layout: &LayoutDef,
+    selection: &HashSet<usize>,
+    dir: Direction,
+) -> Vec<(usize, [u8; 3])> {
+    spread(layout, selection, dir)
+        .into_iter()
+        .map(|(slot, t)| (slot, hue(t * 300.0)))
+        .collect()
+}
+
+/// Full-strength colour at this hue (degrees).
+fn hue(h: f32) -> [u8; 3] {
+    let x = 1.0 - ((h / 60.0) % 2.0 - 1.0).abs();
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    [r, g, b].map(|c: f32| (c * 255.0).round() as u8)
 }
 
 #[cfg(test)]
@@ -241,10 +286,24 @@ mod tests {
     }
 
     #[test]
+    fn radial_starts_in_the_middle_and_rainbow_covers_the_hues() {
+        let l = layout(Variant::Iso);
+        let sel = all_keys(&l);
+        let g = gradient(&l, &sel, [0, 0, 0], [255, 255, 255], Direction::Radial);
+        assert_eq!(g.len(), sel.len());
+        assert!(g.iter().any(|(_, c)| c[0] == 0));
+        assert!(g.iter().any(|(_, c)| c[0] == 255));
+        let r = rainbow(&l, &sel, Direction::Horizontal);
+        assert!(r.iter().any(|(_, c)| c[0] == 255 && c[1] < 20 && c[2] == 0));
+        assert!(r.iter().any(|(_, c)| c[2] == 255));
+        assert!(r.iter().all(|(_, c)| c.contains(&255)));
+    }
+
+    #[test]
     fn the_iso_less_key_is_selectable_and_gradients_use_linear_light() {
         let l = layout(Variant::Iso);
-        assert!(all_keys(&l).contains(&111));
-        assert!(!all_keys(&layout(Variant::Ansi)).contains(&111));
+        assert!(all_keys(&l).contains(&108));
+        assert!(!all_keys(&layout(Variant::Ansi)).contains(&108));
         let sel: HashSet<usize> = all_keys(&l);
         let g = gradient(&l, &sel, [0, 0, 0], [255, 255, 255], Direction::Diagonal);
         let mid = g
