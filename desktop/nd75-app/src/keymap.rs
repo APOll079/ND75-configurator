@@ -1,7 +1,9 @@
 //! Keymap tab. Port of `KeymapView.tsx` + `IsoRemap.tsx`: click a key to pick
 //! what it does, confirm the exact bytes, write one slot, read back, undo.
 
+use crate::actions;
 use crate::keyboard::Keyboard;
+use crate::run_editor::{Do, RunEdit};
 use crate::theme::{self, medium, semibold, MUTED, TEXT_2};
 use crate::worker::{Change, Cmd, Source, Written};
 use eframe::egui::{self, Align2, RichText, ScrollArea, Ui, Vec2};
@@ -166,6 +168,8 @@ pub struct KeymapTab {
     pulses: HashMap<usize, std::time::Instant>,
     /// Reads the keyboard's own input reports while the tester is on.
     watcher: Option<nd75_protocol::input::Watcher>,
+    /// The "Run on this PC" editor for the selected key.
+    run: Option<RunEdit>,
 }
 
 /// Open config: type a path, or pick from the saved configs.
@@ -269,6 +273,7 @@ impl KeymapTab {
             seen: Default::default(),
             pulses: Default::default(),
             watcher: None,
+            run: None,
         }
     }
 
@@ -1032,6 +1037,8 @@ impl KeymapTab {
         };
         let mut close = false;
         let mut change = false;
+        let mut open_run = false;
+        let mut run_do = Do::Nothing;
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width().min(760.0));
             ui.horizontal(|ui| {
@@ -1125,17 +1132,125 @@ impl KeymapTab {
                 None => {
                     let label =
                         format!("Change on {} layer", layer_name(self.layer).to_lowercase());
-                    if theme::primary(ui, &label, true).clicked() {
-                        change = true;
+                    ui.horizontal(|ui| {
+                        if theme::primary(ui, &label, true).clicked() {
+                            change = true;
+                        }
+                        if theme::secondary(ui, "Run on this PC", true).clicked() {
+                            open_run = true;
+                        }
+                    });
+                }
+            }
+            if let Some(r) = self.run.as_mut().filter(|r| r.slot == k.slot) {
+                run_do = r.ui(ui);
+            }
+        });
+        if open_run {
+            let existing = self.bound_action(k.slot);
+            self.run = Some(RunEdit::new(k.slot, existing.as_ref()));
+        }
+        match run_do {
+            Do::Save => self.save_run(k.slot),
+            Do::Export => self.export_run(),
+            Do::Close => self.run = None,
+            Do::Nothing => {}
+        }
+        if close {
+            self.selected = None;
+            self.run = None;
+        }
+        if change {
+            self.run = None;
+            self.open_picker(k.slot);
+        }
+    }
+
+    /// The binding on the selected layer for a slot.
+    fn binding_at(&self, slot: usize) -> Option<KeyBinding> {
+        match &self.read {
+            ReadState::Ok(r) => r.map(self.layer).get(slot).copied(),
+            _ => None,
+        }
+    }
+
+    /// The saved action for the F13..F24 code a slot sends now, if any.
+    fn bound_action(&self, slot: usize) -> Option<actions::Action> {
+        let b = self.binding_at(slot)?;
+        if b.page != KeyPage::Keyboard || b.modifiers != 0 {
+            return None;
+        }
+        actions::load().into_iter().find(|a| a.code == b.usage_low)
+    }
+
+    /// F13..F24 codes any key sends on either layer.
+    fn codes_in_keymap(&self) -> Vec<u8> {
+        match &self.read {
+            ReadState::Ok(r) => r
+                .base
+                .iter()
+                .chain(r.fn_layer.iter())
+                .filter(|b| b.page == KeyPage::Keyboard && actions::CODES.contains(&b.usage_low))
+                .map(|b| b.usage_low)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn save_run(&mut self, slot: usize) {
+        let Some(edit) = self.run.as_ref() else {
+            return;
+        };
+        let (kind, text) = (edit.kind, edit.text.clone());
+        let list = actions::load();
+        let have = self.bound_action(slot).map(|a| a.code);
+        let code = have.or_else(|| {
+            let mut used = self.codes_in_keymap();
+            used.extend(list.iter().map(|a| a.code));
+            actions::free_code(&used)
+        });
+        let note = match code {
+            None => (false, "All of F13 to F24 are in use.".to_string()),
+            Some(code) => {
+                let list = actions::with_action(list, actions::Action::new(code, kind, &text));
+                match actions::save(&list) {
+                    Err(e) => (false, format!("Not saved: {e}")),
+                    Ok(()) => {
+                        let now = self.binding_at(slot);
+                        let to = KeyBinding::key(code);
+                        if now != Some(to) {
+                            self.pending = Some(Pending::Change {
+                                layer: self.layer,
+                                slot,
+                                to,
+                            });
+                            self.write = WriteStatus::Idle;
+                            self.run = None;
+                            self.selected = None;
+                            return;
+                        }
+                        (true, format!("Saved. {} runs it.", actions::key_name(code)))
                     }
                 }
             }
-        });
-        if close {
-            self.selected = None;
+        };
+        if let Some(r) = self.run.as_mut() {
+            r.note = Some(note);
         }
-        if change {
-            self.open_picker(k.slot);
+    }
+
+    fn export_run(&mut self) {
+        let list = actions::load();
+        let note = if list.is_empty() {
+            (false, "No actions yet.".to_string())
+        } else {
+            match actions::export_binds(&list) {
+                Ok((_, p)) => (true, format!("Saved to {}", p.display())),
+                Err(e) => (false, format!("Not saved: {e}")),
+            }
+        };
+        if let Some(r) = self.run.as_mut() {
+            r.note = Some(note);
         }
     }
 

@@ -1,0 +1,447 @@
+//! Music rhythm: audio analysis (Goertzel bank), the driver's rhythm modes as
+//! pure frame generators, and capture of the default sink monitor through
+//! `parec` or `pw-cat`.
+
+use crate::light_preview::hsv;
+use crate::live_fx::{brightness_factor, scale, Frame, LiveKey};
+use std::f32::consts::TAU;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+pub const SAMPLE_RATE: u32 = 44_100;
+/// Samples per analysis window.
+pub const WINDOW: usize = 1024;
+pub const BANDS: usize = 16;
+const F_LOW: f32 = 50.0;
+const F_HIGH: f32 = 12_000.0;
+
+/// Centre frequency of each band, log spaced.
+pub fn band_freqs() -> [f32; BANDS] {
+    std::array::from_fn(|i| F_LOW * (F_HIGH / F_LOW).powf(i as f32 / (BANDS - 1) as f32))
+}
+
+/// Magnitude of `freq` in `samples` (Hann window, Goertzel), as the
+/// amplitude of a sine at that frequency (0..1 for full-scale input).
+pub fn goertzel(samples: &[f32], freq: f32, rate: f32) -> f32 {
+    let n = samples.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let w = TAU * freq / rate;
+    let coeff = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f32, 0.0f32);
+    for (i, &x) in samples.iter().enumerate() {
+        let hann = 0.5 - 0.5 * (TAU * i as f32 / (n - 1) as f32).cos();
+        let s = x * hann + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    let power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    // Hann window halves the amplitude; a sine of amplitude A gives A*n/4.
+    2.0 * power.max(0.0).sqrt() / (n as f32 * 0.5)
+}
+
+/// Level 0..1 from a linear amplitude: -60 dB maps to 0, 0 dB to 1.
+pub fn level_from_amp(a: f32) -> f32 {
+    if a <= 1e-6 {
+        return 0.0;
+    }
+    ((20.0 * a.log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+/// What the music sounds like right now, each value 0..1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spectrum {
+    pub amp: f32,
+    pub bands: [f32; BANDS],
+}
+
+impl Default for Spectrum {
+    fn default() -> Self {
+        Self {
+            amp: 0.0,
+            bands: [0.0; BANDS],
+        }
+    }
+}
+
+/// Analyse one window of mono samples (-1..1).
+pub fn analyse(samples: &[f32]) -> Spectrum {
+    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt();
+    let f = band_freqs();
+    Spectrum {
+        amp: level_from_amp(rms * 1.5),
+        bands: std::array::from_fn(|i| level_from_amp(goertzel(samples, f[i], SAMPLE_RATE as f32))),
+    }
+}
+
+/// Fast rise, slow fall, so bars do not flicker.
+pub fn smooth(prev: &Spectrum, new: &Spectrum, fall: f32) -> Spectrum {
+    let f = |p: f32, n: f32| if n > p { n } else { (p - fall).max(n) };
+    Spectrum {
+        amp: f(prev.amp, new.amp),
+        bands: std::array::from_fn(|i| f(prev.bands[i], new.bands[i])),
+    }
+}
+
+/// How the lit keys are shaped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RhythmMode {
+    /// Every column rises with the overall volume.
+    Amplitude,
+    /// Each column rises with its own frequency band.
+    Spectrum,
+}
+
+impl RhythmMode {
+    pub const ALL: [RhythmMode; 2] = [RhythmMode::Amplitude, RhythmMode::Spectrum];
+    pub fn name(self) -> &'static str {
+        match self {
+            RhythmMode::Amplitude => "Amplitude",
+            RhythmMode::Spectrum => "Spectrum",
+        }
+    }
+}
+
+/// How a layer (foreground or background) is coloured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColourMode {
+    /// Green at the bottom, yellow, red at the top.
+    GreenYellowRed,
+    Rainbow,
+    ReverseRainbow,
+    /// From the layer colour to the other layer colour, bottom to top.
+    Gradient,
+    /// One hue that cycles over time.
+    SpectrumCycle,
+    Solid,
+}
+
+impl ColourMode {
+    pub const ALL: [ColourMode; 6] = [
+        ColourMode::GreenYellowRed,
+        ColourMode::Rainbow,
+        ColourMode::ReverseRainbow,
+        ColourMode::Gradient,
+        ColourMode::SpectrumCycle,
+        ColourMode::Solid,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            ColourMode::GreenYellowRed => "Green Yellow Red",
+            ColourMode::Rainbow => "Rainbow",
+            ColourMode::ReverseRainbow => "Reverse Rainbow",
+            ColourMode::Gradient => "Gradient",
+            ColourMode::SpectrumCycle => "Spectrum Cycle",
+            ColourMode::Solid => "Solid",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RhythmParams {
+    pub mode: RhythmMode,
+    pub fg: ColourMode,
+    pub fg_colour: [u8; 3],
+    /// `None` leaves unlit keys dark.
+    pub bg: Option<ColourMode>,
+    pub bg_colour: [u8; 3],
+    pub brightness: u8,
+}
+
+impl Default for RhythmParams {
+    fn default() -> Self {
+        Self {
+            mode: RhythmMode::Spectrum,
+            fg: ColourMode::GreenYellowRed,
+            fg_colour: [0, 200, 180],
+            bg: None,
+            bg_colour: [20, 40, 120],
+            brightness: 5,
+        }
+    }
+}
+
+fn lerp(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
+}
+
+/// Colour of a layer at height `h` (0 bottom .. 1 top) over column `x`.
+fn layer_colour(m: ColourMode, own: [u8; 3], other: [u8; 3], h: f32, x: f32, t: f32) -> [u8; 3] {
+    match m {
+        ColourMode::GreenYellowRed => {
+            if h < 0.5 {
+                lerp([0, 255, 0], [255, 255, 0], h * 2.0)
+            } else {
+                lerp([255, 255, 0], [255, 0, 0], (h - 0.5) * 2.0)
+            }
+        }
+        ColourMode::Rainbow => hsv(x * 0.85),
+        ColourMode::ReverseRainbow => hsv(0.85 - x * 0.85),
+        ColourMode::Gradient => lerp(own, other, h),
+        ColourMode::SpectrumCycle => hsv(t * 0.1),
+        ColourMode::Solid => own,
+    }
+}
+
+/// The frame for one spectrum snapshot. Key height is `1 - y`; a key is lit
+/// when its height is within the column's level.
+pub fn rhythm_frame(p: &RhythmParams, sp: &Spectrum, keys: &[LiveKey], t: f32) -> Frame {
+    let b = brightness_factor(p.brightness);
+    keys.iter()
+        .map(|k| {
+            let h = 1.0 - k.y;
+            let level = match p.mode {
+                RhythmMode::Amplitude => sp.amp,
+                RhythmMode::Spectrum => {
+                    let i = ((k.x * BANDS as f32) as usize).min(BANDS - 1);
+                    sp.bands[i]
+                }
+            };
+            // One row of height counts as lit at any level above zero.
+            let lit = level > 0.02 && h <= level + 0.12;
+            let c = if lit {
+                layer_colour(p.fg, p.fg_colour, p.bg_colour, h, k.x, t)
+            } else if let Some(bg) = p.bg {
+                scale(layer_colour(bg, p.bg_colour, p.fg_colour, h, k.x, t), 0.3)
+            } else {
+                [0; 3]
+            };
+            (k.led, scale(c, b))
+        })
+        .collect()
+}
+
+/// Mono f32 samples from little-endian signed 16-bit bytes.
+pub fn samples_from_s16le(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        .collect()
+}
+
+/// The newest analysis, shared with the engine.
+pub type SharedSpectrum = Arc<Mutex<Spectrum>>;
+
+/// The capture child process, with a reader thread keeping `out` current.
+pub struct Capture {
+    child: Child,
+}
+
+impl Capture {
+    /// Record the default sink's monitor. Tries `parec`, then `pw-cat`.
+    pub fn start(out: SharedSpectrum) -> Result<Capture, String> {
+        let attempts: [(&'static str, &[&str]); 2] = [
+            (
+                "parec",
+                &[
+                    "--device=@DEFAULT_MONITOR@",
+                    "--format=s16le",
+                    "--rate=44100",
+                    "--channels=1",
+                    "--latency-msec=20",
+                ],
+            ),
+            (
+                "pw-cat",
+                &[
+                    "--record",
+                    "-P",
+                    "stream.capture.sink=true",
+                    "--format",
+                    "s16",
+                    "--rate",
+                    "44100",
+                    "--channels",
+                    "1",
+                    "--raw",
+                    "-",
+                ],
+            ),
+        ];
+        let mut last = "Neither parec nor pw-cat was found".to_string();
+        for (tool, args) in attempts {
+            match Command::new(tool)
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .stdin(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    let Some(mut stdout) = child.stdout.take() else {
+                        continue;
+                    };
+                    std::thread::Builder::new()
+                        .name("nd75-audio".into())
+                        .spawn(move || {
+                            let mut buf = vec![0u8; WINDOW * 2];
+                            let mut prev = Spectrum::default();
+                            while stdout.read_exact(&mut buf).is_ok() {
+                                let now = smooth(&prev, &analyse(&samples_from_s16le(&buf)), 0.06);
+                                prev = now;
+                                if let Ok(mut g) = out.lock() {
+                                    *g = now;
+                                }
+                            }
+                        })
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Capture { child });
+                }
+                Err(e) => last = format!("{tool}: {e}"),
+            }
+        }
+        Err(last)
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(freq: f32, amp: f32) -> Vec<f32> {
+        (0..WINDOW)
+            .map(|i| amp * (TAU * freq * i as f32 / SAMPLE_RATE as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn goertzel_measures_a_sine_amplitude() {
+        let m = goertzel(&sine(1000.0, 0.5), 1000.0, SAMPLE_RATE as f32);
+        assert!((m - 0.5).abs() < 0.05, "{m}");
+        let off = goertzel(&sine(1000.0, 0.5), 4000.0, SAMPLE_RATE as f32);
+        assert!(off < 0.01, "{off}");
+    }
+
+    #[test]
+    fn analyse_puts_a_tone_in_the_nearest_band() {
+        let sp = analyse(&sine(1000.0, 0.8));
+        let f = band_freqs();
+        let best = (0..BANDS)
+            .max_by(|&a, &b| sp.bands[a].total_cmp(&sp.bands[b]))
+            .unwrap();
+        assert!(
+            (f[best] / 1000.0).ln().abs() < 0.3,
+            "band {best} {}",
+            f[best]
+        );
+        assert!(sp.amp > 0.5);
+        assert_eq!(analyse(&[0.0; WINDOW]), Spectrum::default());
+    }
+
+    #[test]
+    fn levels_map_decibels() {
+        assert_eq!(level_from_amp(0.0), 0.0);
+        assert!((level_from_amp(1.0) - 1.0).abs() < 1e-6);
+        assert!((level_from_amp(0.001) - 0.0).abs() < 1e-3);
+        assert!((level_from_amp(0.0316) - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn smoothing_rises_at_once_and_falls_slowly() {
+        let hi = Spectrum {
+            amp: 1.0,
+            ..Default::default()
+        };
+        let up = smooth(&Spectrum::default(), &hi, 0.1);
+        assert_eq!(up.amp, 1.0);
+        let down = smooth(&up, &Spectrum::default(), 0.1);
+        assert!((down.amp - 0.9).abs() < 1e-6);
+    }
+
+    fn column() -> Vec<LiveKey> {
+        (0..4)
+            .map(|r| LiveKey {
+                led: 1 + r,
+                x: 0.0,
+                y: r as f32 / 3.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn amplitude_fills_from_the_bottom_with_green_yellow_red() {
+        let p = RhythmParams {
+            mode: RhythmMode::Amplitude,
+            ..Default::default()
+        };
+        let mut sp = Spectrum {
+            amp: 0.5,
+            ..Default::default()
+        };
+        let f = rhythm_frame(&p, &sp, &column(), 0.0);
+        // Rows from top (y=0) to bottom (y=1): top two dark, lower two lit.
+        assert_eq!(f[0].1, [0; 3]);
+        assert_eq!(f[1].1, [0; 3]);
+        assert_eq!(f[2], (3, [170, 255, 0]));
+        assert_eq!(f[3], (4, [0, 255, 0]));
+        sp.amp = 1.0;
+        let f = rhythm_frame(&p, &sp, &column(), 0.0);
+        assert_eq!(f[0].1, [255, 0, 0]);
+    }
+
+    #[test]
+    fn spectrum_uses_the_column_band_and_background_fills_the_rest() {
+        let p = RhythmParams {
+            mode: RhythmMode::Spectrum,
+            fg: ColourMode::Solid,
+            fg_colour: [255, 0, 0],
+            bg: Some(ColourMode::Solid),
+            bg_colour: [0, 100, 0],
+            ..Default::default()
+        };
+        let keys = [
+            LiveKey {
+                led: 1,
+                x: 0.0,
+                y: 0.0,
+            },
+            LiveKey {
+                led: 2,
+                x: 0.99,
+                y: 0.0,
+            },
+        ];
+        let mut sp = Spectrum::default();
+        sp.bands[0] = 1.0;
+        let f = rhythm_frame(&p, &sp, &keys, 0.0);
+        assert_eq!(f[0].1, [255, 0, 0]);
+        assert_eq!(f[1].1, [0, 30, 0]);
+    }
+
+    #[test]
+    fn rainbow_modes_run_opposite_ways_and_brightness_scales() {
+        let keys = [LiveKey {
+            led: 1,
+            x: 0.0,
+            y: 1.0,
+        }];
+        let mut sp = Spectrum::default();
+        sp.bands[0] = 1.0;
+        let mk = |fg, br| RhythmParams {
+            fg,
+            brightness: br,
+            ..Default::default()
+        };
+        let a = rhythm_frame(&mk(ColourMode::Rainbow, 5), &sp, &keys, 0.0)[0].1;
+        let b = rhythm_frame(&mk(ColourMode::ReverseRainbow, 5), &sp, &keys, 0.0)[0].1;
+        assert_eq!(a, [255, 0, 0]);
+        assert_ne!(a, b);
+        let dim = rhythm_frame(&mk(ColourMode::Rainbow, 1), &sp, &keys, 0.0)[0].1;
+        assert_eq!(dim, [51, 0, 0]);
+    }
+
+    #[test]
+    fn s16_bytes_become_samples() {
+        let s = samples_from_s16le(&[0x00, 0x40, 0x00, 0xc0, 0x01]);
+        assert_eq!(s, vec![0.5, -0.5]);
+    }
+}

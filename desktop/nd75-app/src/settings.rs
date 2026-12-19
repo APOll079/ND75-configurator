@@ -147,13 +147,18 @@ impl SettingsTab {
             for (i, flag) in Flag::ALL.into_iter().enumerate() {
                 let (title, body) = match flag {
                     Flag::WinLock => ("Windows key lock", "Windows mode only."),
-                    Flag::FnLatch => ("Fn lock", ""),
+                    Flag::FnLatch => ("Fn key", ""),
                     Flag::BlockAltTab => ("Block Alt+Tab", "Resets when the keyboard loses power."),
                     Flag::BlockAltF4 => ("Block Alt+F4", "Resets when the keyboard loses power."),
                 };
                 row(ui, title, body, |ui| {
                     let mut on = self.flags[i];
-                    if theme::segmented(ui, "", &mut on, &[(false, "Off"), (true, "On")]) {
+                    let opts: &[(bool, &str)] = if flag == Flag::FnLatch {
+                        &[(false, "Momentary"), (true, "Toggle")]
+                    } else {
+                        &[(false, "Off"), (true, "On")]
+                    };
+                    if theme::segmented(ui, "", &mut on, opts) {
                         self.results.remove("flags");
                         self.last_flag = Some(i);
                         send(Cmd::SetFlag(flag, on));
@@ -204,7 +209,7 @@ impl SettingsTab {
 }
 
 /// Title and explanation on the left, controls on the right.
-fn row(ui: &mut Ui, title: &str, body: &str, controls: impl FnOnce(&mut Ui)) {
+pub(crate) fn row(ui: &mut Ui, title: &str, body: &str, controls: impl FnOnce(&mut Ui)) {
     // A line between rows; none above the first row of a panel.
     if ui.cursor().top() - ui.min_rect().top() > 1.0 {
         ui.add_space(14.0);

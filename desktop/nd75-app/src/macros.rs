@@ -72,19 +72,16 @@ impl MacrosTab {
     }
 
     pub fn to_json(&self) -> String {
-        let v: Vec<serde_json::Value> = self
-            .list
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "name": m.name,
-                    "mode": m.mode as u8,
-                    "count": m.count,
-                    "steps": m.steps.iter().map(|s| serde_json::json!([s.usage, s.down, s.delay, kind_code(s.kind)])).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        serde_json::Value::Array(v).to_string()
+        list_to_json(&self.list).to_string()
+    }
+
+    /// A profile was applied: the keyboard now holds these macros.
+    pub fn on_profile(&mut self, list: Vec<Macro>) {
+        self.written = Some(list.iter().map(|m| m.steps.clone()).collect());
+        self.list = list;
+        self.selected = self.selected.min(self.list.len().saturating_sub(1));
+        self.pending = None;
+        self.status = None;
     }
 
     /// (name, mode, count) for the Keymap picker.
@@ -709,7 +706,27 @@ fn merge_read(local: &[Macro], read: Vec<Vec<MacroStep>>) -> Vec<Macro> {
         .collect()
 }
 
-fn from_json(s: &str) -> Vec<Macro> {
+pub(crate) fn list_to_json(list: &[Macro]) -> serde_json::Value {
+    serde_json::Value::Array(
+        list.iter()
+            .map(|m| {
+                serde_json::json!({
+                    "name": m.name,
+                    "mode": m.mode as u8,
+                    "count": m.count,
+                    "steps": m.steps.iter().map(|s| serde_json::json!([s.usage, s.down, s.delay, kind_code(s.kind)])).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The macros read from the keyboard, named from `local` where possible.
+pub(crate) fn named_from_read(local: &[Macro], read: Vec<Vec<MacroStep>>) -> Vec<Macro> {
+    merge_read(local, read)
+}
+
+pub(crate) fn from_json(s: &str) -> Vec<Macro> {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str(s) else {
         return Vec::new();
     };

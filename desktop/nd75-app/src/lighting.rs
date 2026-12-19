@@ -22,7 +22,7 @@ pub const STORAGE_KEY: &str = "lighting";
 pub const PERKEY_KEY: &str = "perkey";
 
 /// The swatches offered for painting.
-const PRESETS: [[u8; 3]; 9] = [
+pub(crate) const PRESETS: [[u8; 3]; 9] = [
     [255, 255, 255],
     [255, 0, 0],
     [255, 96, 0],
@@ -35,7 +35,7 @@ const PRESETS: [[u8; 3]; 9] = [
 ];
 
 /// Colours by LED slot (the per-key page's slot numbers).
-type PerKeyMap = BTreeMap<usize, [u8; 3]>;
+pub(crate) type PerKeyMap = BTreeMap<usize, [u8; 3]>;
 
 fn mode_name(mode: u8) -> &'static str {
     if mode == MODE_PER_KEY {
@@ -99,6 +99,7 @@ pub struct LightingTab {
     group_name: String,
     /// The colour a gradient ends on.
     grad_end: [u8; 3],
+    pub live: crate::live_ui::LiveUi,
 }
 
 impl LightingTab {
@@ -137,6 +138,7 @@ impl LightingTab {
             groups: extras.groups,
             group_name: String::new(),
             grad_end: [0, 120, 255],
+            live: Default::default(),
         }
     }
 
@@ -254,6 +256,28 @@ impl LightingTab {
         }
         self.picker = PickerState::new([s.color.r, s.color.g, s.color.b]);
         self.state = s;
+    }
+
+    /// A profile was applied: the keyboard now holds exactly this.
+    pub fn on_profile(&mut self, s: RgbState, perkey: &PerKeyMap) {
+        self.state = s;
+        self.baseline_state = s;
+        self.picker = PickerState::new([s.color.r, s.color.g, s.color.b]);
+        self.perkey = perkey.clone();
+        self.baseline_perkey = perkey.clone();
+        self.undo.clear();
+        self.redo.clear();
+        self.edit_base = None;
+        self.perkey_loaded = true;
+        self.perkey_edited = false;
+        self.touched = false;
+        self.need_rgb = false;
+        self.awaiting_write = false;
+        self.sending = false;
+        self.status = None;
+        if s.mode != MODE_PER_KEY {
+            self.last_effect = s.mode;
+        }
     }
 
     /// The per-key colours as JSON for storage.
@@ -494,6 +518,8 @@ impl LightingTab {
         }
         ui.add_space(12.0);
         self.favourites_ui(ui);
+        ui.add_space(12.0);
+        self.live.ui(ui, layout);
     }
 
     /// Clicks, strokes and shortcuts on the board.
@@ -1004,7 +1030,13 @@ impl LightingTab {
 }
 
 /// A colour square; `label` is drawn on it (for the Off swatch).
-fn swatch(ui: &mut Ui, c: [u8; 3], size: f32, chosen: bool, label: Option<&str>) -> egui::Response {
+pub(crate) fn swatch(
+    ui: &mut Ui,
+    c: [u8; 3],
+    size: f32,
+    chosen: bool,
+    label: Option<&str>,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
     let p = ui.painter();
     if chosen {
@@ -1053,7 +1085,7 @@ fn save_favourite(
     }
 }
 
-fn perkey_json(m: &PerKeyMap) -> serde_json::Value {
+pub(crate) fn perkey_json(m: &PerKeyMap) -> serde_json::Value {
     serde_json::Value::Array(
         m.iter()
             .map(|(s, c)| serde_json::json!([s, colour_picker::hex(*c)]))
@@ -1061,7 +1093,7 @@ fn perkey_json(m: &PerKeyMap) -> serde_json::Value {
     )
 }
 
-fn perkey_from_json(v: &serde_json::Value) -> Option<PerKeyMap> {
+pub(crate) fn perkey_from_json(v: &serde_json::Value) -> Option<PerKeyMap> {
     let mut out = PerKeyMap::new();
     for e in v.as_array()? {
         let slot = e.get(0)?.as_u64()? as usize;
@@ -1077,7 +1109,7 @@ fn parse_perkey(s: &str) -> Option<PerKeyMap> {
     perkey_from_json(&serde_json::from_str(s).ok()?)
 }
 
-fn state_json(s: &RgbState) -> serde_json::Value {
+pub(crate) fn state_json(s: &RgbState) -> serde_json::Value {
     serde_json::json!({
         "mode": s.mode,
         "color": format!("#{:02x}{:02x}{:02x}", s.color.r, s.color.g, s.color.b),
@@ -1088,7 +1120,7 @@ fn state_json(s: &RgbState) -> serde_json::Value {
     })
 }
 
-fn state_from_json(v: &serde_json::Value) -> Option<RgbState> {
+pub(crate) fn state_from_json(v: &serde_json::Value) -> Option<RgbState> {
     let n = |k: &str| v.get(k).and_then(|x| x.as_u64());
     let [r, g, b] = colour_picker::parse_hex(v.get("color")?.as_str()?)?;
     let mode = n("mode")? as u8;
@@ -1175,7 +1207,7 @@ fn parse_extras(s: &str) -> Extras {
 }
 
 /// Levels 1 to 5 as joined boxes, like the keyboard's own five steps.
-fn steps(ui: &mut Ui, id: &str, value: &mut u8) -> bool {
+pub(crate) fn steps(ui: &mut Ui, id: &str, value: &mut u8) -> bool {
     let opts: Vec<(u8, String)> = (1..=5).map(|v| (v, v.to_string())).collect();
     let refs: Vec<(u8, &str)> = opts.iter().map(|(v, t)| (*v, t.as_str())).collect();
     ui.push_id(id, |ui| theme::segmented(ui, "", value, &refs))

@@ -13,7 +13,7 @@ use crate::settings_page::{
 use crate::tft::{chunk_image, tft_begin_packet};
 use crate::{Error, Layer, Packet, Result, Transport};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const STEP_MS: u64 = 5;
 const LONG_MS: u64 = 20;
@@ -47,6 +47,9 @@ pub struct Nd75Device {
     /// slots 111 and 110 instead of 108 and 107. Layers are exchanged in the
     /// V1.01 numbering, so saved configs and the UI work on both.
     iso_keys_moved: bool,
+    /// When the last live frame was sent (`live_frame`).
+    last_live: Option<Instant>,
+    live_on: bool,
 }
 
 impl Nd75Device {
@@ -57,6 +60,8 @@ impl Nd75Device {
             open: false,
             quiet: false,
             iso_keys_moved: false,
+            last_live: None,
+            live_on: false,
         }
     }
     /// Send END if a failed command left a transaction open. No-op otherwise.
@@ -512,7 +517,88 @@ impl Nd75Device {
         self.end_transaction()
     }
 
+    /// True while a live stream is on (between the first frame and `live_stop`
+    /// or the stale guard).
+    pub fn live_active(&self) -> bool {
+        self.live_on
+    }
+
+    /// Send one live frame (opcode 0x20, RAM only): `04 20` with the packet
+    /// count, read the ACK, the packets, `04 02`, read. `leds` are `(LED slot,
+    /// RGB)` pairs. Returns `Ok(false)` without sending when the last frame was
+    /// under 30 ms ago. Only call this on the owner's explicit say-so; tests use
+    /// the fake keyboard.
+    pub fn live_frame(&mut self, leds: &[(usize, [u8; 3])]) -> Result<bool> {
+        use crate::live::{encode_frame, MIN_GAP, OP_LIVE};
+        if self.open || self.quiet {
+            return Err(Error::Unexpected("the keyboard is busy".into()));
+        }
+        let packets = encode_frame(leds)?;
+        if self.last_live.is_some_and(|t| t.elapsed() < MIN_GAP) {
+            return Ok(false);
+        }
+        self.last_live = Some(Instant::now());
+        self.live_on = true;
+        let sent = (|| {
+            self.control
+                .send_feature(&command_packet_param(OP_LIVE, packets.len() as u8))?;
+            if !is_ack(&self.control.receive_feature()?) {
+                return Err(Error::NoAck("the live frame"));
+            }
+            for p in &packets {
+                self.control.send_feature(p)?;
+                ms(2);
+            }
+            self.control.send_feature(&end_packet())?;
+            self.control.receive_feature()?;
+            Ok(())
+        })();
+        if sent.is_err() {
+            self.live_on = false;
+        }
+        sent.map(|_| true)
+    }
+
+    /// Stop streaming. Nothing more is sent: the keyboard returns to its
+    /// stored lighting about 5 s after the last frame, and config writes stay
+    /// refused for 6 s.
+    pub fn live_stop(&mut self) {
+        self.live_on = false;
+    }
+
+    /// Stale guard: if frames stopped for a second, stop the stream. True when
+    /// it stopped just now.
+    pub fn live_tick(&mut self) -> bool {
+        let stale = self
+            .last_live
+            .is_some_and(|t| t.elapsed() > crate::live::STALE);
+        if self.live_on && stale {
+            self.live_on = false;
+            return true;
+        }
+        false
+    }
+
+    /// True while config writes are refused (a live frame was sent under 6 s ago).
+    pub fn live_guarded(&self) -> bool {
+        self.last_live
+            .is_some_and(|t| t.elapsed() < crate::live::CONFIG_GUARD)
+    }
+
+    /// Test hook: pretend the last frame was `by` ago.
+    #[doc(hidden)]
+    pub fn live_backdate(&mut self, by: Duration) {
+        self.last_live = self.last_live.map(|t| t - by);
+    }
+
     fn begin_transaction(&mut self) -> Result<()> {
+        if let Some(t) = self.last_live {
+            if t.elapsed() < crate::live::CONFIG_GUARD {
+                return Err(Error::Unexpected(
+                    "live lighting just ran; wait 6 seconds".into(),
+                ));
+            }
+        }
         self.settle();
         self.open = true;
         self.control.send_feature(&begin_tx_packet())?;

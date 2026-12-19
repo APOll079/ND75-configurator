@@ -59,6 +59,12 @@ pub struct FakeState {
     /// a macro write over the packet cap, or a bootloader magic. Tests
     /// assert this stays empty.
     pub violations: Vec<String>,
+    /// Accept the live opcode (0x20) instead of flagging it. Only the fake
+    /// ever does; off by default.
+    pub allow_live: bool,
+    /// Every live frame received: entries `[slot, R, G, B]`, padding included.
+    pub live_frames: Vec<Vec<(u8, [u8; 3])>>,
+    last_live: Option<std::time::Instant>,
     responses: VecDeque<Packet>,
     screen_inputs: VecDeque<Vec<u8>>,
     payload: Option<Payload>,
@@ -72,6 +78,7 @@ enum PayloadKind {
     Macros,
     Settings,
     Perkey,
+    Live,
 }
 
 struct Payload {
@@ -223,6 +230,9 @@ impl FakeState {
             perkey: std::array::from_fn(|_| empty_packet()),
             perkey_writes: 0,
             violations: Vec::new(),
+            allow_live: false,
+            live_frames: Vec::new(),
+            last_live: None,
             responses: VecDeque::new(),
             screen_inputs: VecDeque::new(),
             payload: None,
@@ -255,6 +265,34 @@ impl FakeState {
         }
         let opcode = data[1];
         self.ops.push(opcode);
+        if opcode == crate::live::OP_LIVE && self.allow_live {
+            let n = data[8] as usize;
+            if n == 0 || n > crate::live::MAX_PACKETS {
+                self.violations.push(format!("live frame of {n} packets"));
+            }
+            self.last_live = Some(std::time::Instant::now());
+            self.responses.push_back(ack_packet());
+            self.expect(PayloadKind::Live, n);
+            return;
+        }
+        let config_write = [
+            op::WRITE_KEYMAP_L0,
+            op::WRITE_KEYMAP_L1,
+            op::WRITE_RGB_STATE,
+            op::WRITE_PERKEY,
+            op::WRITE_MACROS,
+            op::WRITE_SETTINGS,
+            op::WRITE_CONFIG,
+            op::TFT_BEGIN,
+        ];
+        if config_write.contains(&opcode)
+            && self
+                .last_live
+                .is_some_and(|t| t.elapsed() < crate::live::CONFIG_GUARD)
+        {
+            self.violations
+                .push(format!("opcode {opcode:#04x} within 6 s of a live frame"));
+        }
         if FORBIDDEN_OPS.contains(&opcode) {
             self.violations.push(format!("opcode {opcode:#04x}"));
         }
@@ -395,6 +433,9 @@ impl FakeState {
                 }
                 self.writes += 1;
             }
+            PayloadKind::Live => self
+                .live_frames
+                .push(crate::live::decode_frame(&pl.packets)),
             PayloadKind::Rgb => self.last_rgb = pl.packets.first().copied(),
             PayloadKind::Config => self.configs.extend(pl.packets),
             PayloadKind::Macros => self.macros = pl.packets,
@@ -469,6 +510,18 @@ impl FakeNd75 {
         Arc<Mutex<FakeState>>,
     ) {
         Self::with_version(12)
+    }
+
+    /// Like [`Self::new`] but accepting live frames (opcode 0x20).
+    #[allow(clippy::type_complexity)]
+    pub fn with_live() -> (
+        Box<dyn Transport>,
+        Box<dyn Transport>,
+        Arc<Mutex<FakeState>>,
+    ) {
+        let (c, s, st) = Self::new();
+        st.lock().unwrap().allow_live = true;
+        (c, s, st)
     }
 
     /// A pretend keyboard with this firmware version (12 = V1.02-like old slots,

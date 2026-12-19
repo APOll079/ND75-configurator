@@ -5,6 +5,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
+mod autostart;
+mod autoswitch;
 mod background;
 mod colour_picker;
 mod config_file;
@@ -14,8 +17,16 @@ mod keymap;
 mod light_preview;
 mod lighting;
 mod lighting_tools;
+mod live_fx;
+mod live_music;
+mod live_run;
+mod live_screen;
+mod live_ui;
 mod macros;
 mod paths;
+mod profiles;
+mod profiles_ui;
+mod run_editor;
 mod screen;
 mod settings;
 mod theme;
@@ -65,8 +76,11 @@ struct App {
     lighting: lighting::LightingTab,
     macros: macros::MacrosTab,
     settings: settings::SettingsTab,
+    profiles: profiles_ui::ProfilesPanel,
     screen: screen::ScreenTab,
     want_fake: bool,
+    /// Started with `--hide`: minimise on the first frame.
+    start_hidden: bool,
     battery: Option<u8>,
     install: Install,
     install_rx: Option<Receiver<Result<(), String>>>,
@@ -121,6 +135,7 @@ impl App {
         background::clear_job();
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.send(Cmd::Connect { fake: want_fake });
+        autoswitch::spawn(worker.handle());
         Self {
             worker,
             conn: Conn::Connecting,
@@ -136,8 +151,10 @@ impl App {
             ),
             macros: macros::MacrosTab::new(get(macros::STORAGE_KEY)),
             settings: settings::SettingsTab::new(),
+            profiles: profiles_ui::ProfilesPanel::new(),
             screen,
             want_fake,
+            start_hidden: std::env::args().any(|a| a == "--hide"),
             battery: None,
             install: Install::Idle,
             install_rx: None,
@@ -152,6 +169,7 @@ impl App {
                     self.battery = None;
                     self.keymap = keymap::KeymapTab::new();
                     self.screen.forget_kept();
+                    self.lighting.live.stop();
                     self.lighting.need_read = true;
                     self.lighting.on_connect();
                 }
@@ -168,11 +186,13 @@ impl App {
                         "Keyboard unplugged. It reconnects when you plug it back in.".into(),
                     );
                     self.screen.forget_kept();
+                    self.lighting.live.stop();
                 }
                 Event::Disconnected => {
                     self.battery = None;
                     self.conn = Conn::Disconnected;
                     self.screen.forget_kept();
+                    self.lighting.live.stop();
                 }
                 Event::Read(r) => self.keymap.on_read(r),
                 Event::Step(worker::Source::Keymap, s) => self.keymap.on_step(s),
@@ -185,6 +205,19 @@ impl App {
                     result,
                 } => self.screen.on_done(result),
                 Event::MacrosRead(r) => self.macros.on_read(r),
+                Event::Captured(r) => self.profiles.on_captured(r, &self.macros.list),
+                Event::Applied(r, p) => {
+                    if r.is_ok() {
+                        self.settings.on_debounce(false, Ok(p.debounce));
+                        self.settings.on_sleep(false, Ok(p.sleep));
+                        self.settings.on_flags(false, Ok(p.flags));
+                        self.lighting.on_profile(p.rgb, &p.perkey);
+                        self.macros.on_profile(p.macros);
+                        let worker = &self.worker;
+                        self.keymap.start_read(&|c| worker.send(c));
+                    }
+                    self.profiles.on_applied(r);
+                }
                 Event::Done {
                     what: "macros",
                     result,
@@ -196,6 +229,10 @@ impl App {
                     self.lighting.sending = false;
                     self.lighting.status = Some(result);
                 }
+                Event::Done {
+                    what: "live",
+                    result,
+                } => self.lighting.live.on_done(result),
                 Event::Done { what, result } => {
                     self.settings.results.insert(what, result);
                 }
@@ -439,6 +476,9 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
+        if std::mem::take(&mut self.start_hidden) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         if let Some(rx) = &self.install_rx {
             if let Ok(result) = rx.try_recv() {
                 self.install = match result {
@@ -523,6 +563,7 @@ impl eframe::App for App {
                                         if self.variant != before {
                                             self.layout = layout(self.variant);
                                         }
+                                        self.profiles.ui(ui, connected, &send);
                                     }
                                 }
                             });
@@ -574,6 +615,10 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--helper") {
+        actions::run_helper();
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--background") {
         background::run();
         return Ok(());

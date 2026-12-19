@@ -13,6 +13,7 @@ pub mod fake;
 pub mod input;
 pub mod keycodes;
 pub mod keymap;
+pub mod live;
 pub mod macros;
 pub mod packet;
 pub mod perkey;

@@ -19,7 +19,7 @@ pub struct Glow {
     pub level: f32,
 }
 
-fn hash(a: u32, b: u32) -> f32 {
+pub(crate) fn hash(a: u32, b: u32) -> f32 {
     let mut h = a.wrapping_mul(0x9e37_79b1) ^ b.wrapping_mul(0x85eb_ca6b).wrapping_add(0x1234_5678);
     h ^= h >> 15;
     h = h.wrapping_mul(0x2c1b_3c6d);
@@ -30,17 +30,17 @@ fn hash(a: u32, b: u32) -> f32 {
 }
 
 /// A soft pulse of half-width `w` around every whole number.
-fn band(x: f32, w: f32) -> f32 {
+pub(crate) fn band(x: f32, w: f32) -> f32 {
     let f = x.rem_euclid(1.0);
     (1.0 - f.min(1.0 - f) / w).clamp(0.0, 1.0)
 }
 
 /// A trail behind a head moving along 0..1: 1 at the head, fading to 0.
-fn trail(pos: f32, head: f32, len: f32) -> f32 {
+pub(crate) fn trail(pos: f32, head: f32, len: f32) -> f32 {
     (1.0 - (head - pos).rem_euclid(1.0) / len).clamp(0.0, 1.0)
 }
 
-fn hsv(h: f32) -> [u8; 3] {
+pub(crate) fn hsv(h: f32) -> [u8; 3] {
     eframe::egui::ecolor::Hsva::new(h.rem_euclid(1.0), 1.0, 1.0, 1.0).to_srgb()
 }
 
@@ -51,7 +51,7 @@ fn bounce(x: f32) -> f32 {
 }
 
 /// Speed setting (1..5) as cycles of the effect's base period per second.
-fn rate(speed: u8) -> f32 {
+pub(crate) fn rate(speed: u8) -> f32 {
     0.3 + 0.35 * speed.clamp(1, 5) as f32
 }
 

@@ -49,6 +49,12 @@ Stated explicitly by the owner (Linux + Hyprland, fish) and still in force:
 7. **Never send** the bootloader magic `AA 42 89 5A FF 71 62 CC`, opcodes
    `0x38`, `0x20` (live per-LED write), `0xF0`, or a macro write over 48
    packets. The fake keyboard flags all of these (`FakeState::violations`).
+   Exception: the Live section (Lighting tab) streams `0x20` only after the
+   owner ticks "Allow live lighting" and presses Start. Sequence: `04 20` with
+   packet count, read ACK, up to 8 packets of `[slot,R,G,B]`, `04 02`, read;
+   RAM only, frames 30-100 ms apart, config writes refused for 6 s after the
+   last frame (`Nd75Device::live_frame`). Tests use `FakeNd75::with_live()`
+   only. Untested on hardware.
 8. Don't ask whether the owner wrote their own keymap entries, and don't ask
    whether the board is in USB mode: both are deliberate and true.
 9. **Git:** no `Co-Authored-By` / `Claude-Session` trailers on commits or PRs.
@@ -166,6 +172,10 @@ desktop/
     background.rs            `nd75 --background` helper (screen updates
                              after the window closes); unix + Windows
     paths.rs                 data_dir()/state_dir() via `directories`
+    profiles.rs, profiles_ui.rs   named profiles (`<configs>/profiles/*.json`), Settings → Profiles;
+                             applied by the worker (`Cmd::ApplyProfile`, only differences, keymap backed up)
+    autoswitch.rs            Hyprland .socket2 watcher: profile per window class (off by default,
+                             2 s settle, 10 s gap); autostart.rs: ~/.config/autostart/nd75.desktop, `--hide`
     screen/mod.rs            Screen tab (Text, Weather, Image or GIF, Next event,
                              Unread mail), Job, custom colours
     screen/{widgets,raster,themes,weather,picture}.rs

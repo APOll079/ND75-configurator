@@ -4,17 +4,21 @@
 //! Nothing here flashes firmware. Keymap writes only happen through
 //! [`Cmd::Write`], which the UI sends after the user confirms the exact bytes.
 
+use crate::config_file;
+use crate::profiles::Profile;
 use crate::screen::{self, Job};
 use eframe::egui;
 use nd75_protocol::keymap::{changed_slots, patch_slot, raw_layer_problems, Layer9};
-use nd75_protocol::macros::{decode_macros, MacroStep};
+use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep};
+use nd75_protocol::perkey::{decode_perkey, LED_SLOTS};
 use nd75_protocol::rgb::RgbState;
 use nd75_protocol::settings_page::{debounce_preset, flags, sleep_preset, Flag};
 use nd75_protocol::tft::rgba_to_rgb565;
 use nd75_protocol::{Layer, Nd75Device, Packet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -82,6 +86,50 @@ pub enum Cmd {
     },
     /// Keep the clock or weather on the screen up to date (None stops).
     Keep(Option<Job>),
+    /// Read everything a profile holds (read-only).
+    CaptureProfile,
+    /// Put a profile on the keyboard, step by step; stops at the first error.
+    ApplyProfile(Box<Profile>),
+    /// One live frame (opcode 0x20): `(LED slot, RGB)`. Ignored unless live
+    /// lighting was switched on in the UI ([`set_live_armed`]).
+    LiveFrame(Vec<(usize, [u8; 3])>),
+    /// Stop streaming (nothing more is sent; the keyboard reverts by itself).
+    LiveStop,
+}
+
+/// Live lighting is off until the owner switches it on in the UI.
+static LIVE_ARMED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_live_armed(on: bool) {
+    LIVE_ARMED.store(on, Ordering::SeqCst);
+}
+
+/// Where the live engine thread sends frames, skipping a frame while the
+/// worker still has a backlog.
+#[derive(Clone)]
+pub struct LiveSink {
+    tx: Sender<Cmd>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl LiveSink {
+    pub fn frame(&self, f: Vec<(usize, [u8; 3])>) {
+        if self.pending.load(Ordering::SeqCst) < 3 {
+            self.pending.fetch_add(1, Ordering::SeqCst);
+            let _ = self.tx.send(Cmd::LiveFrame(f));
+        }
+    }
+    pub fn stop(&self) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let _ = self.tx.send(Cmd::LiveStop);
+    }
+}
+
+static LIVE_SINK: Mutex<Option<LiveSink>> = Mutex::new(None);
+
+/// The sink of the running worker.
+pub fn live_sink() -> Option<LiveSink> {
+    LIVE_SINK.lock().ok()?.clone()
 }
 
 pub struct Written {
@@ -132,6 +180,10 @@ pub enum Event {
     },
     /// The macros as stored on the keyboard.
     MacrosRead(Result<Vec<Vec<MacroStep>>, String>),
+    /// The keyboard's setup, from `Cmd::CaptureProfile` (the name is empty).
+    Captured(Result<Box<Profile>, String>),
+    /// A profile was applied: a one-line result, and the profile.
+    Applied(Result<String, String>, Box<Profile>),
 }
 
 pub struct Worker {
@@ -141,12 +193,31 @@ pub struct Worker {
     rx: Receiver<Event>,
 }
 
+#[derive(Clone)]
+pub struct Handle {
+    tx: Sender<Cmd>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Handle {
+    pub fn send(&self, cmd: Cmd) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let _ = self.tx.send(cmd);
+    }
+}
+
 impl Worker {
     pub fn spawn(ctx: egui::Context) -> Self {
         let (tx, cmd_rx) = channel::<Cmd>();
         let (ev_tx, rx) = channel::<Event>();
         let pending = Arc::new(AtomicUsize::new(0));
         let p = pending.clone();
+        if let Ok(mut g) = LIVE_SINK.lock() {
+            *g = Some(LiveSink {
+                tx: tx.clone(),
+                pending: pending.clone(),
+            });
+        }
         thread::Builder::new()
             .name("nd75-usb".into())
             .spawn(move || run(cmd_rx, ev_tx, ctx, p))
@@ -157,6 +228,14 @@ impl Worker {
     pub fn send(&self, cmd: Cmd) {
         self.pending.fetch_add(1, Ordering::SeqCst);
         let _ = self.tx.send(cmd);
+    }
+
+    /// A sender other threads can use (the window watcher).
+    pub fn handle(&self) -> Handle {
+        Handle {
+            tx: self.tx.clone(),
+            pending: self.pending.clone(),
+        }
     }
 
     pub fn poll(&self) -> Vec<Event> {
@@ -180,10 +259,20 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
     let mut misses = 0u8;
     let mut reconnecting = false;
     loop {
+        let guarded_now = dev.as_ref().is_some_and(|d| d.live_guarded());
         let wait = [
-            keep.wait(),
+            keep.wait().map(|d| {
+                if guarded_now {
+                    d.max(Duration::from_millis(250))
+                } else {
+                    d
+                }
+            }),
             battery_due.map(|t| t.saturating_duration_since(Instant::now())),
             watch_due.map(|t| t.saturating_duration_since(Instant::now())),
+            dev.as_ref()
+                .is_some_and(|d| d.live_active())
+                .then_some(Duration::from_millis(250)),
         ]
         .into_iter()
         .flatten()
@@ -267,7 +356,18 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                 _ => {}
             }
         }
-        keep.run(dev.as_mut(), &emit, &|| pending.load(Ordering::SeqCst) > 0);
+        if let Some(d) = dev.as_mut() {
+            if d.live_tick() {
+                emit(Event::Done {
+                    what: "live",
+                    result: Err("Frames stopped".into()),
+                });
+            }
+        }
+        // Config writes (the screen clock) wait out the live guard.
+        if !dev.as_ref().is_some_and(|d| d.live_guarded()) {
+            keep.run(dev.as_mut(), &emit, &|| pending.load(Ordering::SeqCst) > 0);
+        }
         if let Some(d) = dev.as_mut() {
             d.close_if_open();
         }
@@ -317,6 +417,25 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 }
             }
             Cmd::Keep(job) => keep.set(job),
+            Cmd::LiveFrame(f) => {
+                if !LIVE_ARMED.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(d) = dev.as_mut() {
+                    if let Err(e) = d.live_frame(&f) {
+                        d.live_stop();
+                        emit(Event::Done {
+                            what: "live",
+                            result: Err(e.to_string()),
+                        });
+                    }
+                }
+            }
+            Cmd::LiveStop => {
+                if let Some(d) = dev.as_mut() {
+                    d.live_stop();
+                }
+            }
             Cmd::Disconnect => {
                 *dev = None;
                 keep.set(None);
@@ -449,6 +568,20 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                     None => Err("Not connected".into()),
                 };
                 emit(Event::MacrosRead(result));
+            }
+            Cmd::CaptureProfile => {
+                let r = match dev.as_mut() {
+                    Some(d) => capture_profile(d).map(Box::new),
+                    None => Err("Not connected".into()),
+                };
+                emit(Event::Captured(r));
+            }
+            Cmd::ApplyProfile(p) => {
+                let r = match dev.as_mut() {
+                    Some(d) => apply_profile(d, &p, &config_file::auto_backup),
+                    None => Err("Not connected".into()),
+                };
+                emit(Event::Applied(r, p));
             }
             Cmd::WriteMacros(packets) => {
                 let result = match dev.as_mut() {
@@ -592,7 +725,7 @@ impl Keeper {
 
 fn open(fake: bool) -> Result<Nd75Device, String> {
     if fake {
-        let (control, screen, _state) = nd75_protocol::fake::FakeNd75::new();
+        let (control, screen, _state) = nd75_protocol::fake::FakeNd75::with_live();
         return Ok(Nd75Device::new(control, Some(screen)));
     }
     let (control, screen) = nd75_protocol::hid::open_nd75().map_err(|e| e.to_string())?;
@@ -655,6 +788,140 @@ fn write(
         before: Box::new(fresh),
         target: Box::new(target),
         after: Box::new(after),
+    })
+}
+
+fn perkey_map(page: &Layer9) -> BTreeMap<usize, [u8; 3]> {
+    decode_perkey(page)
+        .into_iter()
+        .enumerate()
+        .filter(|(s, _)| LED_SLOTS.contains(s))
+        .filter_map(|(s, c)| Some((s, c?)))
+        .filter(|(_, c)| *c != [0, 0, 0])
+        .collect()
+}
+
+/// Everything a profile holds, read from the keyboard.
+fn capture_profile(d: &mut Nd75Device) -> Result<Profile, String> {
+    let e = |e: nd75_protocol::Error| e.to_string();
+    let base = d.read_keymap_raw(Layer::Base).map_err(e)?;
+    let fn_layer = d.read_keymap_raw(Layer::Fn).map_err(e)?;
+    let rgb = d.read_rgb_state().map_err(e)?;
+    let perkey = perkey_map(&d.read_perkey().map_err(e)?);
+    let packets = d.read_macros().map_err(e)?;
+    let steps = decode_macros(&packets).map_err(|x| x.to_string())?;
+    let page = d.read_settings_page().map_err(e)?;
+    let macros = crate::macros::named_from_read(&[], steps);
+    Ok(Profile {
+        name: String::new(),
+        base,
+        fn_layer,
+        rgb,
+        perkey,
+        macros,
+        debounce: debounce_preset(&page),
+        sleep: sleep_preset(&page),
+        flags: flags(&page),
+    })
+}
+
+/// Puts `p` on the keyboard: macros, keymap (backed up first), lighting, then
+/// the settings. Only what differs is written, and the first error stops it.
+/// Returns the one-line result.
+fn apply_profile(
+    d: &mut Nd75Device,
+    p: &Profile,
+    backup: &dyn Fn(&Layer9, &Layer9) -> std::io::Result<std::path::PathBuf>,
+) -> Result<String, String> {
+    let e = |e: nd75_protocol::Error| e.to_string();
+    let fail = |what: &str, m: String| format!("{}: {what} failed. {m}", p.name);
+    let mut changes = 0usize;
+
+    let steps: Vec<Vec<MacroStep>> = p.macros.iter().map(|m| m.steps.clone()).collect();
+    let now = decode_macros(&d.read_macros().map_err(e).map_err(|m| fail("macros", m))?)
+        .map_err(|x| fail("macros", x.to_string()))?;
+    if now != steps {
+        let packets = encode_macros(&steps).map_err(|x| fail("macros", x.to_string()))?;
+        d.write_macros(&packets)
+            .map_err(e)
+            .map_err(|m| fail("macros", m))?;
+        changes += 1;
+    }
+
+    let cur_base = d
+        .read_keymap_raw(Layer::Base)
+        .map_err(e)
+        .map_err(|m| fail("keymap", m))?;
+    let cur_fn = d
+        .read_keymap_raw(Layer::Fn)
+        .map_err(e)
+        .map_err(|m| fail("keymap", m))?;
+    if cur_base != p.base || cur_fn != p.fn_layer {
+        backup(&cur_base, &cur_fn).map_err(|x| fail("keymap backup", x.to_string()))?;
+        for (layer, cur, target) in [
+            (Layer::Base, &cur_base, &p.base),
+            (Layer::Fn, &cur_fn, &p.fn_layer),
+        ] {
+            if cur != target {
+                write(d, layer, cur, Change::Restore(Box::new(*target)), &|_| {})
+                    .map_err(|m| fail("keymap", m))?;
+                changes += 1;
+            }
+        }
+    }
+
+    let page = d
+        .read_perkey()
+        .map_err(e)
+        .map_err(|m| fail("lighting", m))?;
+    if perkey_map(&page) != p.perkey {
+        let list: Vec<_> = LED_SLOTS
+            .iter()
+            .map(|s| (*s, p.perkey.get(s).copied()))
+            .collect();
+        d.set_perkey(&list)
+            .map_err(e)
+            .map_err(|m| fail("lighting", m))?;
+        d.set_rgb_state(&p.rgb)
+            .map_err(e)
+            .map_err(|m| fail("lighting", m))?;
+        changes += 1;
+    } else if d.read_rgb_state().ok() != Some(p.rgb) {
+        d.set_rgb_state(&p.rgb)
+            .map_err(e)
+            .map_err(|m| fail("lighting", m))?;
+        changes += 1;
+    }
+
+    let page = d
+        .read_settings_page()
+        .map_err(e)
+        .map_err(|m| fail("settings", m))?;
+    if debounce_preset(&page) != p.debounce {
+        d.set_debounce(p.debounce)
+            .map_err(e)
+            .map_err(|m| fail("debounce", m))?;
+        changes += 1;
+    }
+    if sleep_preset(&page) != p.sleep {
+        d.set_sleep(p.sleep)
+            .map_err(e)
+            .map_err(|m| fail("sleep", m))?;
+        changes += 1;
+    }
+    let now = flags(&page);
+    for (i, flag) in Flag::ALL.into_iter().enumerate() {
+        if now[i] != p.flags[i] {
+            d.set_flag(flag, p.flags[i])
+                .map_err(e)
+                .map_err(|m| fail("settings", m))?;
+            changes += 1;
+        }
+    }
+    Ok(if changes == 0 {
+        format!("{} is already on the keyboard.", p.name)
+    } else {
+        format!("Applied {}.", p.name)
     })
 }
 
@@ -758,6 +1025,106 @@ mod tests {
             nd75_protocol::keymap::swap_iso_keys(&mut b);
             b[6]
         });
+        assert!(state.lock().unwrap().violations.is_empty());
+    }
+
+    fn no_backup(
+        calls: &std::cell::Cell<usize>,
+    ) -> impl Fn(&Layer9, &Layer9) -> std::io::Result<std::path::PathBuf> + '_ {
+        move |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(std::path::PathBuf::new())
+        }
+    }
+
+    #[test]
+    fn profile_saves_applies_and_round_trips() {
+        use nd75_protocol::macros::StepKind;
+        let (mut d, state) = device();
+        let calls = std::cell::Cell::new(0);
+        let backup = no_backup(&calls);
+        let mut a = capture_profile(&mut d).unwrap();
+        a.name = "A".into();
+
+        // Change everything the profile holds.
+        let mut b = a.clone();
+        b.name = "B".into();
+        b.base = patch_slot(&a.base, 65, [2, 0, 0x68, 0]);
+        b.fn_layer = patch_slot(&a.fn_layer, 3, [2, 0, 0x05, 0]);
+        b.rgb.mode = nd75_protocol::rgb::MODE_PER_KEY;
+        b.rgb.color = nd75_protocol::rgb::Color { r: 0, g: 0, b: 0 }; // per key stores no colour
+        b.rgb.brightness = 3;
+        b.perkey = BTreeMap::from([(LED_SLOTS[0], [10, 20, 30]), (LED_SLOTS[1], [1, 2, 3])]);
+        b.macros = vec![crate::macros::Macro {
+            name: "Macro 1".into(),
+            steps: vec![
+                MacroStep {
+                    usage: 4,
+                    down: true,
+                    delay: 3,
+                    kind: StepKind::Key,
+                },
+                MacroStep {
+                    usage: 4,
+                    down: false,
+                    delay: 3,
+                    kind: StepKind::Key,
+                },
+            ],
+            mode: nd75_protocol::macros::RunMode::PlayOnce,
+            count: 1,
+        }];
+        b.debounce = 4;
+        b.sleep = 3;
+        b.flags = [true, true, false, true];
+
+        let msg = apply_profile(&mut d, &b, &backup).unwrap();
+        assert_eq!(msg, "Applied B.");
+        assert_eq!(calls.get(), 1, "keymap backed up once");
+        let mut got = capture_profile(&mut d).unwrap();
+        got.name = "B".into();
+        assert_eq!(got.base, b.base);
+        assert_eq!(got.fn_layer, b.fn_layer);
+        assert_eq!(got.rgb, b.rgb);
+        assert_eq!(got.perkey, b.perkey);
+        assert_eq!(got.macros[0].steps, b.macros[0].steps);
+        assert_eq!(
+            (got.debounce, got.sleep, got.flags),
+            (b.debounce, b.sleep, b.flags)
+        );
+
+        // Applying the same profile again writes nothing.
+        let writes = state.lock().unwrap().writes_fn;
+        assert!(apply_profile(&mut d, &b, &backup)
+            .unwrap()
+            .contains("already"));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(state.lock().unwrap().writes_fn, writes);
+
+        // And back to A.
+        assert_eq!(apply_profile(&mut d, &a, &backup).unwrap(), "Applied A.");
+        let mut back = capture_profile(&mut d).unwrap();
+        back.name = "A".into();
+        assert_eq!(back, a);
+        assert!(state.lock().unwrap().violations.is_empty());
+    }
+
+    #[test]
+    fn profile_apply_stops_at_the_first_error() {
+        let (mut d, state) = device();
+        let mut p = capture_profile(&mut d).unwrap();
+        p.name = "Bad".into();
+        p.base = patch_slot(&p.base, 65, [2, 0, 0x68, 0]);
+        p.base[8][62] = 0; // no terminator: the layer check refuses it
+        p.debounce = 5;
+        let fails = |_: &Layer9, _: &Layer9| Ok(std::path::PathBuf::new());
+        let r = apply_profile(&mut d, &p, &fails);
+        assert!(
+            matches!(&r, Err(e) if e.starts_with("Bad: keymap failed")),
+            "{r:?}"
+        );
+        // Settings after the keymap were not touched.
+        assert_ne!(debounce_preset(&d.read_settings_page().unwrap()), 5);
         assert!(state.lock().unwrap().violations.is_empty());
     }
 }

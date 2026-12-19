@@ -24,6 +24,16 @@ fn as_official(layer: &Layer9) -> serde_json::Value {
     )
 }
 
+/// A layer in the official export's layout, for other JSON files.
+pub fn layer_to_value(layer: &Layer9) -> serde_json::Value {
+    as_official(layer)
+}
+
+/// A layer from [`layer_to_value`]'s layout, checked like a keyboard read.
+pub fn layer_from_value(v: &serde_json::Value) -> Result<Layer9, String> {
+    from_official(v)
+}
+
 /// One layer from the official layout: 9 packets, each an array of 64 bytes
 /// or an object {"0": b, "1": b, ...}.
 fn from_official(v: &serde_json::Value) -> Result<Layer9, String> {
@@ -106,6 +116,15 @@ pub fn save(base: &Layer9, fn_layer: &Layer9) -> std::io::Result<PathBuf> {
 /// A named preset: `<folder>/<name>.json`. Characters a file name can't hold
 /// become `-`; an existing preset of that name is replaced.
 pub fn save_named(name: &str, base: &Layer9, fn_layer: &Layer9) -> std::io::Result<PathBuf> {
+    let clean = file_stem(name)?;
+    let path = write_config(&folder(), &clean, "", base, fn_layer)?;
+    let target = folder().join(format!("{clean}.json"));
+    std::fs::rename(&path, &target)?;
+    Ok(target)
+}
+
+/// A file name for `name`: characters a file name can't hold become `-`.
+pub fn file_stem(name: &str) -> std::io::Result<String> {
     let clean: String = name
         .trim()
         .chars()
@@ -121,10 +140,7 @@ pub fn save_named(name: &str, base: &Layer9, fn_layer: &Layer9) -> std::io::Resu
     if clean.is_empty() {
         return Err(std::io::Error::other("give it a name"));
     }
-    let path = write_config(&folder(), clean, "", base, fn_layer)?;
-    let target = folder().join(format!("{clean}.json"));
-    std::fs::rename(&path, &target)?;
-    Ok(target)
+    Ok(clean.to_owned())
 }
 
 /// How many automatic backups are kept.
