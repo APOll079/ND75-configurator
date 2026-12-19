@@ -43,6 +43,12 @@ const BEZEL_PAD: f32 = 12.0;
 
 /// Whole physical pixels per screen pixel, so each one covers a whole
 /// number of display pixels and stays sharp.
+/// Grey note under a long picture: what the upload costs.
+fn upload_cost(frames: usize) -> String {
+    let mb = (frames * nd75_protocol::tft::FRAME_BYTES) as f32 / 1_000_000.0;
+    format!("{frames} frames, about {mb:.1} MB. Many frames upload slowly and wear the flash more.")
+}
+
 fn preview_zoom(ppp: f32) -> f32 {
     (PREVIEW_SCALE * ppp).round().max(1.0)
 }
@@ -1515,6 +1521,11 @@ impl ScreenTab {
                     ui.label(RichText::new(format!("{}{frames}", p.name)).color(TEXT_2));
                 }
             });
+            if let Some(p) = &self.picture {
+                if p.len() > 60 {
+                    ui.label(RichText::new(upload_cost(p.len())).color(MUTED));
+                }
+            }
             self.edit_controls(ui);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Or paste a path:").color(MUTED));
@@ -1819,6 +1830,11 @@ impl Vec2Ext {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upload_cost_line_names_frames_and_size() {
+        assert!(upload_cost(141).starts_with("141 frames, about 9.1 MB."));
+    }
+
     use super::*;
 
     fn job() -> Job {

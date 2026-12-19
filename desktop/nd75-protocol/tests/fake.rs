@@ -103,6 +103,26 @@ fn upload_image_of_one_frame_completes() {
 }
 
 #[test]
+fn upload_image_of_141_frames_completes() {
+    use nd75_protocol::tft::MAX_FRAMES;
+    let (mut d, st) = device();
+    let pixels = vec![0x5au8; FRAME_BYTES * MAX_FRAMES];
+    let delays = vec![30u8; MAX_FRAMES];
+    let mut last = (0, 0);
+    d.upload_image(&pixels, &delays, &mut |a, b| last = (a, b))
+        .unwrap();
+    let want = (FRAME_BYTES * MAX_FRAMES + 256).div_ceil(4096);
+    assert_eq!(want, 2231);
+    assert_eq!(last, (want, want));
+    let s = st.lock().unwrap();
+    assert_eq!(s.uploads, 1);
+    assert_eq!(s.screen_chunks.len(), want);
+    assert_eq!(s.screen_chunks[0][0], 141);
+    assert_eq!(s.screen_chunks[0][141], 30);
+    assert!(s.violations.is_empty());
+}
+
+#[test]
 fn read_macros_returns_what_was_written() {
     use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep, StepKind};
     let (mut d, st) = device();

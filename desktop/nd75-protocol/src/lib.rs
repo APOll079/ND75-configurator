@@ -10,6 +10,7 @@ pub mod commands;
 pub mod config;
 pub mod device;
 pub mod fake;
+pub mod input;
 pub mod keycodes;
 pub mod keymap;
 pub mod macros;

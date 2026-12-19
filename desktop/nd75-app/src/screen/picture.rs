@@ -7,8 +7,8 @@ use nd75_protocol::tft::ticks_from_ms;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-/// The firmware caps GIFs at 60 frames; extra frames are dropped.
-pub const MAX_FRAMES: usize = 60;
+/// The stock driver caps GIFs at 141 frames; extra frames are dropped.
+pub use nd75_protocol::tft::MAX_FRAMES;
 
 /// How the picture sits in the frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -416,6 +416,26 @@ mod tests {
         });
         assert_ne!(p.frame(0), &before[..]);
         assert_eq!(p.all_frames().len(), 2 * W * H * 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_gif_is_cut_to_the_frame_cap() {
+        let dir = std::env::temp_dir().join(format!("nd75-gif-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("long.gif");
+        {
+            let mut enc =
+                image::codecs::gif::GifEncoder::new(std::fs::File::create(&path).unwrap());
+            for i in 0..MAX_FRAMES + 9 {
+                let c = image::Rgba([(i % 256) as u8, 0, 0, 255]);
+                enc.encode_frame(image::Frame::new(RgbaImage::from_pixel(8, 8, c)))
+                    .unwrap();
+            }
+        }
+        let p = load(&path).unwrap();
+        assert_eq!(p.len(), MAX_FRAMES);
+        assert_eq!(p.delays.len(), MAX_FRAMES);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -164,6 +164,8 @@ pub struct KeymapTab {
     seen: std::collections::HashSet<usize>,
     /// Keys only known from the character they typed, held for a moment.
     pulses: HashMap<usize, std::time::Instant>,
+    /// Reads the keyboard's own input reports while the tester is on.
+    watcher: Option<nd75_protocol::input::Watcher>,
 }
 
 /// Open config: type a path, or pick from the saved configs.
@@ -238,6 +240,11 @@ fn hex(b: [u8; 4]) -> String {
         .join(" ")
 }
 
+/// The fake keyboard must not open any hardware.
+fn fake_mode() -> bool {
+    std::env::var_os("ND75_FAKE").is_some_and(|v| v != "0")
+}
+
 impl KeymapTab {
     pub fn new() -> Self {
         Self {
@@ -261,6 +268,7 @@ impl KeymapTab {
             down: Default::default(),
             seen: Default::default(),
             pulses: Default::default(),
+            watcher: None,
         }
     }
 
@@ -778,6 +786,7 @@ impl KeymapTab {
                 self.down.clear();
                 self.seen.clear();
                 self.pulses.clear();
+                self.watcher = (tester && !fake_mode()).then(nd75_protocol::input::Watcher::start);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let t = match &self.read {
@@ -917,6 +926,19 @@ impl KeymapTab {
             _ => None,
         };
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        // The thread ends when idle (tab left open elsewhere); start it again.
+        if self
+            .watcher
+            .as_ref()
+            .is_some_and(|w| w.done() && !w.failed())
+        {
+            self.watcher = Some(nd75_protocol::input::Watcher::start());
+        }
+        let reports = self
+            .watcher
+            .as_ref()
+            .filter(|w| w.reporting())
+            .map(|w| w.held());
         // The two ISO keys have no key event; they are known by what they type.
         let now = std::time::Instant::now();
         for e in &events {
@@ -944,6 +966,16 @@ impl KeymapTab {
         }
         for s in self.pulses.keys() {
             self.down.insert(*s);
+        }
+        if let Some(held) = reports {
+            // The keyboard's own reports: exact keys, left and right, Caps, Win.
+            let mut down: std::collections::HashSet<usize> = self.pulses.keys().copied().collect();
+            for u in held {
+                down.extend(crate::key_tester::slots_for(layout, map, u));
+            }
+            self.seen.extend(down.iter().copied());
+            self.down = down;
+            return;
         }
         for e in events {
             if let egui::Event::Key {

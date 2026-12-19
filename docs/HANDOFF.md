@@ -211,7 +211,7 @@ keyboard.
 | Per-key RGB | 0x22/0x23, 9 packets, `[slot,R,G,B]` per slot (83 LED slots, from the ROM table); editable from Lighting → Per key. Off now sends Static, black, brightness byte `[9]`=0, not an empty per-key map | Firmware (medium) |
 | Battery | `04 F6` ACK reply `[4]` = 0..5 bucket; shown in the header, read every 60 s by the worker | Firmware (medium) |
 | Debounce | Settings page 0x16/0x17 `[8]`, read-modify-write with read-back check (`settings_page.rs`); same page/pattern as Sleep | Firmware + dump |
-| TFT | 135×240 RGB565, 4096-byte chunks on the screen interface, 256-byte header in chunk 0, per-frame delay byte = 2 ms ticks (25–255, about 50–510 ms), stored shifted by one frame (wait before the next frame), max 60 frames (firmware room for about 141) | Upstream + firmware RE; tick unit and shift not yet checked on hardware |
+| TFT | 135×240 RGB565, 4096-byte chunks on the screen interface, 256-byte header in chunk 0, per-frame delay byte = 2 ms ticks (25–255, about 50–510 ms), stored shifted by one frame (wait before the next frame), max 141 frames (driver cap; 141 not yet tried on hardware) | Upstream + firmware RE; tick unit and shift not yet checked on hardware |
 | Fn+T/Q/W/E/R | USB / BT1-3 / 2.4 GHz (hold 3 s to pair) | Manual |
 | ISO key left of Z (`<`) | Keymap **slot 108** (page 6, position 12), usage 0x64, LED slot 111. The official layout omits it, which is why Chilkey's tool can't change it. Remap confirmed on hardware | Firmware (ROM tables 0x1462c / 0x146d4) + hardware |
 | ISO `#` key | Keymap slot 107, usage 0x32, LED slot 110 | Firmware + hardware (colour) |

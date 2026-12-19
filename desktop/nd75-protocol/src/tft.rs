@@ -12,6 +12,10 @@ pub const FRAME_BYTES: usize = SCREEN_WIDTH * SCREEN_HEIGHT * SCREEN_BYTES_PER_P
 pub const TFT_CHUNK_BYTES: usize = 4096;
 /// Metadata header at the start of chunk 0.
 pub const TFT_HEADER_BYTES: usize = 256;
+/// Most frames the stock driver sends (`gif_maxframes`); the image area at
+/// 0x740000 holds 141 x 64,800 + 256 = 9,137,056 bytes (2,231 chunks), which
+/// ends at 0xFF6A20, under 16 MiB.
+pub const MAX_FRAMES: usize = 141;
 
 /// TFT_BEGIN packet; the 16-bit little-endian chunk COUNT is at `[8]`/`[9]`.
 /// Panics if the count is over 0xFFFF.
@@ -52,7 +56,7 @@ pub fn chunk_image(pixel_data: &[u8], frame_delays: &[u8]) -> Vec<Vec<u8>> {
     chunks[0][0] = (frame_count & 0xff) as u8;
     for i in 0..frame_count {
         // Like the TS, a header slot past 255 would overlap pixel data; the
-        // firmware caps GIFs at 60 frames.
+        // driver caps GIFs at 141 frames.
         let shown = (i + 1) % frame_count;
         chunks[0][1 + i] = frame_delays.get(shown).copied().unwrap_or(0);
     }
