@@ -530,3 +530,33 @@ The dongle has no read command for any of these (only `02` and `20`), so a
 keymap or macro written through it can only be checked over USB afterwards.
 Writing them was not attempted: the layout of the chunks (count, order, any
 begin/end frame) is not decoded, and a bad keymap write has no read-back.
+
+### Round 9e: the firmware's own radio-frame handler (V1.03, `0x5644`)
+
+Disassembled from the V1.03 image (word sum 0x25FD, found in the updater exe at
+file offset 0x1baa4c). Checks the sum, then `[0] == 0x81`... the handler copies
+the 32-byte frame to RAM and dispatches on the command byte; every path ends
+at `0x5b9c`, which recomputes the byte sum and sends the same buffer back. So a
+write's reply is an **echo of what was sent**, not read-back. H.
+
+| cmd | Does |
+|---|---|
+| `02` | **Read**: copies 28 bytes of flash `0x8F80` (device info) into reply `[3..30]` |
+| `03`, `0D` | Writes words and a validity word (`0x55AA0000`) to a page |
+| `05` | Writes 16 bytes to `0x9800` (lighting state), applies it |
+| `07` | Writes `0x9000` (settings) and applies the flags |
+| `09` | Writes macros at `0xA000 + chunk*0x1C` (7 words per frame) |
+| `0B` | Sets LEDs from 15 data bytes (6 LEDs per level): music bars |
+| `0C` | Clock, needs `[5] == 0x5A` |
+| `0F`, `1F` | Resets (never send) |
+| `10` | Writes base keymap `0x9400 + chunk*0x1C` |
+| `12` | Writes Fn keymap `0xAC00 + chunk*0x1C` |
+| `14` | Writes per-key colours `0x9C00 + chunk*0x1C` |
+| `20` | **Read**: battery percent from RAM `0x200000ED` into `[3]` |
+| `7F`, `8x` | Image / screen data |
+
+So over radio the keyboard answers only `02` and `20`. There is **no** read of
+the keymap, macros, settings or colours (H, from the firmware, not just the
+driver). Keymap writes erase a flash page when a word lands on a 1 KB boundary,
+and 37 chunks of 28 bytes overrun the 1 KB page by 12 bytes, so the driver's
+chunk handling matters. Not attempted.
