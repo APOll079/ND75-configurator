@@ -485,3 +485,19 @@ info, `0x435875` battery poll). H for the frame and the two read commands.
 
 `examples/probe_dongle.rs` sends only `0x02` and `0x20`. Nothing else is
 written to the dongle until those replies are seen on hardware.
+
+### Round 9b: dongle confirmed on hardware (0C45:FEFE)
+
+The owner's dongle is **0C45:FEFE "2.4G Dongle"**, not the driver's 05AC:024F.
+Interfaces: 0 keyboard, 1 mouse/keyboard, 2 media/system/touch/vendor, 3 and 4
+both vendor `FF60/0061`. The driver's frame works on **interface 3** (H).
+
+* `02 00 00 ..` -> reply `02 00 00 40 30 00 00 b5 36 a7 2b 03 01 ff ff ..`
+  plus sum. Same as the keyboard's USB `0x05` info page (VID 36B5, PID 2BA7),
+  so the dongle forwards to the keyboard.
+* `20 01 00 ..` -> reply `20 01 00 64 ..`: battery percent 100 (byte `[3]`).
+* Replies arrive without a report id; both checksums verified (sum of bytes
+  0..30). First reply came on read 0 and read 1: no retries needed.
+* Interface 4 not tried. Nothing but these two reads has been sent.
+* The udev rules now include 0C45:FEFE. Until installed, a one-off
+  `setfacl -m u:$USER:rw /dev/hidrawN` works (owner uses `doas`).
