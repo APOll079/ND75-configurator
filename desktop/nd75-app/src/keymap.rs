@@ -871,12 +871,6 @@ impl KeymapTab {
 
         let mut test_colors: HashMap<usize, egui::Color32> = HashMap::new();
         if self.testing {
-            ui.label(
-                RichText::new(
-                    "Press keys. Shift, Ctrl and Alt light both sides. Caps Lock, Fn and Win can't be seen.",
-                )
-                .color(MUTED),
-            );
             self.track_keys(ui.ctx(), layout, legends);
             for s in &self.seen {
                 test_colors.insert(*s, egui::Color32::from_rgba_unmultiplied(0, 139, 119, 150));

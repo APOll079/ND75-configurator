@@ -13,8 +13,11 @@ use std::time::Duration;
 
 /// Opcode of the live write.
 pub const OP_LIVE: u8 = 0x20;
-/// Entries per packet, packets per frame.
-pub const ENTRIES_PER_PACKET: usize = PACKET_SIZE / 4;
+/// Entries per packet, packets per frame. Entry 0 of every packet is a zero
+/// pad, as in the driver, so 15 LEDs fit in a packet.
+pub const ENTRIES_PER_PACKET: usize = PACKET_SIZE / 4 - 1;
+/// A frame that takes longer than this is abandoned.
+pub const FRAME_BUDGET: Duration = Duration::from_millis(100);
 pub const MAX_PACKETS: usize = 8;
 /// Frames closer than this are skipped.
 pub const MIN_GAP: Duration = Duration::from_millis(30);
@@ -48,18 +51,19 @@ pub fn encode_frame(leds: &[(usize, [u8; 3])]) -> Result<Vec<Packet>> {
                     .get(p * ENTRIES_PER_PACKET + i)
                     .copied()
                     .unwrap_or(last);
-                pk[i * 4..i * 4 + 4].copy_from_slice(&[s as u8, r, g, b]);
+                pk[(i + 1) * 4..(i + 1) * 4 + 4].copy_from_slice(&[s as u8, r, g, b]);
             }
             pk
         })
         .collect())
 }
 
-/// Entries of a frame's packets, padding included.
+/// Entries of a frame's packets, padding included (the zero pad entry 0 of
+/// each packet is skipped).
 pub fn decode_frame(packets: &[Packet]) -> Vec<(u8, [u8; 3])> {
     packets
         .iter()
-        .flat_map(|p| p.chunks(4).map(|e| (e[0], [e[1], e[2], e[3]])))
+        .flat_map(|p| p.chunks(4).skip(1).map(|e| (e[0], [e[1], e[2], e[3]])))
         .collect()
 }
 
@@ -72,7 +76,7 @@ mod tests {
         let p = encode_frame(&[(1, [1, 2, 3]), (2, [4, 5, 6])]).unwrap();
         assert_eq!(p.len(), 1);
         let d = decode_frame(&p);
-        assert_eq!(d.len(), 16);
+        assert_eq!(d.len(), 15);
         assert_eq!(d[0], (1, [1, 2, 3]));
         assert!(d[1..].iter().all(|e| *e == (2, [4, 5, 6])));
     }

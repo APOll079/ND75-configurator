@@ -424,6 +424,9 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 if let Some(d) = dev.as_mut() {
                     if let Err(e) = d.live_frame(&f) {
                         d.live_stop();
+                        // Stop sending: the keyboard needs about 2 s of quiet
+                        // after a failed frame, and nothing retries by itself.
+                        set_live_armed(false);
                         emit(Event::Done {
                             what: "live",
                             result: Err(e.to_string()),

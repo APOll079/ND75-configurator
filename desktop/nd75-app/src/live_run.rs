@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Time between frames; the keyboard needs one at least every 100 ms.
-pub const FRAME_EVERY: Duration = Duration::from_millis(40);
+pub const FRAME_EVERY: Duration = Duration::from_millis(80);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {

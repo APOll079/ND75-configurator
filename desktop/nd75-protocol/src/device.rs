@@ -539,13 +539,23 @@ impl Nd75Device {
         }
         self.last_live = Some(Instant::now());
         self.live_on = true;
+        let began = Instant::now();
         let sent = (|| {
             self.control
                 .send_feature(&command_packet_param(OP_LIVE, packets.len() as u8))?;
-            if !is_ack(&self.control.receive_feature()?) {
-                return Err(Error::NoAck("the live frame"));
+            ms(5);
+            let reply = self.control.receive_feature()?;
+            if !is_ack(&reply) {
+                let n = reply.len().min(8);
+                return Err(Error::Unexpected(format!(
+                    "no acknowledge for the live frame (reply {})",
+                    crate::packet::to_hex(&reply[..n])
+                )));
             }
             for p in &packets {
+                if began.elapsed() > crate::live::FRAME_BUDGET {
+                    return Err(Error::Unexpected("the live frame took over 100 ms".into()));
+                }
                 self.control.send_feature(p)?;
                 ms(2);
             }
