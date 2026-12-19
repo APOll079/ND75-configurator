@@ -66,13 +66,65 @@ impl Default for Spectrum {
     }
 }
 
-/// Analyse one window of mono samples (-1..1).
+/// RMS of one window.
+fn rms_of(samples: &[f32]) -> f32 {
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+}
+
+/// Analyse one window of mono samples (-1..1), as recorded.
+#[cfg(test)]
 pub fn analyse(samples: &[f32]) -> Spectrum {
-    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt();
+    analyse_with_gain(samples, 1.0)
+}
+
+/// Same, with the samples scaled by `gain` first.
+pub fn analyse_with_gain(samples: &[f32], gain: f32) -> Spectrum {
+    let rms = rms_of(samples);
+    if rms < GATE {
+        return Spectrum::default();
+    }
     let f = band_freqs();
     Spectrum {
-        amp: level_from_amp(rms * 1.5),
-        bands: std::array::from_fn(|i| level_from_amp(goertzel(samples, f[i], SAMPLE_RATE as f32))),
+        amp: level_from_amp(rms * gain * 1.5),
+        bands: std::array::from_fn(|i| {
+            level_from_amp(goertzel(samples, f[i], SAMPLE_RATE as f32) * gain)
+        }),
+    }
+}
+
+/// Automatic gain, so the bars react the same at any system volume: the loud
+/// passes of the last few seconds always reach the top, and a quiet system
+/// volume only means a larger gain. Silence stays silent (the floor keeps the
+/// gain from growing without limit).
+pub struct Agc {
+    peak: f32,
+}
+
+/// Windows quieter than this (about -60 dB) count as silence.
+const GATE: f32 = 0.001;
+/// Loudest recent level (RMS) the gain is based on never goes below this
+/// (about -50 dB), so room noise is not blown up.
+const AGC_FLOOR: f32 = 0.003;
+/// Recent peak falls to half in about 4 s at one step per window.
+const AGC_DECAY: f32 = 0.996;
+/// The recent peak is scaled to this amplitude.
+const AGC_TARGET: f32 = 0.35;
+
+impl Agc {
+    pub fn new() -> Self {
+        Self { peak: AGC_FLOOR }
+    }
+
+    /// Gain for this window (and remember its loudness).
+    pub fn gain(&mut self, samples: &[f32]) -> f32 {
+        self.peak = (self.peak * AGC_DECAY).max(rms_of(samples)).max(AGC_FLOOR);
+        AGC_TARGET / self.peak
+    }
+}
+
+impl Default for Agc {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -278,8 +330,11 @@ impl Capture {
                         .spawn(move || {
                             let mut buf = vec![0u8; WINDOW * 2];
                             let mut prev = Spectrum::default();
+                            let mut agc = Agc::new();
                             while stdout.read_exact(&mut buf).is_ok() {
-                                let now = smooth(&prev, &analyse(&samples_from_s16le(&buf)), 0.06);
+                                let samples = samples_from_s16le(&buf);
+                                let gain = agc.gain(&samples);
+                                let now = smooth(&prev, &analyse_with_gain(&samples, gain), 0.06);
                                 prev = now;
                                 if let Ok(mut g) = out.lock() {
                                     *g = now;
@@ -335,6 +390,36 @@ mod tests {
         );
         assert!(sp.amp > 0.5);
         assert_eq!(analyse(&[0.0; WINDOW]), Spectrum::default());
+    }
+
+    #[test]
+    fn the_same_music_reacts_the_same_at_any_volume() {
+        let loud = sine(1000.0, 0.8);
+        let quiet = sine(1000.0, 0.02);
+        let mut a = Agc::new();
+        let mut b = Agc::new();
+        let (mut sl, mut sq) = (Spectrum::default(), Spectrum::default());
+        for _ in 0..5 {
+            let g = a.gain(&loud);
+            sl = analyse_with_gain(&loud, g);
+            let g = b.gain(&quiet);
+            sq = analyse_with_gain(&quiet, g);
+        }
+        assert!((sl.amp - sq.amp).abs() < 0.05, "{} vs {}", sl.amp, sq.amp);
+        for i in 0..BANDS {
+            assert!((sl.bands[i] - sq.bands[i]).abs() < 0.05);
+        }
+        assert!(sq.amp > 0.5);
+    }
+
+    #[test]
+    fn silence_stays_silent_with_auto_gain() {
+        let mut a = Agc::new();
+        let sp = analyse_with_gain(&[0.0; WINDOW], a.gain(&[0.0; WINDOW]));
+        assert_eq!(sp, Spectrum::default());
+        let hiss = vec![0.0005_f32; WINDOW];
+        let sp = analyse_with_gain(&hiss, a.gain(&hiss));
+        assert!(sp.amp < 0.3, "{}", sp.amp);
     }
 
     #[test]
