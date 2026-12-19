@@ -21,6 +21,33 @@ fn frame(dev: &mut Nd75Device, name: &str, leds: &[(usize, [u8; 3])]) -> bool {
     r.is_ok()
 }
 
+/// Frames at the app's pace. Prints the first refusal with its frame number
+/// and the replies, then stops. Optionally reads the battery now and then.
+fn stream(dev: &mut Nd75Device, n: usize, battery: bool) -> bool {
+    for i in 0..n {
+        let h = (i * 7 % 256) as u8;
+        let c = [h, 255 - h, 128];
+        let f: Vec<_> = LED_SLOTS.iter().map(|&s| (s, c)).collect();
+        match dev.live_frame(&f) {
+            Ok(_) => {}
+            Err(e) => {
+                println!("frame {i} refused: {e}");
+                for t in dev.live_trace() {
+                    println!("   {t}");
+                }
+                println!("Stopped. The keyboard needs about 3 s of quiet now.");
+                return false;
+            }
+        }
+        if battery && i % 20 == 19 {
+            println!("   frame {i}: battery read -> {:?}", dev.battery_level());
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    println!("   {n} frames accepted");
+    true
+}
+
 fn main() {
     let (control, screen) = match open_nd75() {
         Ok(d) => d,
@@ -53,6 +80,16 @@ fn main() {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    wait(7, "let it revert");
+    println!("4. stream: 150 frames, 80 ms apart (the app's pace), colours change");
+    if !stream(&mut dev, 150, false) {
+        return;
+    }
+    wait(7, "let it revert");
+    println!("5. stream again, with a battery read (04 F6) every 20 frames");
+    if !stream(&mut dev, 150, true) {
+        return;
     }
     wait(7, "let it revert");
     println!("Done. Paste this whole output.");
