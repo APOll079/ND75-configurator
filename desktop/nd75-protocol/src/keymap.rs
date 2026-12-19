@@ -30,7 +30,14 @@ pub fn swap_iso_keys(l: &mut Layer9) {
 
 /// Wire bytes for one binding, e.g. Ctrl+C -> [2, 1, 6, 0].
 pub fn encode_binding(b: &KeyBinding) -> [u8; 4] {
-    if b.page != KeyPage::Macro && b.usage_low == 0 && b.usage_high == 0 && b.modifiers == 0 {
+    if b.page == KeyPage::Disabled {
+        return [0x05, 0x03, 0, 0];
+    }
+    if !matches!(b.page, KeyPage::Macro | KeyPage::Disabled)
+        && b.usage_low == 0
+        && b.usage_high == 0
+        && b.modifiers == 0
+    {
         return [0, 0, 0, 0];
     }
     match b.page {
@@ -41,6 +48,7 @@ pub fn encode_binding(b: &KeyBinding) -> [u8; 4] {
         }
         KeyPage::Mouse => [0x01, 0x01, b.usage_low, 0],
         KeyPage::Macro => [0x06, b.usage_low, b.usage_high, b.modifiers],
+        KeyPage::Disabled => [0x05, 0x03, 0, 0],
     }
 }
 
@@ -51,6 +59,12 @@ pub fn decode_binding(bytes: [u8; 4]) -> KeyBinding {
         return KeyBinding::unbound();
     }
     match b0 {
+        0x05 if b1 == 0x03 => KeyBinding {
+            page: KeyPage::Disabled,
+            usage_low: 0,
+            usage_high: 0,
+            modifiers: 0,
+        },
         0x06 => KeyBinding {
             page: KeyPage::Macro,
             usage_low: b1,

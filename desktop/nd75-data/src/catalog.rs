@@ -265,7 +265,20 @@ pub fn build_catalog(set: LegendSet) -> Vec<CatalogGroup> {
         group(
             "Other",
             None,
-            vec![CatalogEntry {
+            vec![
+                CatalogEntry {
+                    id: "disabled".into(),
+                    label: "Disabled".into(),
+                    binding: KeyBinding {
+                        page: nd75_protocol::keycodes::KeyPage::Disabled,
+                        usage_low: 0,
+                        usage_high: 0,
+                        modifiers: 0,
+                    },
+                    combinable: false,
+                    note: Some("The key does nothing (the official driver's disable).".into()),
+                },
+                CatalogEntry {
                 id: "empty".into(),
                 label: "Default (empty slot)".into(),
                 binding: KeyBinding::unbound(),
@@ -274,7 +287,8 @@ pub fn build_catalog(set: LegendSet) -> Vec<CatalogGroup> {
                     "Writes 00 00 00 00. Your export stores unchanged keys this way, so this most likely means \"firmware default\"."
                         .into(),
                 ),
-            }],
+            },
+            ],
         ),
     ]
 }

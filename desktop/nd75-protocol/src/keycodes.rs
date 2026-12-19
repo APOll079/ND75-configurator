@@ -13,6 +13,8 @@ pub enum KeyPage {
     /// Macro: `usage_low` = macro number, `usage_high` = run mode,
     /// `modifiers` = repeat count. Wire `[6, number, mode, count]`.
     Macro = 0x04,
+    /// The key does nothing. Wire `[5, 3, 0, 0]`, the driver's disable kind.
+    Disabled = 0x05,
 }
 
 /// `usage_high` of a mouse binding that scrolls instead of clicking.

@@ -15,11 +15,11 @@ use std::collections::HashMap;
 pub const SLEEP_OPTIONS: [(u8, &str); 4] = [(0, "Off"), (1, "1 min"), (2, "5 min"), (3, "30 min")];
 /// Debounce presets 1..=5 are 2, 3, 7, 10 and 14 scan passes, roughly 2 ms each.
 pub const DEBOUNCE_OPTIONS: [(u8, &str); 5] = [
-    (1, "4 ms"),
-    (2, "6 ms"),
-    (3, "14 ms"),
-    (4, "20 ms"),
-    (5, "28 ms"),
+    (1, "2-3 ms"),
+    (2, "5-6 ms"),
+    (3, "8-9 ms"),
+    (4, "13-14 ms"),
+    (5, "17-18 ms"),
 ];
 pub const SLEEP_NOTE: &str = "About 1, 5 or 30 minutes. Wireless only.";
 pub const DEBOUNCE_NOTE: &str = "Approximate. Lower is faster.";
@@ -274,8 +274,8 @@ mod tests {
             SLEEP_OPTIONS.map(|o| o.1),
             ["Off", "1 min", "5 min", "30 min"]
         );
-        assert_eq!(DEBOUNCE_OPTIONS[0].1, "4 ms");
-        assert_eq!(DEBOUNCE_OPTIONS[4].1, "28 ms");
+        assert_eq!(DEBOUNCE_OPTIONS[0].1, "2-3 ms");
+        assert_eq!(DEBOUNCE_OPTIONS[4].1, "17-18 ms");
         assert!(SLEEP_NOTE.contains("Wireless only"));
         assert!(DEBOUNCE_NOTE.contains("Approximate"));
     }
