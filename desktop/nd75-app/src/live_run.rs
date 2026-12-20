@@ -135,6 +135,13 @@ fn run(
     let mut next = start;
     while !stop.load(Ordering::SeqCst) {
         let s = settings.lock().map(|g| *g).unwrap_or_default();
+        if capture
+            .as_ref()
+            .is_some_and(|c| c.source() != crate::audio_source::chosen().as_deref())
+        {
+            // The audio source was changed in the UI.
+            capture = None;
+        }
         if s.source == Source::Music && capture.is_none() {
             match Capture::start(spectrum.clone()) {
                 Ok(c) => capture = Some(c),
