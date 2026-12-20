@@ -12,6 +12,7 @@ pub mod device;
 #[cfg(feature = "hid")]
 pub mod dongle;
 pub mod fake;
+pub mod fwlight;
 pub mod input;
 pub mod keycodes;
 pub mod keymap;

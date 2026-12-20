@@ -1762,6 +1762,7 @@ name = "nd75-protocol"
 version = "0.1.0"
 dependencies = [
  "hidapi",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

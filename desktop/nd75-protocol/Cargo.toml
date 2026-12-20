@@ -13,3 +13,6 @@ hid = ["dep:hidapi"]
 [dependencies]
 thiserror = "2"
 hidapi = { version = "2.6", default-features = false, features = ["linux-native-basic-udev"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
