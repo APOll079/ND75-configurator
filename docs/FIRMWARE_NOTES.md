@@ -9,6 +9,11 @@ Static analysis only (capstone + hand tracing). Nothing was run on or sent to a 
 Address notation: `0xNNNN` = code address in fw.bin. RAM = SN32 SRAM `0x2000xxxx`.
 Confidence: H = traced end to end, M = traced but one link inferred, L = plausible reading only.
 
+Later work and corrections: `docs/FIRMWARE_MAP.md` (function-level map of V1.03;
+section 18 lists what it corrects here) and the rounds from 10 onwards at the
+end of this file. Where an older paragraph below disagrees with those, the
+newer text wins; the clearest cases are marked "Superseded".
+
 ## 0. How the HID command engine works (needed to read the rest)
 
 * Feature report buffer = 64 bytes at RAM `0x20001300` (struct `0x200012ec`, `+0x14` = byte 0).
@@ -163,6 +168,10 @@ All five reads ACKed and returned the expected packet counts.
   20 ms/count (12 s / 60 s / 6 min). Because this is unconfirmed, the
   Settings UI labels the row "Off / 1 / 2 / 3", not minutes. Which
   conditions pause the countdown (e.g. USB power) wasn't checked.
+  **Superseded (rounds 11 to 12 and `FIRMWARE_MAP.md` section 18):** the clock is
+  48 MHz and one count is 100 ms, so presets 1/2/3 are 1, 5 and 30 minutes
+  (confirmed on hardware: the idle report came 59.8 s after a key press with
+  preset 1). The "6 s / 30 s / 3 min" readings here and below are wrong.
 
 ## Checked again by hand, round 2 (main session)
 
@@ -190,6 +199,7 @@ All five reads ACKed and returned the expected packet counts.
   **6 s / 30 s / 3 min**. Still not H confidence (the actual clock source
   select/PLL register was not found), but this is the better-supported of
   the two readings in the previous note, not a coin flip.
+  **Superseded:** see the note above; one count is 100 ms, not 10 ms.
 * **Settings-page `[1]` (0x01 on the owner's keyboard), narrowed but not
   solved:** confirmed it does feed the same bit-packed flag byte at
   `0x200000b1` as `[4]`/`[5]` (the formula at `0x3c76..0x3c90`): plugging in
@@ -596,6 +606,9 @@ Sources: `DeviceDriver.exe` (unfiltered, VA = file base 0x400000) and the V1.03 
   3. `FE 02` when the idle countdown (`0x20000100`, the sleep setting) reaches 2, in mode 2 with the link flag set (`0x20e..0x224`), i.e. just before the keyboard goes to sleep. Link loss (`5B 31`, `5B 33`) clears the flag but sends nothing.
 * *Reading:* `FF 01` = linked and awake (on connect and on wake), `FE 02` = about to sleep (the driver shows it as offline). `FE 02` is not a link-lost message. Tick length: the idle count of 600 to 18000 is one minute to 30 minutes in the notes, so a tick is about 100 ms (M, assumes 48 MHz), making 15 ticks about 1.5 s and 2 ticks about 0.2 s.
 * *Not settled:* which dongle interface (3 or 4) carries the report, and whether the dongle forwards it unchanged. `probe_dongle -- listen` has never been seen to print one. Reading an interface the app also uses for command replies could steal a reply, so **no link state was added to the header**. Settle it with `probe_dongle -- listen 60` on the owner's dongle: Fn+R, wake after sleep, wait for sleep.
+  **Superseded (settled on hardware, round 10d):** the report arrives on
+  interface 2, and `05 a6 fe 02` / `05 a6 ff 01` were seen from the real dongle
+  (about to sleep, then awake). A header indicator was tried and dropped.
 
 **Live lighting (`0x20`) and the freeze (evidence, not proof).**
 

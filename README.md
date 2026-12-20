@@ -1,14 +1,20 @@
 # ND75-configurator
 
-An app for configuring the Chilkey ND75 (ISO and ANSI) over USB. Built for Linux; builds on Windows and macOS too, but only Linux has been tried with a real keyboard.
+An app for configuring the Chilkey ND75 (ISO and ANSI) over the USB cable or the 2.4G dongle. Built for Linux; builds on Windows and macOS too, but only Linux has been tried with a real keyboard.
 
 | Tab | |
 |---|---|
 | Keymap | Remap keys on the base and Fn layers (search, drag to swap), undo, reset the base layer, save and load configs, import a profile from the official configurator |
-| Lighting | 19 effects, single colour or rainbow, brightness, speed, direction, per-key colours. Shows what the keyboard is set to when you connect |
-| Macros | Record, type text, edit and assign macros; read them back from the keyboard |
+| Lighting | 19 effects, single colour or rainbow, brightness, speed, direction, per-key colours. Shows what the keyboard is set to when you connect. Live section (USB): effects played from the PC, music (spectrum bars) and screen-colour lighting |
+| Macros | Record (also while another window has focus), type text, edit and assign macros; read them back from the keyboard |
 | Screen | Show a clock, text (scrolling too), weather, picture/gif, next calendar event or unread mail on the keyboard's screen |
 | Settings | Clock, sleep, key debounce, layout, key labels, case colour |
+
+## 2.4G dongle
+
+Pick "2.4G dongle" on the connect screen (Fn+R on the keyboard). Keymap, macros, lighting, settings and the screen clock are written over the radio, and the music bars work too. Screen pictures and live lighting need the cable.
+
+The radio can't read the keyboard back (the firmware has no such command). Over 2.4G the app shows the copy it saved the last time it read the keyboard over the cable, so connect once with the cable first. Writes over 2.4G update that copy. The keyboard goes to sleep after its sleep setting; press a key to wake it before writing.
 
 ## Install
 
@@ -28,7 +34,7 @@ On Linux the app needs access to the keyboard. If it can't find it, the connect 
 sudo cp 70-nd75.rules /etc/udev/rules.d/ && sudo udevadm control --reload
 ```
 
-Replug the keyboard, then switch it to USB mode with Fn+T.
+Replug the keyboard, then switch it to USB mode with Fn+T. The same rule file covers the 2.4G dongle.
 
 Windows and macOS: build with `cargo run --release` the same way, no rule needed. They compile and pass the tests, but haven't been tried on real machines.
 
@@ -54,6 +60,8 @@ desktop/nd75-protocol/       HID protocol and a fake keyboard for tests
 desktop/nd75-data/           Layouts, key labels, key list
 desktop/nd75-app/            The app
 docs/ND75_PROTOCOL_SPEC.md   Protocol reference
+docs/FIRMWARE_NOTES.md       What was decoded from the firmware and the Windows driver
+docs/FIRMWARE_MAP.md         Function-level map of firmware V1.03
 ```
 
 ```bash
