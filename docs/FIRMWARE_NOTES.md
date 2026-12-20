@@ -1102,7 +1102,7 @@ Notes and limits:
   `tools/gen_fwlight_tables.py`.
 * The Lighting tab preview (`nd75-app/src/fw_preview.rs`) runs it at 2000 ticks per second and
   shows each key's compare value (max 253) as colour plus strength. Clicking a key in the
-  reactive modes (Single on/off, Explode, Launch, Ripples) acts as a key press for 0.12 s.
+  reactive modes (Single on/off, Explode, Launch, Ripples) acts as a key press for 0.4 s.
 * Not exact: the random colours (a free generator is used), indicator LEDs, and the exact screen
   brightness (an assumption: strength = value / 253 over the key). Untested on the owner's screen.
 * The vector harness sets a colour index after the state packet and re-runs the mode init; the

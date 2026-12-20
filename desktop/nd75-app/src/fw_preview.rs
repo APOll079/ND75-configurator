@@ -14,7 +14,7 @@ const TICKS_PER_SECOND: f64 = 2000.0;
 /// was instead of racing to catch up.
 const MAX_CATCH_UP: f64 = 0.25;
 /// How long a click on the board counts as a key press.
-const PRESS: f64 = 0.12;
+const PRESS: f64 = 0.4;
 /// Highest compare value the firmware ever outputs.
 const FULL: f32 = 253.0;
 
@@ -198,7 +198,7 @@ mod tests {
         let quiet = p.glow(slot).unwrap().1;
         p.press(slot, t);
         assert!(p.glow(slot).unwrap().1 > quiet);
-        run(&mut p, &s, t, 0.3);
+        run(&mut p, &s, t, 0.6);
         assert!(p.held.is_none());
     }
 
