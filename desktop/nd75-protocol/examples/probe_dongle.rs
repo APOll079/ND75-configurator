@@ -16,11 +16,14 @@
 //! at levels 0 to 6) and prints which index is showing, so you can write down
 //! the colour of each. The keyboard returns to normal lighting by itself.
 //!
-//! `-- listen SECONDS` only READS: it opens interfaces 3 and 4 and prints every
+//! `-- listen SECONDS` only READS: it opens interfaces 2, 3 and 4 and prints every
 //! report the dongle sends on its own (nothing is written). The driver polls
 //! for `05 A6 FF 01` / `05 A6 FE 02` (link up / down?) and `05 A6 08..0B`
 //! (run-on-PC keys). Try, while it listens: switch the keyboard off and on,
-//! Fn+R, let it sleep and wake it, press a run-on-PC key.
+//! Fn+R, let it sleep and wake it, press a run-on-PC key. Interface 2 is the
+//! keyboard's own report interface (it also has a vendor page 0xFFFF
+//! collection, where the link events are expected), so key presses show up
+//! there too. Reading a hidraw node does not take the reports from the system.
 //!
 //! When sending reads, only two commands, both reads: 0x02 (device info) and 0x20 (battery
 //! percent), the same ones the Windows driver uses. Never sends a keymap,
@@ -74,7 +77,7 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "listen") {
         let secs: u64 = args.get(i + 1).and_then(|a| a.parse().ok()).unwrap_or(60);
         let mut devs = Vec::new();
-        for want in [3, 4] {
+        for want in [2, 3, 4] {
             if let Some(info) = found.iter().find(|d| d.interface_number() == want) {
                 match info.open_device(&api) {
                     Ok(d) => devs.push((want, d)),
