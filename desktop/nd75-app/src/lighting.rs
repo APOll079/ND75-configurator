@@ -1,8 +1,8 @@
 //! Lighting tab. Port of `LightingView.tsx`.
 
 use crate::colour_picker::{self, colour_button, PickerState};
+use crate::fw_preview::{self, FwPreview};
 use crate::keyboard::{Keyboard, ShowOpts};
-use crate::light_preview;
 use crate::lighting_tools::{self, Direction, Quick};
 use crate::theme::{self, MUTED};
 use crate::worker::Cmd;
@@ -102,6 +102,7 @@ pub struct LightingTab {
     /// The colour a gradient ends on.
     grad_end: [u8; 3],
     pub live: crate::live_ui::LiveUi,
+    preview: FwPreview,
 }
 
 impl LightingTab {
@@ -142,6 +143,7 @@ impl LightingTab {
             group_name: String::new(),
             grad_end: [0, 120, 255],
             live: Default::default(),
+            preview: FwPreview::new(),
         }
     }
 
@@ -456,7 +458,7 @@ impl LightingTab {
 
         let s = self.state;
         let off = mode_name(s.mode).eq_ignore_ascii_case("off");
-        let t = ui.input(|i| i.time) as f32;
+        let t = ui.input(|i| i.time);
         let a = 60.0 + 195.0 * (s.brightness as f32 / 5.0);
         let colors: Option<HashMap<usize, Color32>> = if per_key {
             let paint = |led: usize| {
@@ -476,20 +478,33 @@ impl LightingTab {
                 }
             }
             Some(m)
+        } else if !off && fw_preview::is_effect(s.mode) {
+            self.preview.step(&s, t);
+            let paint = |led: usize| {
+                let (rgb, strength) = self.preview.glow(led)?;
+                let [r, g, b] = rgb;
+                Some(Color32::from_rgba_unmultiplied(
+                    r,
+                    g,
+                    b,
+                    (strength * 255.0) as u8,
+                ))
+            };
+            let mut m: HashMap<usize, Color32> = layout
+                .keys
+                .iter()
+                .filter_map(|k| Some((k.slot, paint(led_slot(k.slot)?)?)))
+                .collect();
+            for f in &layout.fixed_keys {
+                if let Some(led) = f.led {
+                    if let Some(c) = paint(led) {
+                        m.insert(led, c);
+                    }
+                }
+            }
+            Some(m)
         } else {
-            (!off).then(|| {
-                light_preview::positions(layout)
-                    .iter()
-                    .map(|k| {
-                        let g = light_preview::glow(&s, k, t);
-                        let [r, gr, b] = g.rgb;
-                        (
-                            k.slot,
-                            Color32::from_rgba_unmultiplied(r, gr, b, (a * g.level) as u8),
-                        )
-                    })
-                    .collect()
-            })
+            None
         };
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(if per_key {
@@ -497,6 +512,7 @@ impl LightingTab {
             } else {
                 33
             }));
+        let reactive = !per_key && !off && fw_preview::reacts_to_keys(s.mode);
         let empty = HashMap::new();
         let clicked = Keyboard {
             layout,
@@ -505,7 +521,7 @@ impl LightingTab {
             overrides: &empty,
             built_in: &empty,
             colors: colors.as_ref(),
-            clickable: per_key,
+            clickable: per_key || reactive,
             swappable: None,
         }
         .show_with(
@@ -522,6 +538,9 @@ impl LightingTab {
             self.board_input(ui, layout, clicked);
             self.per_key_ui(ui, layout);
         } else {
+            if let Some(led) = clicked.filter(|_| reactive).and_then(led_slot) {
+                self.preview.press(led, t);
+            }
             self.effects_ui(ui);
         }
         if !ui.input(|i| i.pointer.primary_down()) {

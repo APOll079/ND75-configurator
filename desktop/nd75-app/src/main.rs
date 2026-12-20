@@ -14,6 +14,7 @@ mod autoswitch;
 mod background;
 mod colour_picker;
 mod config_file;
+mod fw_preview;
 mod global_keys;
 mod key_tester;
 mod keyboard;

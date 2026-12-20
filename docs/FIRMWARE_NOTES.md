@@ -1093,3 +1093,17 @@ Notes and limits:
 * Other mode details found: the library's Static On branch (UpdateConst) only
   runs when the colour flag is 0, which never happens, so the real-time Static
   On colour comes from the UI, not the library.
+
+## Round 14: exact effect preview
+
+* `desktop/nd75-protocol/src/fwlight/` is a Rust port of the keyboard's own lighting engine
+  (reference model and emulator notes in `FIRMWARE_LED_EXACT.md`). Its tests replay all 74 golden
+  vectors in `led_vectors.json` tick for tick. The tables are generated from that file by
+  `tools/gen_fwlight_tables.py`.
+* The Lighting tab preview (`nd75-app/src/fw_preview.rs`) runs it at 2000 ticks per second and
+  shows each key's compare value (max 253) as colour plus strength. Clicking a key in the
+  reactive modes (Single on/off, Explode, Launch, Ripples) acts as a key press for 0.12 s.
+* Not exact: the random colours (a free generator is used), indicator LEDs, and the exact screen
+  brightness (an assumption: strength = value / 253 over the key). Untested on the owner's screen.
+* The vector harness sets a colour index after the state packet and re-runs the mode init; the
+  app always sends colour index 0xFF, so the index paths are only reachable on the keyboard itself.
