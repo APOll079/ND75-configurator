@@ -914,6 +914,10 @@ owner: keymap, settings, clock sync, macros, per-key colours, lighting modes
 and music bars. The app's Audio source drop-down and the Mouse scroll
 direction also work. Live lighting over USB works; its random freeze is
 counted as probably fixed by the round 10c changes (not proven; it was
-random). Still not run: `probe_dongle -- listen`, so the link events
-(`05 A6 FF 01`, `05 A6 FE 02`) are not seen from a real dongle yet. Bluetooth
+random). Link events seen from the real dongle with `probe_dongle -- listen`:
+`05 a6 fe 02` at 59.8 s and `05 a6 ff 01` at 62.1 s (about to sleep, then
+awake). They arrive on **interface 2** (the keyboard-report interface, vendor
+page 0xFFFF collection), not on 3 or 4. The app does not use them: a header
+"Asleep" indicator was built and removed again (it is hardly ever visible,
+since waking the keyboard to reach the window clears it). Bluetooth
 configuration does not work with the current Windows driver.
