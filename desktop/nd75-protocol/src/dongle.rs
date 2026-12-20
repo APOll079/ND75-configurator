@@ -36,6 +36,16 @@ pub const CMD_CLOCK: u8 = 0x0c;
 pub const CMD_MACROS: u8 = 0x09;
 pub const MACRO_FRAMES: usize = 109;
 
+/// Do these macro packets fit the 109 frames? Data in the last 20 bytes of
+/// the 3072-byte area can't be sent over 2.4G.
+pub fn macros_fit(packets: &[crate::Packet]) -> bool {
+    packets
+        .iter()
+        .flatten()
+        .skip(MACRO_FRAMES * 28)
+        .all(|&b| b == 0)
+}
+
 /// The frames for `data` (report id included): 28 bytes each, the last one
 /// as long as what is left. The frame number is the chunk byte.
 pub fn page_frames(cmd: u8, data: &[u8]) -> Vec<[u8; 33]> {
@@ -244,10 +254,8 @@ impl Dongle {
     pub fn write_macros(&mut self, packets: &[crate::Packet]) -> Result<()> {
         let mut flat: Vec<u8> = packets.iter().flatten().copied().collect();
         flat.resize(3072, 0);
-        if flat[MACRO_FRAMES * 28..].iter().any(|&b| b != 0) {
-            return Err(Error::Unexpected(
-                "the macros are too large for 2.4G; use the cable".into(),
-            ));
+        if !macros_fit(packets) {
+            return Err(Error::Unexpected(crate::device::MSG_RADIO_MACROS.into()));
         }
         self.write_page(CMD_MACROS, &flat[..MACRO_FRAMES * 28])
     }
@@ -322,6 +330,17 @@ mod tests {
         assert_eq!(data, flat);
         // The page's AA 55 sits at offset 574, in the last frame.
         assert_eq!(&data[574..], &[0xaa, 0x55]);
+    }
+
+    #[test]
+    fn macros_fit_checks_the_last_20_bytes() {
+        let mut p = vec![[0u8; 64]; 48];
+        p[0][0] = 1;
+        assert!(macros_fit(&p));
+        p[47][63] = 1;
+        assert!(!macros_fit(&p));
+        // Fewer packets never reach the tail.
+        assert!(macros_fit(&p[..40]));
     }
 
     #[test]

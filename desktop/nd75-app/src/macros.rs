@@ -162,6 +162,9 @@ pub struct MacrosTab {
     text: String,
     text_note: Option<(bool, String)>,
     pub sending: bool,
+    /// Linked over 2.4G: a macro set that doesn't fit the radio's frames
+    /// can't be written.
+    pub wireless: bool,
     pub status: Option<Result<(), String>>,
     /// The list as last written, to tell whether the keyboard is behind.
     written: Option<Vec<Vec<MacroStep>>>,
@@ -196,6 +199,7 @@ impl MacrosTab {
             text: String::new(),
             text_note: None,
             sending: false,
+            wireless: false,
             status: None,
             written: None,
             sent: None,
@@ -238,6 +242,16 @@ impl MacrosTab {
             .iter()
             .map(|m| (m.name.clone(), m.mode, m.count))
             .collect()
+    }
+
+    /// Over 2.4G and the whole set doesn't fit the radio's 109 frames.
+    pub fn too_big_for_radio(&self) -> bool {
+        self.wireless && !self.fits_radio()
+    }
+
+    fn fits_radio(&self) -> bool {
+        let steps: Vec<Vec<MacroStep>> = self.list.iter().map(|m| m.steps.clone()).collect();
+        encode_macros(&steps).is_ok_and(|p| nd75_protocol::dongle::macros_fit(&p))
     }
 
     pub fn on_done(&mut self, result: Result<(), String>) {
@@ -303,6 +317,9 @@ impl MacrosTab {
         if open_confirm {
             self.status = None;
             self.confirm = true;
+        }
+        if self.too_big_for_radio() {
+            theme::note(ui, false, nd75_protocol::device::MSG_RADIO_MACROS);
         }
         let behind = self.written.as_ref().is_some_and(|w| {
             *w != self
@@ -950,9 +967,19 @@ impl MacrosTab {
                     }
                     Err(e) => theme::note(ui, false, &format!("Can't write: {e}.")),
                 }
+                let too_big = self.wireless
+                    && packets
+                        .as_ref()
+                        .is_ok_and(|p| !nd75_protocol::dongle::macros_fit(p));
+                if too_big {
+                    ui.add_space(4.0);
+                    theme::note(ui, false, nd75_protocol::device::MSG_RADIO_MACROS);
+                }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if theme::primary(ui, "Write to keyboard", packets.is_ok()).clicked() {
+                    if theme::primary(ui, "Write to keyboard", packets.is_ok() && !too_big)
+                        .clicked()
+                    {
                         write = true;
                     }
                     if theme::link(ui, "Cancel").clicked() {
@@ -1230,6 +1257,46 @@ mod tests {
         });
         let back = MacrosTab::new(Some(t.to_json()));
         assert_eq!(back.list, t.list);
+    }
+
+    #[test]
+    fn a_full_macro_set_is_flagged_for_2_4g() {
+        let mut t = MacrosTab::new(None);
+        t.wireless = true;
+        assert!(!t.too_big_for_radio());
+        // One macro grown a key press at a time (two events) until the set
+        // is as large as the keyboard takes: its end marker then sits in the
+        // last 20 bytes, which the radio's 109 frames can't reach.
+        let mut flagged = false;
+        let mut sets: Vec<Vec<MacroStep>> = vec![vec![]];
+        for n in 0..400u32 {
+            if sets.last().is_some_and(|m| m.len() >= 200) {
+                sets.push(vec![]);
+            }
+            let u = 4 + (n % 20) as u8;
+            if let Some(m) = sets.last_mut() {
+                m.push(step(u, true));
+                m.push(step(u, false));
+            }
+            if encode_macros(&sets).is_err() {
+                break;
+            }
+            t.list = sets
+                .iter()
+                .map(|steps| Macro {
+                    name: "M".into(),
+                    steps: steps.clone(),
+                    mode: RunMode::PlayTimes,
+                    count: 1,
+                })
+                .collect();
+            flagged |= t.too_big_for_radio();
+            // Over the cable nothing is flagged.
+            t.wireless = false;
+            assert!(!t.too_big_for_radio());
+            t.wireless = true;
+        }
+        assert!(flagged, "a full set should not fit 2.4G");
     }
 
     fn step(usage: u8, down: bool) -> MacroStep {

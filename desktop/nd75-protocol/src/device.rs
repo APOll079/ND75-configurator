@@ -80,13 +80,58 @@ impl Transport for NoUsb {
 }
 
 fn no_usb() -> Error {
-    Error::Unexpected("that needs the USB cable (not possible over 2.4G)".into())
+    Error::Unexpected(MSG_NO_USB.into())
 }
 
 fn no_copy(what: &str) -> Error {
     Error::Unexpected(format!(
-        "no saved copy of {what}: connect once with the cable so the app can read it"
+        "{NO_COPY} {what}: connect once with the cable so the app can read it"
     ))
+}
+
+const MSG_NO_USB: &str = "that needs the USB cable (not possible over 2.4G)";
+const MSG_RADIO_LIVE: &str = "live lighting needs the cable; over 2.4G use the music bars";
+const NO_COPY: &str = "no saved copy of";
+/// Error texts for things the 2.4G radio can't do, shared with the UI so it
+/// can show them as a plain note instead of an error.
+pub const MSG_RADIO_IMAGE: &str = "screen images can't be sent over 2.4G yet; use the cable";
+pub const MSG_RADIO_MACROS: &str = "the macros are too large for 2.4G; use the cable";
+
+/// A short, calm sentence for an error that only means "not over 2.4G"
+/// (no saved copy yet, macros too large, images, live lighting). `None` for
+/// every other error text.
+pub fn wireless_note(text: &str) -> Option<String> {
+    if let Some(i) = text.find(NO_COPY) {
+        let what = text[i + NO_COPY.len()..]
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let what = if what.is_empty() {
+            "the keyboard"
+        } else {
+            what
+        };
+        return Some(format!(
+            "No saved copy of {what} yet. Connect once with the cable so the app can keep one."
+        ));
+    }
+    if text.contains(MSG_RADIO_MACROS) {
+        return Some(
+            "These macros are too large to send over 2.4G. Remove some steps or use the cable."
+                .into(),
+        );
+    }
+    if text.contains(MSG_RADIO_IMAGE) {
+        return Some("Pictures can't be sent over 2.4G. Connect with the cable.".into());
+    }
+    if text.contains(MSG_RADIO_LIVE) {
+        return Some("Live lighting needs the cable. Over 2.4G use the music bars.".into());
+    }
+    if text.contains(MSG_NO_USB) {
+        return Some("That needs the cable. It isn't possible over 2.4G.".into());
+    }
+    None
 }
 
 /// Battery percent to the keyboard's own 0..=5 buckets (`0x4a38`: above 95,
@@ -666,9 +711,7 @@ impl Nd75Device {
         cancel: &dyn Fn() -> bool,
     ) -> Result<()> {
         if self.radio.is_some() {
-            return Err(Error::Unexpected(
-                "screen images can't be sent over 2.4G yet; use the cable".into(),
-            ));
+            return Err(Error::Unexpected(MSG_RADIO_IMAGE.into()));
         }
         if self.screen.is_none() {
             return Err(Error::NoScreen);
@@ -727,9 +770,7 @@ impl Nd75Device {
     pub fn live_frame(&mut self, leds: &[(usize, [u8; 3])]) -> Result<bool> {
         use crate::live::{encode_frame, MIN_GAP, OP_LIVE};
         if self.radio.is_some() {
-            return Err(Error::Unexpected(
-                "live lighting needs the cable; over 2.4G use the music bars".into(),
-            ));
+            return Err(Error::Unexpected(MSG_RADIO_LIVE.into()));
         }
         if self.open || self.quiet {
             return Err(Error::Unexpected("the keyboard is busy".into()));
@@ -788,6 +829,9 @@ impl Nd75Device {
                 ms(2);
             }
             self.control.send_feature(&end_packet())?;
+            // The driver waits 5 ms between the set and the get of every
+            // single command, this one included.
+            ms(5);
             let end = self.control.receive_feature()?;
             self.live_trace.push(format!(
                 "end reply {} after {} ms",
@@ -870,5 +914,36 @@ impl Nd75Device {
         ms(STEP_MS);
         self.control.receive_feature()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_copy_gives_a_calm_note() {
+        let d = Nd75Device::new(Box::new(NoUsb), None);
+        let e = d
+            .shadow_pages(op::READ_MACROS, 48, "the macros")
+            .unwrap_err();
+        let n = wireless_note(&e.to_string()).unwrap();
+        assert!(n.starts_with("No saved copy of the macros yet."));
+        // A prefix added by the UI doesn't hide it.
+        let n = wireless_note("Couldn't read the keymap: no saved copy of the base keymap: x");
+        assert!(n.unwrap().contains("the base keymap"));
+    }
+
+    #[test]
+    fn the_other_radio_limits_have_notes() {
+        for m in [
+            MSG_RADIO_IMAGE,
+            MSG_RADIO_MACROS,
+            MSG_RADIO_LIVE,
+            MSG_NO_USB,
+        ] {
+            assert!(wireless_note(m).is_some(), "{m}");
+        }
+        assert!(wireless_note("The keyboard didn't acknowledge the write").is_none());
     }
 }

@@ -28,7 +28,7 @@ pub mod transport;
 #[cfg(feature = "hid")]
 pub mod hid;
 
-pub use device::{FirmwareInfo, Nd75Device};
+pub use device::{wireless_note, FirmwareInfo, Nd75Device};
 pub use keycodes::{KeyBinding, KeyPage};
 pub use transport::Transport;
 
