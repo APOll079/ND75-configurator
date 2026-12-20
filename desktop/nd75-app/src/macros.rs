@@ -381,8 +381,10 @@ impl MacrosTab {
                 theme::panel(ui, |ui| self.text_ui(ui, legends));
                 ui.add_space(12.0);
                 theme::panel(ui, |ui| self.data_ui(ui, legends));
-                ui.add_space(12.0);
-                theme::panel(ui, |ui| self.mode_ui(ui));
+                if self.selected < self.list.len() {
+                    ui.add_space(12.0);
+                    theme::panel(ui, |ui| self.mode_ui(ui));
+                }
             });
         });
 
