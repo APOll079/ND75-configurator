@@ -97,6 +97,9 @@ impl SettingsTab {
                     self.results.insert("sleep", Ok(()));
                 }
             }
+            // Reading all three on connect gives one identical "no saved copy"
+            // note; the debounce row shows it.
+            Err(e) if !wrote && nd75_protocol::wireless_note(&e).is_some() => {}
             Err(e) => {
                 self.results.insert("sleep", Err(e));
             }
@@ -112,6 +115,7 @@ impl SettingsTab {
                     self.results.insert("flags", Ok(()));
                 }
             }
+            Err(e) if !wrote && nd75_protocol::wireless_note(&e).is_some() => {}
             Err(e) => {
                 if let Some(i) = self.last_flag {
                     self.flags[i] = !self.flags[i];
@@ -278,6 +282,22 @@ mod tests {
         assert_eq!(DEBOUNCE_OPTIONS[4].1, "17-18 ms");
         assert!(SLEEP_NOTE.contains("Wireless only"));
         assert!(DEBOUNCE_NOTE.contains("Approximate"));
+    }
+
+    #[test]
+    fn no_saved_copy_is_noted_once_not_three_times() {
+        let mut t = SettingsTab::new();
+        let e =
+            "The keyboard sent something unexpected: no saved copy of the settings: connect once";
+        t.on_debounce(false, Err(e.into()));
+        t.on_sleep(false, Err(e.into()));
+        t.on_flags(false, Err(e.into()));
+        assert!(t.results.contains_key("debounce"));
+        assert!(!t.results.contains_key("sleep") && !t.results.contains_key("flags"));
+        // A real failure is still shown, and so is a failed write.
+        t.on_sleep(false, Err("no ack".into()));
+        t.on_flags(true, Err(e.into()));
+        assert!(t.results.contains_key("sleep") && t.results.contains_key("flags"));
     }
 
     #[test]

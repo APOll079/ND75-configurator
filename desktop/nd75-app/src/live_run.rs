@@ -11,8 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Time between frames; the keyboard needs one at least every 100 ms.
-pub const FRAME_EVERY: Duration = Duration::from_millis(80);
+/// Time between frames. The keyboard drops back to its own effect when the
+/// last frame began more than about 100 ms ago (50 ticks of 2 ms, at 48 MHz),
+/// and the Windows driver ticks every 30 ms; 80 ms left only 20 ms of slack.
+/// (Not measured on hardware; see docs/FIRMWARE_NOTES.md, Round 10c.)
+pub const FRAME_EVERY: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
