@@ -214,13 +214,16 @@ impl Dongle {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let got = if seen.is_empty() {
-            "no reply at all".to_string()
-        } else {
-            format!("other replies: {}", seen.join("| ").trim_end())
-        };
+        if seen.is_empty() {
+            // Nothing came back: the usual cause is a keyboard that has gone
+            // to sleep (a key press wakes it; the first frame is lost).
+            return Err(Error::Unexpected(format!(
+                "the keyboard did not answer {what}. It may be asleep: press a key on it and try again"
+            )));
+        }
         Err(Error::Unexpected(format!(
-            "the keyboard did not acknowledge {what} ({got})"
+            "the keyboard did not acknowledge {what} (other replies: {})",
+            seen.join("| ").trim_end()
         )))
     }
 
