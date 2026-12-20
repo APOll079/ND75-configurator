@@ -17,6 +17,7 @@ pub struct LiveUi {
     settings: LiveSettings,
     engine: Option<Engine>,
     error: Option<String>,
+    source: crate::audio_source::Picker,
 }
 
 fn colour_row(ui: &mut Ui, c: &mut [u8; 3]) {
@@ -115,6 +116,8 @@ impl LiveUi {
                     steps(ui, "live_speed", &mut s.speed);
                 }
                 Source::Music => {
+                    self.source.ui(ui, "live_audio_source");
+                    ui.add_space(8.0);
                     let r = &mut s.rhythm;
                     let modes: Vec<_> = RhythmMode::ALL.iter().map(|m| (*m, m.name())).collect();
                     theme::segmented(ui, "", &mut r.mode, &modes);

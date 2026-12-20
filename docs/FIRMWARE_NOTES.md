@@ -608,3 +608,110 @@ Sources: `DeviceDriver.exe` (unfiltered, VA = file base 0x400000) and the V1.03 
 * *Not settled without hardware:* whether any of these was the cause of the freeze; the real time one frame takes on the owner's PC (`live_trace` has the numbers: run it with `probe_live`); the CPU clock (48 or 24 MHz), which doubles the window if it is 24 MHz; what exactly the keyboard does when data arrives after the window has lapsed (the `0x3c22` flash-write path in Round 4 is inferred from code); the "2.2 s of quiet after an aborted frame" is the firmware's state timeout (about 2000 ticks, M), not something the driver does. After a failed frame the app stops the stream and does not restart it by itself; a manual restart inside 2 s of a failure is not blocked.
 
 **2.4G tab messages (app only).** With no saved copy, a keymap, macros, settings, lighting or profile-capture read now shows one muted sentence ("No saved copy of the macros yet. Connect once with the cable so the app can keep one.") instead of a red error; settings shows it once, not three times. The Macros tab explains up front, and disables the write button, when a macro set would reach the last 20 bytes of the 3072-byte area (the 48th packet always carries the end marker there, so a set of 48 packets can't go over 2.4G). The Screen tab says pictures need the cable and that the clock (Settings, Sync clock, radio command `0x0C`) still works. The texts live in `nd75_protocol::wireless_note`.
+
+### Round 10a: driver features decoded (Double Click, global macro capture, factory reset, music device)
+
+Source: `DeviceDriver.exe` from `ND75_ISO_Driver-1.0.0.0.exe` (Inno stream, E8/E9
+filter undone; the MUI DLL is `mui.dll`), plus the V1.03 image for the firmware
+side. Addresses are driver VAs. Static only; nothing was run or sent.
+Confidence: H = read from code, M = inferred from code shape, L = guess.
+
+**1. Double Click (H for the bytes, M-H for the list position).**
+The key-to-bytes encoder is `0x4181a0` (called from the profile writer
+`0x418e20`, which fills a 0x240-byte page of 4-byte entries with `55AA` at the
+end). For key type 5 (mouse) the function value 1..8 maps to `[1, 1, mask]`
+or `[1, 3, wheel]`:
+
+| Value | UI string (lang id) | Bytes |
+|---|---|---|
+| 1 | Left Click (220) | `01 01 01` |
+| 2 | Middle Click (222) | `01 01 04` |
+| 3 | Right Click (223) | `01 01 02` |
+| 4 | **Double Click (224)** | `01 01 03` |
+| 5 | Scroll Up (225) | `01 03 01` |
+| 6 | Scroll Down (226) | `01 03 FF` |
+| 7 | Mouse Button 5 (227) | `01 01 08` |
+| 8 | Mouse Button 4 (228) | `01 01 10` |
+
+The combo is filled at `0x411300` with the same values 1..8 as item data in the
+order of the ids above (the media list next to it uses the same scheme and
+decodes to the right usages: 0xCD, 0xB7, 0xB6, 0xB5, 0xE9, 0xEA, 0xE2). So the
+driver's "Double Click" is **mask 3, Left and Right held together**. The
+firmware (`0x25b0`, mouse entry: `report buttons |= mask & 0x1F`) has no timing
+or double logic, so nothing on the keyboard makes two clicks. It is the same
+byte pattern the owner's keyboard already stores for any other mask; it is not
+a real double click. The app now lists it under Mouse with a note saying so
+(`nd75-data/src/catalog.rs`, label in `labels.rs`). The earlier note that the
+web configurator's Double Click equals Left stays true for the web tool only.
+
+Side finding, **not changed**: the driver sends Scroll Up as wheel `01` and
+Scroll Down as `FF`; the app (from the web bundle) uses `FF` for up and `01`
+for down. HID wheel is positive = up, so the driver's pairing looks like the
+natural one. What would settle it: press the app's "Scroll up" key on the
+keyboard in a browser. Left alone because the owner has used the bundle's
+values; M that one of the two is inverted.
+
+**2. Macro recording outside the window (H for the driver method).**
+The driver's only global input hook is `SetWindowsHookExW(WH_KEYBOARD_LL = 0xD)`
+(created at `0x4120a7`, `0x4122b2`, `0x42e730`, `0x4301ca`, `0x44e4ad`; hook
+proc `0x44e5c0`, which forwards to the registered driver windows). There is no
+mouse hook and no RawInput, so it records **keys only**; mouse steps are
+inserted by hand ("Mouse Input" / Left, Middle, Right Mouse Button strings),
+which is what the app's "Add mouse" does. Timing uses `timeGetTime`. The
+keyboard firmware is not involved: the PC builds the macro and writes it with
+the normal macro write (`04 19`, `04 15`, packets, `04 02`).
+In the app (`global_keys.rs`, `macros.rs`): a checkbox "Record keys from other
+windows" (off by default, per session). Windows uses the same hook on its own
+thread. Linux reads `/dev/input/event*` keyboards (needs read access, normally
+the `input` group; works under Wayland and X); with no access the app shows why
+and records in the window as before. While global capture is on the window's
+own key events are ignored (no double steps). Right-hand modifiers record as
+the left ones and the Windows key is skipped, like the in-window recorder.
+Unit tests cover the key tables; the evdev reader and the hook were compiled
+(Windows with `cargo check --target x86_64-pc-windows-gnu`) but **not run on
+hardware or a desktop** (no input devices here). What would settle it: record
+a macro while another window is focused on each OS.
+
+**3. Factory reset (decoded: no USB command exists; not implemented).**
+Strings 152/153 are "Reset Keyboard" / "Factory Reset" (confirm texts 165-168).
+The handlers (`0x414600`, `0x414870`) only ask for confirmation, then reset the
+PC-side profile list and its SQLite rows and refresh the UI; they send nothing
+themselves. The writes that follow are the driver's normal profile sync (flag
+word at object `+0x7A4`; "all" is `0x7F`, set at `0x416037`). The driver's
+complete list of USB command bytes (`04 xx` immediates) is 13, 15, 17, 18, 19,
+20, 23, 28, 2B, 72, F0, F5 plus the keymap and settings pages; there is no
+reset opcode. Over the 2.4G dongle the apply routine (`0x435040`) sends
+command `0x0F` first (length 0), then the flagged writes. Per round 9e the
+firmware handles `0x0F`/`0x1F` as the user-data reset (keymaps and settings
+back to ROM defaults), so on radio the driver does "reset, then rewrite";
+that is M, never sent. The keyboard's own reset is Fn+Esc held about 1.5 s and
+the boot check on byte `0x8000`. Nothing was added to the app: the only way to
+a "factory reset" over USB is to write default pages, which the app already
+does per page (Reset base layer, Load config), and the radio reset must not be
+sent. Not decodable beyond this: what default profile the driver rebuilds
+(the DB seeds are in the installer's SQLite template, not read).
+
+**4. Music device (M-H for the mechanism).**
+The driver (`0x45be20` and `0x45c130`) creates `MMDeviceEnumerator`
+(`CoCreateInstance`, CLSCTX 0x17), keeps a list of the endpoints it finds,
+and the layer's `deviceindex` (SQLite column in `t_musiclayer_data`) picks one
+by position. For the picked `IMMDevice` it calls `Activate(IAudioClient)`,
+`GetMixFormat`, `Initialize(shared, flags)` with flags `0x20000`
+(`AUDCLNT_STREAMFLAGS_LOOPBACK`) when a per-device bit says it is an output and
+0 otherwise (so microphones and line-ins are selectable too), then
+`GetService(IAudioCaptureClient)`. Default is the default render endpoint. The
+index is not stable across device changes (a weakness the app avoids).
+In the app (`audio_source.rs`, `live_music.rs`, `live_ui.rs`, `main.rs`):
+an "Audio source" drop-down in Live Music and in the 2.4G Music panel lists
+the sources from `pactl list sources` (output monitors and inputs), defaults to
+the default output, is remembered by name, and takes effect while running
+(the capture restarts). `parec --device=NAME` is tried first, then `pw-cat
+--target` (the output's own node plus `stream.capture.sink=true` for monitors).
+Needs `pactl` for the list; without it the drop-down shows the error and the
+default output still works. Not tested against a real PipeWire here (no audio
+stack in the build box); the list parser and the command lines have unit tests.
+Windows has no capture in the app at all yet (parec/pw-cat only), so a WASAPI
+device choice was not added.
+
+Bluetooth: the driver's language file says keyboard settings are not supported
+in Bluetooth mode (id 62), consistent with the owner's note. Nothing done.

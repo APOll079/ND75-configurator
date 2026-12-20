@@ -8,11 +8,13 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 mod actions;
+mod audio_source;
 mod autostart;
 mod autoswitch;
 mod background;
 mod colour_picker;
 mod config_file;
+mod global_keys;
 mod key_tester;
 mod keyboard;
 mod keymap;
@@ -99,6 +101,7 @@ struct App {
     music: Option<wireless_music::WirelessMusic>,
     music_lit: u8,
     music_rest: u8,
+    music_source: audio_source::Picker,
     wireless_err: Option<String>,
     /// Started with `--hide`: minimise on the first frame.
     start_hidden: bool,
@@ -127,6 +130,7 @@ const K_SCREEN_COLOURS: &str = "screen-colours";
 const K_TAB: &str = "tab";
 const K_CLOSE: &str = "close";
 const K_SCREEN: &str = "screen";
+const K_AUDIO_SOURCE: &str = "audio-source";
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, tray: Option<tray::Tray>) -> Self {
@@ -150,6 +154,7 @@ impl App {
             Some("screen") => Tab::Screen,
             _ => Tab::Keymap,
         };
+        audio_source::set_chosen(get(K_AUDIO_SOURCE));
         let want_fake = std::env::var_os("ND75_FAKE").is_some_and(|v| v != "0");
         // The background helper holds the keyboard while the window is
         // closed; stop it and carry on with what it was showing.
@@ -191,6 +196,7 @@ impl App {
             music: None,
             music_lit: 1,
             music_rest: 0,
+            music_source: audio_source::Picker::default(),
             wireless_err: None,
             start_hidden: std::env::args().any(|a| a == "--hide"),
             battery: None,
@@ -489,6 +495,8 @@ impl App {
                     }
                 });
             }
+            ui.add_space(8.0);
+            self.music_source.ui(ui, "wireless_audio_source");
             ui.add_space(10.0);
             let running = self.music.is_some();
             if theme::primary(ui, if running { "Stop" } else { "Start" }, true).clicked() {
@@ -827,6 +835,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(K_SCREEN_COLOURS, self.screen.custom_colours());
         storage.set_string(K_SCREEN, self.screen.settings_json());
+        storage.set_string(K_AUDIO_SOURCE, audio_source::chosen().unwrap_or_default());
         storage.set_string(
             K_VARIANT,
             match self.variant {

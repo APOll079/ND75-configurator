@@ -152,12 +152,16 @@ fn import_json(text: &str) -> Result<Vec<Macro>, String> {
 struct Recording {
     last: Instant,
     mods: Modifiers,
+    /// Key capture from every window (else only this window's keys count).
+    global: Option<crate::global_keys::GlobalKeys>,
 }
 
 pub struct MacrosTab {
     pub list: Vec<Macro>,
     selected: usize,
     recording: Option<Recording>,
+    /// Record keys typed in other windows too.
+    outside: bool,
     confirm: bool,
     text: String,
     text_note: Option<(bool, String)>,
@@ -195,6 +199,7 @@ impl MacrosTab {
             list,
             selected: 0,
             recording: None,
+            outside: false,
             confirm: false,
             text: String::new(),
             text_note: None,
@@ -683,9 +688,21 @@ impl MacrosTab {
                             mem.surrender_focus(id);
                         }
                     });
+                    let global = if self.outside {
+                        match crate::global_keys::start() {
+                            Ok(g) => Some(g),
+                            Err(e) => {
+                                self.io_note = Some((false, e));
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     self.recording = Some(Recording {
                         last: Instant::now(),
                         mods: ui.ctx().input(|i| i.modifiers),
+                        global,
                     });
                 }
                 if !recording
@@ -722,6 +739,7 @@ impl MacrosTab {
                     );
                 }
             });
+            ui.checkbox(&mut self.outside, "Record keys from other windows");
             ui.menu_button("Add mouse", |ui| {
                 let room = if room2 { 2 } else { 0 };
                 for (mask, name) in MOUSE_BUTTONS {
@@ -754,9 +772,11 @@ impl MacrosTab {
             });
         }
         if recording {
+            let from_all = self.recording.as_ref().is_some_and(|r| r.global.is_some());
             ui.label(
                 RichText::new(format!(
-                    "Recording: press keys now. {} of {MAX_STEPS} steps.",
+                    "Recording{}: press keys now. {} of {MAX_STEPS} steps.",
+                    if from_all { " (all windows)" } else { "" },
                     m.steps.len()
                 ))
                 .color(theme::ACCENT),
@@ -1011,7 +1031,6 @@ impl MacrosTab {
             self.recording = None;
             return;
         }
-        let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
         let (mode, fixed) = (self.intervals, self.fixed_ms);
         let mut stopped = false;
         let mut push = |list: &mut Vec<Macro>, rec: &mut Recording, usage: u8, down: bool| {
@@ -1037,39 +1056,48 @@ impl MacrosTab {
                 kind: StepKind::Key,
             });
         };
-        // Modifiers have no key events of their own.
-        for (was, is, usage) in [
-            (rec.mods.ctrl, mods.ctrl, 0xe0),
-            (rec.mods.shift, mods.shift, 0xe1),
-            (rec.mods.alt, mods.alt, 0xe2),
-        ] {
-            if was != is {
-                push(&mut self.list, rec, usage, is);
+        if let Some(g) = &rec.global {
+            // Keys come from the system, so this window's own events are ignored.
+            for e in g.drain() {
+                push(&mut self.list, rec, e.usage, e.down);
             }
-        }
-        rec.mods = mods;
-        for e in events {
-            // egui turns Ctrl+C/X/V presses into these instead of key events.
-            let shortcut = match &e {
-                egui::Event::Copy => Some(0x06),
-                egui::Event::Cut => Some(0x1b),
-                egui::Event::Paste(_) => Some(0x19),
-                _ => None,
-            };
-            if let Some(u) = shortcut {
-                push(&mut self.list, rec, u, true);
-                continue;
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else {
+            let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+            // Modifiers have no key events of their own.
+            for (was, is, usage) in [
+                (rec.mods.ctrl, mods.ctrl, 0xe0),
+                (rec.mods.shift, mods.shift, 0xe1),
+                (rec.mods.alt, mods.alt, 0xe2),
+            ] {
+                if was != is {
+                    push(&mut self.list, rec, usage, is);
+                }
             }
-            if let egui::Event::Key {
-                key,
-                physical_key,
-                pressed,
-                repeat: false,
-                ..
-            } = e
-            {
-                if let Some(u) = hid_usage(physical_key.unwrap_or(key)) {
-                    push(&mut self.list, rec, u, pressed);
+            rec.mods = mods;
+            for e in events {
+                // egui turns Ctrl+C/X/V presses into these instead of key events.
+                let shortcut = match &e {
+                    egui::Event::Copy => Some(0x06),
+                    egui::Event::Cut => Some(0x1b),
+                    egui::Event::Paste(_) => Some(0x19),
+                    _ => None,
+                };
+                if let Some(u) = shortcut {
+                    push(&mut self.list, rec, u, true);
+                    continue;
+                }
+                if let egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    repeat: false,
+                    ..
+                } = e
+                {
+                    if let Some(u) = hid_usage(physical_key.unwrap_or(key)) {
+                        push(&mut self.list, rec, u, pressed);
+                    }
                 }
             }
         }

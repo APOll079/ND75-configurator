@@ -260,6 +260,15 @@ pub fn build_catalog(set: LegendSet) -> Vec<CatalogGroup> {
             ]
             .iter()
             .map(|(l, b, sub)| plain(format!("m-{l}"), l, mouse(*b, *sub)))
+            .chain(std::iter::once({
+                // The Windows driver's "Double Click" sends mask 03 (Left and
+                // Right together); no timing is involved.
+                let mut e = plain("m-Double click".into(), "Double click", mouse(0x03, 0));
+                e.note = Some(
+                    "Sends Left and Right together, as the Windows driver does. Not a timed double click.".into(),
+                );
+                e
+            }))
             .collect(),
         ),
         group(
@@ -377,6 +386,23 @@ mod search_tests {
                 .iter()
                 .map(|g| g.entries.len())
                 .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn double_click_is_the_drivers_left_plus_right() {
+        let e = build_catalog(LegendSet::default())
+            .into_iter()
+            .flat_map(|g| g.entries)
+            .find(|e| e.id == "m-Double click")
+            .unwrap();
+        assert_eq!(
+            nd75_protocol::keymap::encode_binding(&e.binding),
+            [1, 1, 3, 0]
+        );
+        assert_eq!(
+            binding_label(&e.binding, LegendSet::default()),
+            "Double click"
         );
     }
 

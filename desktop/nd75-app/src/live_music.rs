@@ -342,43 +342,20 @@ pub type SharedSpectrum = Arc<Mutex<Spectrum>>;
 /// The capture child process, with a reader thread keeping `out` current.
 pub struct Capture {
     child: Child,
+    /// The source it listens to (`None`: the default output).
+    source: Option<String>,
 }
 
 impl Capture {
-    /// Record the default sink's monitor. Tries `parec`, then `pw-cat`.
+    /// Record the chosen source (see [`crate::audio_source`]), else the
+    /// default sink's monitor. Tries `parec`, then `pw-cat`.
     pub fn start(out: SharedSpectrum) -> Result<Capture, String> {
-        let attempts: [(&'static str, &[&str]); 2] = [
-            (
-                "parec",
-                &[
-                    "--device=@DEFAULT_MONITOR@",
-                    "--format=s16le",
-                    "--rate=44100",
-                    "--channels=1",
-                    "--latency-msec=20",
-                ],
-            ),
-            (
-                "pw-cat",
-                &[
-                    "--record",
-                    "-P",
-                    "stream.capture.sink=true",
-                    "--format",
-                    "s16",
-                    "--rate",
-                    "44100",
-                    "--channels",
-                    "1",
-                    "--raw",
-                    "-",
-                ],
-            ),
-        ];
+        let source = crate::audio_source::chosen();
+        let attempts = capture_commands(source.as_deref());
         let mut last = "Neither parec nor pw-cat was found".to_string();
         for (tool, args) in attempts {
             match Command::new(tool)
-                .args(args)
+                .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .stdin(Stdio::null())
@@ -405,13 +382,59 @@ impl Capture {
                             }
                         })
                         .map_err(|e| e.to_string())?;
-                    return Ok(Capture { child });
+                    return Ok(Capture { child, source });
                 }
                 Err(e) => last = format!("{tool}: {e}"),
             }
         }
         Err(last)
     }
+}
+
+impl Capture {
+    /// The source this capture was started for.
+    pub fn source(&self) -> Option<&str> {
+        self.source.as_deref()
+    }
+}
+
+/// The two ways to record, for the chosen source or the default output.
+fn capture_commands(source: Option<&str>) -> [(&'static str, Vec<String>); 2] {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut parec = s(&[
+        "--format=s16le",
+        "--rate=44100",
+        "--channels=1",
+        "--latency-msec=20",
+    ]);
+    parec.insert(
+        0,
+        format!("--device={}", source.unwrap_or("@DEFAULT_MONITOR@")),
+    );
+    let mut pw = s(&["--record"]);
+    match source {
+        // The monitor of an output is the output's own node, captured as a sink.
+        Some(n) if n.ends_with(".monitor") => {
+            pw.extend(s(&["-P", "stream.capture.sink=true", "--target"]));
+            pw.push(n.trim_end_matches(".monitor").to_string());
+        }
+        Some(n) => {
+            pw.push("--target".into());
+            pw.push(n.to_string());
+        }
+        None => pw.extend(s(&["-P", "stream.capture.sink=true"])),
+    }
+    pw.extend(s(&[
+        "--format",
+        "s16",
+        "--rate",
+        "44100",
+        "--channels",
+        "1",
+        "--raw",
+        "-",
+    ]));
+    [("parec", parec), ("pw-cat", pw)]
 }
 
 impl Drop for Capture {
@@ -429,6 +452,22 @@ mod tests {
         (0..WINDOW)
             .map(|i| amp * (TAU * freq * i as f32 / SAMPLE_RATE as f32).sin())
             .collect()
+    }
+
+    #[test]
+    fn capture_commands_follow_the_chosen_source() {
+        let [(t, a), (t2, b)] = capture_commands(None);
+        assert_eq!((t, t2), ("parec", "pw-cat"));
+        assert_eq!(a[0], "--device=@DEFAULT_MONITOR@");
+        assert!(b.contains(&"stream.capture.sink=true".to_string()));
+        let [(_, a), (_, b)] = capture_commands(Some("alsa_output.x.monitor"));
+        assert_eq!(a[0], "--device=alsa_output.x.monitor");
+        let i = b.iter().position(|x| x == "--target").unwrap();
+        assert_eq!(b[i + 1], "alsa_output.x");
+        let [(_, a), (_, b)] = capture_commands(Some("alsa_input.mic"));
+        assert_eq!(a[0], "--device=alsa_input.mic");
+        assert!(!b.contains(&"stream.capture.sink=true".to_string()));
+        assert!(b.contains(&"alsa_input.mic".to_string()));
     }
 
     #[test]
