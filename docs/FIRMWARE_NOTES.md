@@ -576,6 +576,8 @@ chunk handling matters. Not attempted.
   `0x63C2`): 0 off, 1 green/yellow/red by row, 2 rainbow, 3 reverse rainbow,
   4 gradient, 5 spectrum cycle, 6 white, 7 red, 8 orange, 9 yellow, 10 blue,
   11 green. The driver sends it every 30 ms (`0x432b00`, mode 2).
+  **Confirmed on the owner's 0C45:FEFE dongle: the bars work** (frames every
+  66 ms from the app).
 * **Link events:** the driver polls an input report every 200 ms: `05 A6 FF 01`
   and `05 A6 FE 02` set and clear a link flag; `05 A6 08..0B` are the run-on-PC
   events. `probe_dongle -- listen` prints what the dongle sends.
