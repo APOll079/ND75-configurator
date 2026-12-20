@@ -17,6 +17,10 @@ const SCALE: f32 = 14.0;
 const GAP: f32 = 4.0;
 const CASE_PAD: f32 = 16.0;
 const MARGIN: f32 = 6.0;
+/// Memory key: where the current tab's content starts (set by the page).
+pub const PAGE_TOP: &str = "nd75-page-top";
+/// Distance from the start of the tab's content to the top of the board.
+const BOARD_TOP: f32 = 114.0;
 const INSET_X: f32 = 4.0;
 const INSET_TOP: f32 = 3.0;
 const INSET_BOTTOM: f32 = 7.0;
@@ -234,7 +238,21 @@ impl Keyboard<'_> {
         let case_h = l.height as f32 * SCALE + CASE_PAD * 2.0;
         let full = vec2(case_w + MARGIN * 2.0, case_h + MARGIN * 2.0 + 4.0);
         let s = (ui.available_width() / full.x).clamp(0.4, 1.35);
-        let (rect, _) = ui.allocate_exact_size(full * s, Sense::hover());
+        // The board sits the same distance below the top of the page on
+        // every tab, so switching tabs doesn't move it.
+        if let Some(top) = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(egui::Id::new(PAGE_TOP)))
+        {
+            let gap = top + BOARD_TOP - ui.cursor().top();
+            if gap > 0.0 {
+                ui.add_space(gap);
+            }
+        }
+        // Centred in the page column.
+        let (row, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), full.y * s), Sense::hover());
+        let rect = Rect::from_center_size(row.center(), full * s);
         let p = ui.painter_at(rect.expand(8.0));
         let o = rect.min;
         let at = |x: f32, y: f32| pos2(o.x + x * s, o.y + y * s);

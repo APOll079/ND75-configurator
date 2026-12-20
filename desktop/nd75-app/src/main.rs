@@ -759,6 +759,9 @@ impl eframe::App for App {
                             | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
                     )
                     .auto_shrink([false, false])
+                    // A fixed bar width keeps the page column, and the
+                    // board in it, in place when a tab is short.
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
                         // Centre the page column when the window is wider.
                         let pad = ((ui.available_width() - 1180.0) / 2.0).max(0.0);
@@ -767,7 +770,7 @@ impl eframe::App for App {
                             ui.add_space(pad);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
-                                ui.set_max_width(1180.0);
+                                ui.set_max_width(ui.available_width().min(1180.0));
                                 if !connected {
                                     self.connect_screen(ui);
                                     return;
@@ -778,6 +781,10 @@ impl eframe::App for App {
                                     self.radio_note(ui);
                                 }
                                 let send = |c: Cmd| self.worker.send(c);
+                                let top = ui.cursor().top();
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(egui::Id::new(keyboard::PAGE_TOP), top)
+                                });
                                 match self.tab {
                                     Tab::Keymap => {
                                         self.keymap.ui(ui, &self.layout, self.legends, &send)
