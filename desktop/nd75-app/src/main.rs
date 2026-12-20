@@ -446,9 +446,9 @@ impl App {
     /// One line above each tab over 2.4G: what the page shows.
     fn radio_note(&self, ui: &mut egui::Ui) {
         let t = if worker::shadow_path().exists() {
-            "Over 2.4G. The keyboard can't be read wirelessly, so this shows the app's last copy."
+            "Over 2.4G: showing the app's last copy."
         } else {
-            "Over 2.4G. No saved copy yet: connect once with the cable so the app can read the keyboard."
+            "Over 2.4G: no saved copy yet. Connect once with the cable."
         };
         ui.label(RichText::new(t).color(MUTED).size(13.5));
         ui.add_space(8.0);

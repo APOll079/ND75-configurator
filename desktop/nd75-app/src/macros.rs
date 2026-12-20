@@ -574,7 +574,7 @@ impl MacrosTab {
             }
         });
         ui.horizontal(|ui| {
-            if theme::link(ui, "Import").clicked() && idle && self.import_rx.is_none() {
+            if theme::secondary(ui, "Import", true).clicked() && idle && self.import_rx.is_none() {
                 self.start_import(ui.ctx());
             }
             if !self.list.is_empty() && theme::link(ui, "Export").clicked() && idle {
@@ -920,10 +920,10 @@ impl MacrosTab {
     }
 
     fn mode_ui(&mut self, ui: &mut Ui) {
-        theme::heading(ui, "Run mode");
         let Some(m) = self.list.get_mut(self.selected) else {
             return;
         };
+        theme::heading(ui, "Run mode");
         ui.add_space(6.0);
         for mode in RunMode::ALL {
             ui.horizontal(|ui| {

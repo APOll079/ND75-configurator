@@ -142,7 +142,7 @@ impl SettingsTab {
         close: Option<&mut CloseAction>,
         send: &dyn Fn(Cmd),
     ) {
-        theme::page_header(ui, "Keyboard settings", "", |_| {});
+        theme::page_header(ui, "Settings", "", |_| {});
         ui.add_space(10.0);
 
         let config = |what: &'static str, payload, results: &mut HashMap<_, _>| {

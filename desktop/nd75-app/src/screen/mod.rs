@@ -941,7 +941,7 @@ impl ScreenTab {
                     egui::TextEdit::singleline(&mut self.preset_name)
                         .hint_text("Name")
                         .char_limit(24)
-                        .desired_width(180.0),
+                        .desired_width(ui.available_width() - 90.0),
                 );
                 let ok = !self.preset_name.trim().is_empty();
                 if theme::secondary(ui, "Save", ok).clicked() {
@@ -1295,7 +1295,7 @@ impl ScreenTab {
         let caption_w = bezel.x;
         let caption = ui.painter().layout(
             "Preview".into(),
-            FontId::proportional(13.0),
+            FontId::proportional(14.5),
             MUTED,
             caption_w,
         );
