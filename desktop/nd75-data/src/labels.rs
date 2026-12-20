@@ -181,6 +181,21 @@ pub fn binding_label(b: &KeyBinding, set: LegendSet) -> String {
             None => format!("Mouse {}", hex(b.usage_low)),
         },
         KeyPage::Macro => format!("Macro {}", b.usage_low as u16 + 1),
+        KeyPage::TapSequence => {
+            let tap = |u: u8| {
+                if u == 0 {
+                    "-".to_string()
+                } else {
+                    key_name(u).unwrap_or_else(|| hex(u))
+                }
+            };
+            format!(
+                "Taps {} {} {}",
+                tap(b.usage_low),
+                tap(b.usage_high),
+                tap(b.modifiers)
+            )
+        }
     }
 }
 
@@ -190,6 +205,7 @@ pub fn binding_raw(b: &KeyBinding) -> String {
         KeyPage::Keyboard => "keyboard",
         KeyPage::Mouse => "mouse",
         KeyPage::Macro => "macro",
+        KeyPage::TapSequence => "taps",
         _ => "consumer",
     };
     let mod_ = if b.modifiers != 0 {
@@ -202,6 +218,12 @@ pub fn binding_raw(b: &KeyBinding) -> String {
         KeyPage::Macro => format!(
             "macro {} mode {} count {}",
             b.usage_low, b.usage_high, b.modifiers
+        ),
+        KeyPage::TapSequence => format!(
+            "taps {} {} {}",
+            hex(b.usage_low),
+            hex(b.usage_high),
+            hex(b.modifiers)
         ),
         _ => format!("{page} {}{}", hex(b.usage_high), &hex(b.usage_low)[2..]),
     }

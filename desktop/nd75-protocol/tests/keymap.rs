@@ -204,3 +204,34 @@ fn scroll_and_macro_bindings_round_trip() {
     assert_eq!((up.page, up.usage_high), (KeyPage::Mouse, MOUSE_WHEEL));
     assert_eq!(decode_binding([6, 0, 0, 0]).page, KeyPage::Macro);
 }
+
+#[test]
+fn tap_sequence_kind_7_round_trips() {
+    // Experimental, FIRMWARE_MAP_2 section 8.1: wire [7, u1, u2, u3].
+    for bytes in [
+        [7, key::A, key::B, key::C],
+        [7, key::A, 0, 0],
+        [7, 0, key::B, 0],
+        [7, 0, 0, key::C],
+        [7, 0xff, 0x80, 0x01],
+    ] {
+        let b = decode_binding(bytes);
+        assert_eq!(b.page, KeyPage::TapSequence);
+        assert_eq!(encode_binding(&b), bytes);
+    }
+    let b = decode_binding([7, 4, 5, 6]);
+    assert_eq!((b.usage_low, b.usage_high, b.modifiers), (4, 5, 6));
+}
+
+#[test]
+fn tap_sequence_survives_a_full_keymap_round_trip() {
+    let tap = KeyBinding {
+        page: KeyPage::TapSequence,
+        usage_low: key::A,
+        usage_high: key::B,
+        modifiers: key::C,
+    };
+    let packets = encode_keymap(&with(&[KeyBinding::key(key::A), tap]));
+    assert_eq!(read_slot_bytes(&packets, 1), [7, key::A, key::B, key::C]);
+    assert_eq!(decode_keymap(&packets)[1], tap);
+}

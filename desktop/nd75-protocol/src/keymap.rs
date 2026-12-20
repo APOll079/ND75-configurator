@@ -4,6 +4,7 @@
 //! * keyboard `[0x02, modifier, usage, 0]`
 //! * consumer and system `[0x03, low, high, 0]`
 //! * mouse `[0x01, 0x01, button, 0]`
+//! * experimental three-tap `[0x07, usage1, usage2, usage3]` (untested on hardware)
 //! * unbound `[0, 0, 0, 0]`
 use crate::commands::{KEYMAP_PACKET_COUNT, KEY_ENTRY_SIZE, MAX_KEY_SLOTS, PACKET_SIZE};
 use crate::packet::{apply_terminator, empty_packet};
@@ -41,6 +42,7 @@ pub fn encode_binding(b: &KeyBinding) -> [u8; 4] {
         }
         KeyPage::Mouse => [0x01, 0x01, b.usage_low, 0],
         KeyPage::Macro => [0x06, b.usage_low, b.usage_high, b.modifiers],
+        KeyPage::TapSequence => [0x07, b.usage_low, b.usage_high, b.modifiers],
     }
 }
 
@@ -53,6 +55,12 @@ pub fn decode_binding(bytes: [u8; 4]) -> KeyBinding {
     match b0 {
         0x06 => KeyBinding {
             page: KeyPage::Macro,
+            usage_low: b1,
+            usage_high: b2,
+            modifiers: b3,
+        },
+        0x07 => KeyBinding {
+            page: KeyPage::TapSequence,
             usage_low: b1,
             usage_high: b2,
             modifiers: b3,

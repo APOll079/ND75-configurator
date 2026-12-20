@@ -13,6 +13,11 @@ pub enum KeyPage {
     /// Macro: `usage_low` = macro number, `usage_high` = run mode,
     /// `modifiers` = repeat count. Wire `[6, number, mode, count]`.
     Macro = 0x04,
+    /// EXPERIMENTAL native three-tap (key kind 7, FIRMWARE_MAP_2 section 8.1):
+    /// `usage_low`, `usage_high` and `modifiers` hold the three HID usages
+    /// tapped in order (0 = empty tap). Wire `[7, u1, u2, u3]`. Not yet run
+    /// on hardware.
+    TapSequence = 0x05,
 }
 
 /// `usage_high` of a mouse binding that scrolls instead of clicking.

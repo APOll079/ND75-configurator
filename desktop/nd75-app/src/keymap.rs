@@ -142,6 +142,8 @@ struct Picker {
     mods: u8,
     search: String,
     focus: bool,
+    /// Experimental three-tap picks (HID usages, 0 = none).
+    taps: [u8; 3],
 }
 
 pub struct KeymapTab {
@@ -483,6 +485,7 @@ impl KeymapTab {
             mods: 0,
             search: String::new(),
             focus: true,
+            taps: [0; 3],
         });
     }
 
@@ -1393,6 +1396,21 @@ impl KeymapTab {
             .iter()
             .chain(macro_group.as_ref())
             .collect();
+        let tap_keys: Vec<(String, u8)> = {
+            let mut v: Vec<(String, u8)> = Vec::new();
+            for e in groups.iter().flat_map(|g| g.entries.iter()) {
+                let b = e.binding;
+                if b.page == KeyPage::Keyboard
+                    && b.modifiers == 0
+                    && b.usage_low != 0
+                    && !(0xe0..=0xe7).contains(&b.usage_low)
+                    && !v.iter().any(|(_, u)| *u == b.usage_low)
+                {
+                    v.push((e.label.clone(), b.usage_low));
+                }
+            }
+            v
+        };
         let current = match &self.read {
             ReadState::Ok(r) => r.map(self.layer).get(k.slot).copied(),
             _ => None,
@@ -1467,6 +1485,49 @@ impl KeymapTab {
                         ui.ctx().request_repaint();
                     }
                 }
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(
+                    RichText::new("Three taps (experimental)").color(MUTED),
+                )
+                .id_salt("tap-seq")
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Taps up to three keys in a row. Untested on hardware; undo if it misbehaves.",
+                        )
+                        .color(theme::FAINT)
+                        .size(13.0),
+                    );
+                    ui.horizontal(|ui| {
+                        for (i, tap) in pk.taps.iter_mut().enumerate() {
+                            let shown = tap_keys
+                                .iter()
+                                .find(|(_, u)| u == tap)
+                                .map_or("none", |(l, _)| l.as_str());
+                            egui::ComboBox::from_id_salt(("tap", i))
+                                .selected_text(shown)
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(tap, 0, "none");
+                                    for (l, u) in &tap_keys {
+                                        ui.selectable_value(tap, *u, l);
+                                    }
+                                });
+                        }
+                        let any = pk.taps.iter().any(|u| *u != 0);
+                        if ui
+                            .add_enabled(any, egui::Button::new("Use these taps"))
+                            .clicked()
+                        {
+                            picked = Some(KeyBinding {
+                                page: KeyPage::TapSequence,
+                                usage_low: pk.taps[0],
+                                usage_high: pk.taps[1],
+                                modifiers: pk.taps[2],
+                            });
+                        }
+                    });
+                });
                 ui.add_space(8.0);
                 let mods = pk.mods;
                 let shown: Vec<(&CatalogGroup, Vec<&CatalogEntry>)> = groups
