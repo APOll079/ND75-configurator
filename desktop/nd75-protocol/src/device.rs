@@ -55,6 +55,51 @@ pub struct Nd75Device {
     /// The last live frame failed because the keyboard refused the begin.
     live_refused: bool,
     live_trace: Vec<String>,
+    /// Linked through the 2.4G dongle instead of USB: writes go out as radio
+    /// frames and reads come from the saved copy (the radio can't read).
+    radio: Option<crate::dongle::Dongle>,
+    shadow: crate::shadow::Shadow,
+}
+
+/// Nothing: the radio device has no USB control interface.
+struct NoUsb;
+
+impl Transport for NoUsb {
+    fn send_feature(&mut self, _: &Packet) -> Result<()> {
+        Err(no_usb())
+    }
+    fn receive_feature(&mut self) -> Result<Packet> {
+        Err(no_usb())
+    }
+    fn send_output(&mut self, _: &[u8]) -> Result<()> {
+        Err(no_usb())
+    }
+    fn read_input(&mut self, _: Duration) -> Result<Option<Vec<u8>>> {
+        Err(no_usb())
+    }
+}
+
+fn no_usb() -> Error {
+    Error::Unexpected("that needs the USB cable (not possible over 2.4G)".into())
+}
+
+fn no_copy(what: &str) -> Error {
+    Error::Unexpected(format!(
+        "no saved copy of {what}: connect once with the cable so the app can read it"
+    ))
+}
+
+/// Battery percent to the keyboard's own 0..=5 buckets (`0x4a38`: above 95,
+/// 75 and 50 percent are 5, 4 and 3; the lower steps are a guess).
+fn bucket(percent: u8) -> u8 {
+    match percent {
+        96.. => 5,
+        76.. => 4,
+        51.. => 3,
+        26.. => 2,
+        11.. => 1,
+        _ => 0,
+    }
 }
 
 impl Nd75Device {
@@ -70,7 +115,38 @@ impl Nd75Device {
             live_count: 0,
             live_refused: false,
             live_trace: Vec::new(),
+            radio: None,
+            shadow: crate::shadow::Shadow::default(),
         }
+    }
+
+    /// A device linked through the 2.4G dongle. `shadow` is the saved copy
+    /// the USB sessions keep.
+    pub fn new_radio(dongle: crate::dongle::Dongle, shadow: crate::shadow::Shadow) -> Self {
+        let mut d = Self::new(Box::new(NoUsb), None);
+        d.radio = Some(dongle);
+        d.shadow = shadow;
+        d
+    }
+
+    /// Keep a saved copy of the pages read and written, for 2.4G sessions.
+    pub fn set_shadow(&mut self, shadow: crate::shadow::Shadow) {
+        self.shadow = shadow;
+    }
+
+    pub fn is_radio(&self) -> bool {
+        self.radio.is_some()
+    }
+
+    fn shadow_pages(&self, id: u8, n: usize, what: &str) -> Result<Vec<Packet>> {
+        match self.shadow.get(id) {
+            Some(p) if p.len() >= n => Ok(p[..n].to_vec()),
+            _ => Err(no_copy(what)),
+        }
+    }
+
+    fn radio(&mut self) -> Result<&mut crate::dongle::Dongle> {
+        self.radio.as_mut().ok_or_else(no_usb)
     }
     /// Send END if a failed command left a transaction open. No-op otherwise.
     /// After a write command's ACK: the keyboard now takes page data. An END
@@ -92,6 +168,19 @@ impl Nd75Device {
     }
     /// DEVICE_INFO: version is `"V" + (r[9] * 10 + r[8])`.
     pub fn firmware_version(&mut self) -> Result<FirmwareInfo> {
+        if self.radio.is_some() {
+            let info = self.radio()?.info()?;
+            // The reply is the keyboard's device-info page from byte 0 of the
+            // frame data: bcdDevice sits at [8], [9] like on USB.
+            let mut payload: Packet = [0; 64];
+            payload[..28].copy_from_slice(&info);
+            let version = format!("V{}", u32::from(payload[9]) * 10 + u32::from(payload[8]));
+            self.iso_keys_moved = u16::from_le_bytes([payload[8], payload[9]]) >= 0x0103;
+            return Ok(FirmwareInfo {
+                version,
+                raw: payload.to_vec(),
+            });
+        }
         self.control
             .send_feature(&command_packet_param(op::DEVICE_INFO, 0x02))?;
         ms(STEP_MS * 2);
@@ -112,6 +201,9 @@ impl Nd75Device {
     /// Battery bucket 0..=5 (`04 F6`, the ACK's `[4]`). `None` if the keyboard
     /// didn't ACK. Sends nothing else: no begin, no END.
     pub fn battery_level(&mut self) -> Result<Option<u8>> {
+        if self.radio.is_some() {
+            return Ok(self.radio()?.battery_percent()?.map(bucket));
+        }
         self.control
             .send_feature(&command_packet(op::READ_BATTERY))?;
         ms(STEP_MS);
@@ -121,6 +213,9 @@ impl Nd75Device {
 
     /// The 64-byte settings page: `04 18`, `04 16` `[8]=1`, ACK, one packet, `04 02`.
     pub fn read_settings_page(&mut self) -> Result<Packet> {
+        if self.radio.is_some() {
+            return Ok(self.shadow_pages(op::READ_SETTINGS, 1, "the settings")?[0]);
+        }
         self.begin_transaction()?;
         ms(STEP_MS);
         self.control
@@ -133,6 +228,7 @@ impl Nd75Device {
         ms(KEYMAP_PACKET_MS);
         let page = self.control.receive_feature()?;
         self.end_transaction()?;
+        self.shadow.set(op::READ_SETTINGS, &[page]);
         Ok(page)
     }
 
@@ -154,6 +250,12 @@ impl Nd75Device {
     }
 
     fn write_settings_once(&mut self, page: &Packet) -> Result<()> {
+        if self.radio.is_some() {
+            self.radio()?
+                .write_single(crate::dongle::CMD_SETTINGS, page)?;
+            self.shadow.set(op::READ_SETTINGS, &[*page]);
+            return Ok(());
+        }
         self.begin_transaction()?;
         ms(STEP_MS);
         self.control
@@ -167,7 +269,9 @@ impl Nd75Device {
         ms(STEP_MS);
         self.control.send_feature(page)?;
         ms(LONG_MS);
-        self.end_transaction()
+        self.end_transaction()?;
+        self.shadow.set(op::READ_SETTINGS, &[*page]);
+        Ok(())
     }
 
     /// Read the key debounce preset (1..=5).
@@ -275,6 +379,12 @@ impl Nd75Device {
 
     /// 9-packet read: `04 18`, `04 <op>` `[8]=9`, ACK, 9 packets, `04 02`.
     fn read_pages(&mut self, opcode: u8, what: &'static str) -> Result<Layer9> {
+        if self.radio.is_some() {
+            let v = self.shadow_pages(opcode, KEYMAP_PACKET_COUNT, what)?;
+            let mut packets: Layer9 = [[0; 64]; 9];
+            packets.copy_from_slice(&v);
+            return Ok(packets);
+        }
         self.begin_transaction()?;
         let cmd = command_packet_param(opcode, KEYMAP_PACKET_COUNT as u8);
         self.control.send_feature(&cmd)?;
@@ -288,6 +398,7 @@ impl Nd75Device {
             *p = self.control.receive_feature()?;
         }
         self.end_transaction()?;
+        self.shadow.set(opcode, &packets);
         Ok(packets)
     }
 
@@ -296,6 +407,14 @@ impl Nd75Device {
     /// firmware (0x05, 0x10, 0x12, 0x14, 0x16, 0x22, 0x26). Returns the
     /// acknowledgement followed by the packets.
     pub fn read_raw(&mut self, opcode: u8, packets: u8) -> Result<Vec<crate::Packet>> {
+        if self.radio.is_some() {
+            // Only the lighting read is served (from the saved copy).
+            if opcode == op::READ_RGB_STATE && packets == 1 {
+                let p = self.shadow_pages(op::READ_RGB_STATE, 1, "the lighting")?;
+                return Ok(vec![crate::packet::ack_packet(), p[0]]);
+            }
+            return Err(no_usb());
+        }
         self.begin_transaction()?;
         self.control
             .send_feature(&command_packet_param(opcode, packets))?;
@@ -335,6 +454,18 @@ impl Nd75Device {
     }
 
     fn write_pages_once(&mut self, opcode: u8, packets: &Layer9, what: &'static str) -> Result<()> {
+        if self.radio.is_some() {
+            use crate::dongle::{CMD_KEYMAP_BASE, CMD_KEYMAP_FN, CMD_PERKEY};
+            let cmd = match opcode {
+                op::WRITE_KEYMAP_L0 => CMD_KEYMAP_BASE,
+                op::WRITE_KEYMAP_L1 => CMD_KEYMAP_FN,
+                op::WRITE_PERKEY => CMD_PERKEY,
+                _ => return Err(no_usb()),
+            };
+            self.radio()?.write_layer9(cmd, packets)?;
+            self.shadow.set(opcode - 1, packets);
+            return Ok(());
+        }
         self.begin_transaction()?;
         let cmd = command_packet_param(opcode, KEYMAP_PACKET_COUNT as u8);
         ms(STEP_MS);
@@ -354,6 +485,7 @@ impl Nd75Device {
         self.control.send_feature(&end_packet_param(1))?;
         ms(30);
         self.control.receive_feature()?;
+        self.shadow.set(opcode - 1, packets);
         Ok(())
     }
 
@@ -369,6 +501,12 @@ impl Nd75Device {
     }
 
     pub fn set_rgb_state(&mut self, state: &RgbState) -> Result<()> {
+        if self.radio.is_some() {
+            let page = encode_rgb_state(state);
+            self.radio()?.write_single(crate::dongle::CMD_RGB, &page)?;
+            self.shadow.set(op::READ_RGB_STATE, &[page]);
+            return Ok(());
+        }
         self.begin_transaction()?;
         ms(STEP_MS);
         self.control
@@ -379,9 +517,12 @@ impl Nd75Device {
         }
         self.data_phase();
         ms(STEP_MS);
-        self.control.send_feature(&encode_rgb_state(state))?;
+        let page = encode_rgb_state(state);
+        self.control.send_feature(&page)?;
         ms(STEP_MS);
-        self.end_transaction()
+        self.end_transaction()?;
+        self.shadow.set(op::READ_RGB_STATE, &[page]);
+        Ok(())
     }
 
     /// Replace every macro on the keyboard with `packets` from
@@ -393,6 +534,13 @@ impl Nd75Device {
                 "{} macro packets is more than the keyboard holds",
                 packets.len()
             )));
+        }
+        if self.radio.is_some() {
+            self.radio()?.write_macros(packets)?;
+            let mut all = packets.to_vec();
+            all.resize(crate::macros::MAX_PACKETS, [0; 64]);
+            self.shadow.set(op::READ_MACROS, &all);
+            return Ok(());
         }
         self.settle();
         self.open = true;
@@ -412,12 +560,19 @@ impl Nd75Device {
             self.control.send_feature(p)?;
             ms(LONG_MS);
         }
-        self.end_transaction()
+        self.end_transaction()?;
+        let mut all = packets.to_vec();
+        all.resize(crate::macros::MAX_PACKETS, [0; 64]);
+        self.shadow.set(op::READ_MACROS, &all);
+        Ok(())
     }
 
     /// The raw macro memory: `04 18`, `04 14` `[8]=48`, ACK, 48 packets, `04 02`.
     /// Read-only. Feed the result to [`crate::macros::decode_macros`].
     pub fn read_macros(&mut self) -> Result<Vec<crate::Packet>> {
+        if self.radio.is_some() {
+            return self.shadow_pages(op::READ_MACROS, crate::macros::MAX_PACKETS, "the macros");
+        }
         self.begin_transaction()?;
         ms(STEP_MS);
         self.control.send_feature(&command_packet_param(
@@ -435,12 +590,20 @@ impl Nd75Device {
             out.push(self.control.receive_feature()?);
         }
         self.end_transaction()?;
+        self.shadow.set(op::READ_MACROS, &out);
         Ok(out)
     }
 
     /// One WRITE_CONFIG payload from `config::*_payload`. The AA 55 terminator is
     /// applied to a copy before sending.
     pub fn write_config(&mut self, payload: &crate::Packet) -> Result<()> {
+        if self.radio.is_some() {
+            let mut payload = *payload;
+            apply_terminator(&mut payload);
+            return self
+                .radio()?
+                .write_single(crate::dongle::CMD_CLOCK, &payload);
+        }
         self.begin_transaction()?;
         ms(STEP_MS);
         self.control
@@ -482,6 +645,11 @@ impl Nd75Device {
         progress: &mut dyn FnMut(usize, usize),
         cancel: &dyn Fn() -> bool,
     ) -> Result<()> {
+        if self.radio.is_some() {
+            return Err(Error::Unexpected(
+                "screen images can't be sent over 2.4G yet; use the cable".into(),
+            ));
+        }
         if self.screen.is_none() {
             return Err(Error::NoScreen);
         }
@@ -538,6 +706,11 @@ impl Nd75Device {
     /// the fake keyboard.
     pub fn live_frame(&mut self, leds: &[(usize, [u8; 3])]) -> Result<bool> {
         use crate::live::{encode_frame, MIN_GAP, OP_LIVE};
+        if self.radio.is_some() {
+            return Err(Error::Unexpected(
+                "live lighting needs the cable; over 2.4G use the music bars".into(),
+            ));
+        }
         if self.open || self.quiet {
             return Err(Error::Unexpected("the keyboard is busy".into()));
         }

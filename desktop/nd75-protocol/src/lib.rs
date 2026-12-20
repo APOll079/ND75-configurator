@@ -21,6 +21,7 @@ pub mod packet;
 pub mod perkey;
 pub mod rgb;
 pub mod settings_page;
+pub mod shadow;
 pub mod tft;
 pub mod transport;
 

@@ -25,26 +25,40 @@ pub const CMD_MUSIC: u8 = 0x0b;
 /// the page when frame 0 lands, so all frames must follow.
 pub const CMD_PERKEY: u8 = 0x14;
 pub const PERKEY_FRAMES: usize = 21;
-const PERKEY_BYTES: usize = 576;
+/// Base keymap and Fn keymap pages (same 576-byte page and 21 frames).
+pub const CMD_KEYMAP_BASE: u8 = 0x10;
+pub const CMD_KEYMAP_FN: u8 = 0x12;
+/// Settings (one frame, first 28 bytes of the page) and the screen clock.
+pub const CMD_SETTINGS: u8 = 0x07;
+pub const CMD_CLOCK: u8 = 0x0c;
+/// Macros, 28 bytes a frame from `0xA000`. Frame 109 would run 8 bytes past
+/// the macro area and erase the Fn keymap page, so only 109 frames exist.
+pub const CMD_MACROS: u8 = 0x09;
+pub const MACRO_FRAMES: usize = 109;
 
-/// The frames for a per-key page (report id included).
-pub fn perkey_frames(page: &crate::keymap::Layer9) -> Vec<[u8; 33]> {
-    let flat: Vec<u8> = page.iter().flatten().copied().collect();
-    debug_assert_eq!(flat.len(), PERKEY_BYTES);
-    (0..PERKEY_FRAMES)
-        .map(|i| {
-            let start = i * 28;
-            let n = (PERKEY_BYTES - start).min(28);
+/// The frames for `data` (report id included): 28 bytes each, the last one
+/// as long as what is left. The frame number is the chunk byte.
+pub fn page_frames(cmd: u8, data: &[u8]) -> Vec<[u8; 33]> {
+    data.chunks(28)
+        .enumerate()
+        .map(|(i, c)| {
             let mut f = [0u8; 33];
-            f[1] = CMD_PERKEY;
-            f[2] = if n == 28 { 0x1c } else { n as u8 };
+            f[1] = cmd;
+            f[2] = c.len() as u8;
             f[3] = i as u8;
-            f[4..4 + n].copy_from_slice(&flat[start..start + n]);
+            f[4..4 + c.len()].copy_from_slice(c);
             f[32] = f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b));
             f
         })
         .collect()
 }
+
+/// The frames for a per-key page.
+pub fn perkey_frames(page: &crate::keymap::Layer9) -> Vec<[u8; 33]> {
+    let flat: Vec<u8> = page.iter().flatten().copied().collect();
+    page_frames(CMD_PERKEY, &flat)
+}
+
 /// Columns the keyboard draws.
 pub const MUSIC_COLUMNS: usize = 15;
 /// Highest level per column.
@@ -166,50 +180,85 @@ impl Dongle {
         Err(Error::Timeout("the dongle"))
     }
 
-    /// Writes a whole per-key page. Every frame must be echoed back (the
-    /// driver waits up to 20 reads for each); stops at the first that is not.
-    pub fn write_perkey(&mut self, page: &crate::keymap::Layer9) -> Result<()> {
-        for (i, f) in perkey_frames(page).iter().enumerate() {
-            self.dev.write(f).map_err(|e| Error::Io(e.to_string()))?;
-            // The keyboard erases the page while frame 0 is handled, so give
-            // it much longer than the others.
-            let tries = if i == 0 { 150 } else { 20 };
-            let mut acked = false;
-            let mut seen: Vec<String> = Vec::new();
-            for _ in 0..tries {
-                let mut buf = [0u8; 64];
-                match self.dev.read_timeout(&mut buf, 10) {
-                    Ok(n) if n >= 32 && buf[..3] == f[1..4] => {
-                        acked = true;
-                        break;
+    /// Sends one frame and waits for the keyboard to echo its first three
+    /// bytes, as the driver does: `tries` reads, 10 ms apart (frames that
+    /// erase flash need many). On failure the message says what came back.
+    fn send_acked(&mut self, f: &[u8; 33], tries: usize, what: &str) -> Result<()> {
+        self.dev.write(f).map_err(|e| Error::Io(e.to_string()))?;
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..tries {
+            let mut buf = [0u8; 64];
+            match self.dev.read_timeout(&mut buf, 10) {
+                Ok(n) if n >= 32 && buf[..3] == f[1..4] => return Ok(()),
+                Ok(n) if n > 0 => {
+                    let h: String = buf[..6.min(n)]
+                        .iter()
+                        .map(|b| format!("{b:02x} "))
+                        .collect();
+                    if seen.len() < 3 && !seen.contains(&h) {
+                        seen.push(h);
                     }
-                    Ok(n) if n > 0 => {
-                        let h: String = buf[..6.min(n)]
-                            .iter()
-                            .map(|b| format!("{b:02x} "))
-                            .collect();
-                        if seen.len() < 3 && !seen.contains(&h) {
-                            seen.push(h);
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => return Err(Error::Io(e.to_string())),
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                Ok(_) => {}
+                Err(e) => return Err(Error::Io(e.to_string())),
             }
-            if !acked {
-                let got = if seen.is_empty() {
-                    "no reply at all".to_string()
-                } else {
-                    format!("other replies: {}", seen.join("| ").trim_end())
-                };
-                return Err(Error::Unexpected(format!(
-                    "the keyboard did not acknowledge per-key chunk {i} of {PERKEY_FRAMES} ({got})"
-                )));
-            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let got = if seen.is_empty() {
+            "no reply at all".to_string()
+        } else {
+            format!("other replies: {}", seen.join("| ").trim_end())
+        };
+        Err(Error::Unexpected(format!(
+            "the keyboard did not acknowledge {what} ({got})"
+        )))
+    }
+
+    /// Writes data as frames of 28 bytes under command `cmd`. The keyboard
+    /// erases flash while handling the first frame, so that one gets a long
+    /// wait.
+    pub fn write_page(&mut self, cmd: u8, data: &[u8]) -> Result<()> {
+        let total = data.len().div_ceil(28);
+        for (i, f) in page_frames(cmd, data).iter().enumerate() {
+            let tries = if i == 0 { 150 } else { 30 };
+            self.send_acked(f, tries, &format!("chunk {} of {total}", i + 1))?;
             std::thread::sleep(Duration::from_millis(2));
         }
         Ok(())
+    }
+
+    /// A 9-packet page (keymap or per-key colours) under `cmd`.
+    pub fn write_layer9(&mut self, cmd: u8, page: &crate::keymap::Layer9) -> Result<()> {
+        let flat: Vec<u8> = page.iter().flatten().copied().collect();
+        self.write_page(cmd, &flat)
+    }
+
+    /// The per-key page (`0x14`, 21 frames).
+    pub fn write_perkey(&mut self, page: &crate::keymap::Layer9) -> Result<()> {
+        self.write_layer9(CMD_PERKEY, page)
+    }
+
+    /// The macro area: `packets` laid end to end (3072 bytes at most), sent as
+    /// all 109 frames so every flash page of it is rewritten. Refuses data in
+    /// the last 20 bytes, which no frame can reach.
+    pub fn write_macros(&mut self, packets: &[crate::Packet]) -> Result<()> {
+        let mut flat: Vec<u8> = packets.iter().flatten().copied().collect();
+        flat.resize(3072, 0);
+        if flat[MACRO_FRAMES * 28..].iter().any(|&b| b != 0) {
+            return Err(Error::Unexpected(
+                "the macros are too large for 2.4G; use the cable".into(),
+            ));
+        }
+        self.write_page(CMD_MACROS, &flat[..MACRO_FRAMES * 28])
+    }
+
+    /// One frame carrying the first 28 bytes of a USB page: the radio form of
+    /// the lighting state (`0x05`), settings (`0x07`) and clock (`0x0C`).
+    pub fn write_single(&mut self, cmd: u8, page: &crate::Packet) -> Result<()> {
+        let mut f = page_frames(cmd, &page[..28])[0];
+        f[2] = if cmd == CMD_RGB { 1 } else { 0x1c };
+        f[32] = f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        self.send_acked(&f, 60, "the write")
     }
 
     /// One bars frame. The reply (an echo) is read if it is there but not
