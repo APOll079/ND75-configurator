@@ -193,6 +193,12 @@ impl Nd75Device {
     fn radio(&mut self) -> Result<&mut crate::dongle::Dongle> {
         self.radio.as_mut().ok_or_else(no_usb)
     }
+
+    /// Over 2.4G, before a write: make sure the keyboard answers (it may have
+    /// gone to sleep). Nothing is written if it doesn't.
+    fn radio_ready(&mut self) -> Result<()> {
+        self.radio()?.ensure_awake()
+    }
     /// Send END if a failed command left a transaction open. No-op otherwise.
     /// After a write command's ACK: the keyboard now takes page data. An END
     /// would be stored as data, so none is sent on failure.
@@ -305,6 +311,7 @@ impl Nd75Device {
 
     fn write_settings_once(&mut self, page: &Packet) -> Result<()> {
         if self.radio.is_some() {
+            self.radio_ready()?;
             self.radio()?
                 .write_single(crate::dongle::CMD_SETTINGS, page)?;
             self.shadow.set(op::READ_SETTINGS, &[*page]);
@@ -517,6 +524,7 @@ impl Nd75Device {
     fn write_pages_once(&mut self, opcode: u8, packets: &Layer9, what: &'static str) -> Result<()> {
         if self.radio.is_some() {
             use crate::dongle::{CMD_KEYMAP_BASE, CMD_KEYMAP_FN, CMD_PERKEY};
+            self.radio_ready()?;
             let cmd = match opcode {
                 op::WRITE_KEYMAP_L0 => CMD_KEYMAP_BASE,
                 op::WRITE_KEYMAP_L1 => CMD_KEYMAP_FN,
@@ -563,6 +571,7 @@ impl Nd75Device {
 
     pub fn set_rgb_state(&mut self, state: &RgbState) -> Result<()> {
         if self.radio.is_some() {
+            self.radio_ready()?;
             let page = encode_rgb_state(state);
             self.radio()?.write_single(crate::dongle::CMD_RGB, &page)?;
             self.shadow.set(op::READ_RGB_STATE, &[page]);
@@ -597,6 +606,7 @@ impl Nd75Device {
             )));
         }
         if self.radio.is_some() {
+            self.radio_ready()?;
             self.radio()?.write_macros(packets)?;
             let mut all = packets.to_vec();
             all.resize(crate::macros::MAX_PACKETS, [0; 64]);
@@ -663,6 +673,7 @@ impl Nd75Device {
             if payload[2] != 0x5a {
                 return Err(no_usb());
             }
+            self.radio_ready()?;
             let mut payload = *payload;
             apply_terminator(&mut payload);
             return self

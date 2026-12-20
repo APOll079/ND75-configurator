@@ -109,6 +109,17 @@ pub fn reply_ok(reply: &[u8], cmd: u8, len: u8) -> bool {
 
 pub struct Dongle {
     dev: HidDevice,
+    /// When the keyboard last answered. Its idle timer (60 s at the shortest)
+    /// is reset by every command frame except battery and music bars.
+    last_contact: std::time::Instant,
+}
+
+/// How long after an answer the keyboard is taken to be awake still.
+const AWAKE_FOR: Duration = Duration::from_secs(10);
+
+/// Whether the keyboard should be asked before a write, `since` its last answer.
+pub fn awake_check_due(since: Duration) -> bool {
+    since >= AWAKE_FOR
 }
 
 /// Whether a dongle is on the bus.
@@ -139,7 +150,39 @@ impl Dongle {
                 Error::Io(m)
             }
         })?;
-        Ok(Self { dev })
+        Ok(Self {
+            dev,
+            last_contact: std::time::Instant::now(),
+        })
+    }
+
+    /// Before a write: if the keyboard hasn't answered for a while, ask once
+    /// (a plain info read, which also resets its idle timer) and retry a few
+    /// times, since the first frame to a sleeping keyboard is probably lost.
+    /// Fails with a message that says to press a key.
+    pub fn ensure_awake(&mut self) -> Result<()> {
+        if !awake_check_due(self.last_contact.elapsed()) {
+            return Ok(());
+        }
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            match self.info() {
+                Ok(_) => return Ok(()),
+                Err(Error::Timeout(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Unexpected(
+            "the keyboard did not answer. It may be asleep: press a key on it and try again".into(),
+        ))
+    }
+
+    /// One info read to keep the idle timer from running out during a long
+    /// stream (music bars don't reset it). A missed answer is not an error.
+    pub fn keep_awake(&mut self) {
+        let _ = self.info();
     }
 
     /// Writes one command and waits for its echo, as the driver does: up to
@@ -154,6 +197,7 @@ impl Dongle {
                 Ok(n) if n >= 32 && reply_ok(&buf[..n], cmd, len) => {
                     let mut r = [0u8; 32];
                     r.copy_from_slice(&buf[..32]);
+                    self.last_contact = std::time::Instant::now();
                     return Ok(r);
                 }
                 Ok(_) => {}
@@ -199,7 +243,10 @@ impl Dongle {
         for _ in 0..tries {
             let mut buf = [0u8; 64];
             match self.dev.read_timeout(&mut buf, 10) {
-                Ok(n) if n >= 32 && buf[..3] == f[1..4] => return Ok(()),
+                Ok(n) if n >= 32 && buf[..3] == f[1..4] => {
+                    self.last_contact = std::time::Instant::now();
+                    return Ok(());
+                }
                 Ok(n) if n > 0 => {
                     let h: String = buf[..6.min(n)]
                         .iter()
@@ -302,6 +349,14 @@ impl Dongle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_counts_as_awake_for_ten_seconds() {
+        assert!(!awake_check_due(Duration::from_secs(0)));
+        assert!(!awake_check_due(Duration::from_millis(9_999)));
+        assert!(awake_check_due(Duration::from_secs(10)));
+        assert!(awake_check_due(Duration::from_secs(300)));
+    }
 
     #[test]
     fn frames_match_the_hardware_capture() {

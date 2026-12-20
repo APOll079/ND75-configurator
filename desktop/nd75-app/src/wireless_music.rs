@@ -98,13 +98,23 @@ impl Drop for WirelessMusic {
     }
 }
 
+/// How often the idle timer is reset while the bars run.
+const KEEP_AWAKE_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
 fn run(stop: &AtomicBool, colours: &Mutex<(u8, u8)>) -> Result<(), String> {
     let shared: SharedSpectrum = Arc::new(Mutex::new(Spectrum::default()));
     let mut capture = Capture::start(shared.clone())?;
     let mut dongle = Dongle::open().map_err(|e| e.to_string())?;
     let mut fails = 0u32;
+    // Music frames don't reset the keyboard's idle timer, so ask it now and
+    // then or it falls asleep after its sleep time (1 minute at the shortest).
+    let mut alive = std::time::Instant::now();
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(FRAME_GAP);
+        if alive.elapsed() >= KEEP_AWAKE_EVERY {
+            dongle.keep_awake();
+            alive = std::time::Instant::now();
+        }
         if capture.source() != crate::audio_source::chosen().as_deref() {
             // The audio source was changed in the UI.
             drop(capture);
