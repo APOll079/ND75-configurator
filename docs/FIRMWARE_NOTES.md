@@ -1,4 +1,4 @@
-# ND75 ISO firmware (SN32F290, V1.01) – static RE findings
+# ND75 ISO firmware (SN32F290, V1.03) – static RE findings
 
 Source: `ND75_PCB_Firmware_ISO-HFD80CP100-1.14_V1.01_20240814_0x611B.exe`
 (Sonix ISP updater; the firmware is an unencrypted Intel HEX inside an
