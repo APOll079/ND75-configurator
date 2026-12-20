@@ -207,7 +207,7 @@ keyboard.
 |---|---|---|
 | Key slot | slot = page×16 + index; layer = 9 × 64-byte packets | High (upstream used it) |
 | Key bytes | keyboard `[2,mod,usage,0]`, consumer `[3,lo,hi,0]`, mouse `[1,1,mask,0]`, wheel `[1,3,FF up/01 down,0]`, macro `[6,index,runmode,count]`, all-zero = firmware default | Bundle-derived |
-| Mouse masks | Left 01, Right 02, Middle 04, Forward 08, Back 10. "Double click" in the official UI = same bytes as Left, so omitted | Bundle |
+| Mouse masks | Left 01, Right 02, Middle 04, Forward 08, Back 10. The web UI's "Double click" = same bytes as Left; the Windows driver sends Left+Right together (`[1,1,3]`), which the app now offers (round 10a) | Bundle |
 | RGB packet | [0] mode+1 (all zero = off), [1..3] RGB, [8] rainbow flag ("colorFull", 1 = rainbow), [9] brightness, [10] speed, [11] direction, [14..15] AA55 | Bundle |
 | Modes | 0 Static, 1 Single on, 2 Single off, 3 Glittering, 4 Falling, 5 Colorful (no colour), 6 Breath, 7 Spectrum (no colour), 8 Outward, 9 Scrolling (dir Up 2 / Down 3), 10 Rolling, 11 Rotating, 12 Explode, 13 Launch, 14 Ripples, 15 Flowing, 16 Pulsating, 17 Tilt (dir Left 0 / Right 1), 18 Shuttle, 19 Off | Bundle |
 | 0x15 | **Macros**, not per-key RGB (upstream guessed wrong) | Bundle |
