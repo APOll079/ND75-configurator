@@ -76,12 +76,7 @@ fn parse(b: &[u8]) -> Option<BTreeMap<u8, Vec<Packet>>> {
             return None;
         }
         let (body, rest) = rest.split_at(n * 64);
-        pages.insert(
-            id,
-            body.chunks_exact(64)
-                .map(|c| <Packet>::try_from(c).unwrap_or([0; 64]))
-                .collect(),
-        );
+        pages.insert(id, body.as_chunks::<64>().0.to_vec());
         b = rest;
     }
     Some(pages)
