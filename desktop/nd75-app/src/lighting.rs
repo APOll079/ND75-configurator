@@ -455,7 +455,10 @@ impl LightingTab {
         match &self.status {
             Some(Ok(())) => theme::note(ui, true, "Saved to the keyboard."),
             Some(Err(e)) => theme::note(ui, false, &format!("Couldn't send: {e}")),
-            None => {}
+            // Keep the line's height so the board doesn't move when it appears.
+            None => {
+                ui.label(" ");
+            }
         }
         ui.add_space(12.0);
 
@@ -517,26 +520,57 @@ impl LightingTab {
             }));
         let reactive = !per_key && !off && fw_preview::reacts_to_keys(s.mode);
         let empty = HashMap::new();
-        let clicked = Keyboard {
-            layout,
-            legends,
-            selected: None,
-            overrides: &empty,
-            built_in: &empty,
-            colors: colors.as_ref(),
-            clickable: per_key || reactive,
-            swappable: None,
-        }
-        .show_with(
-            ui,
-            ShowOpts {
-                selection: per_key.then_some(&self.selection),
-                click_lit: true,
-                enabled: |slot| led_slot(slot).is_some(),
-                brush: per_key,
-                lighting: true,
-            },
-        );
+        // On a wide window the effect list sits beside the board.
+        let wide = !per_key && ui.available_width() >= 1100.0;
+        let selection = self.selection.clone();
+        let board = |ui: &mut Ui| {
+            Keyboard {
+                layout,
+                legends,
+                selected: None,
+                overrides: &empty,
+                built_in: &empty,
+                colors: colors.as_ref(),
+                clickable: per_key || reactive,
+                swappable: None,
+            }
+            .show_with(
+                ui,
+                ShowOpts {
+                    selection: per_key.then_some(&selection),
+                    click_lit: true,
+                    enabled: |slot| led_slot(slot).is_some(),
+                    brush: per_key,
+                    lighting: true,
+                },
+            )
+        };
+        let clicked = if wide {
+            let total = ui.available_width();
+            let gap = 16.0;
+            let bw = (total * 0.56).floor();
+            let top = egui::Layout::top_down(egui::Align::Min);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let clicked = ui
+                    .allocate_ui_with_layout(egui::vec2(bw, 0.0), top, |ui| {
+                        let clicked = board(ui);
+                        ui.add_space(12.0);
+                        self.colour_panel(ui);
+                        clicked
+                    })
+                    .inner;
+                ui.allocate_ui_with_layout(egui::vec2(total - bw - gap, 0.0), top, |ui| {
+                    self.effects_panel(ui, 3);
+                    ui.add_space(12.0);
+                    self.sliders_panel(ui);
+                });
+                clicked
+            })
+            .inner
+        } else {
+            board(ui)
+        };
         if per_key {
             self.board_input(ui, layout, clicked);
             self.per_key_ui(ui, layout);
@@ -549,7 +583,9 @@ impl LightingTab {
             } else {
                 self.preview.release_all();
             }
-            self.effects_ui(ui);
+            if !wide {
+                self.effects_ui(ui);
+            }
         }
         if !ui.input(|i| i.pointer.primary_down()) {
             self.end_edit();
@@ -682,12 +718,17 @@ impl LightingTab {
         }
     }
 
-    pub(crate) fn effects_ui(&mut self, ui: &mut Ui) {
+    fn effects_ui(&mut self, ui: &mut Ui) {
         ui.add_space(16.0);
+        self.effects_panel(ui, 7);
+        ui.add_space(12.0);
+        self.controls_ui(ui);
+    }
+
+    fn effects_panel(&mut self, ui: &mut Ui, cols: usize) {
         theme::panel(ui, |ui| {
             theme::heading(ui, "Effect");
             ui.add_space(8.0);
-            let cols = 7usize;
             let gap = 8.0;
             let w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
             egui::Grid::new("effects")
@@ -718,10 +759,20 @@ impl LightingTab {
                     }
                 });
         });
-        ui.add_space(12.0);
+    }
+
+    /// Colour, brightness, speed and direction.
+    fn controls_ui(&mut self, ui: &mut Ui) {
         ui.columns(2, |cols| {
             let [c0, c1] = cols else { return };
-            theme::panel(c0, |ui| {
+            self.colour_panel(c0);
+            self.sliders_panel(c1);
+        });
+    }
+
+    fn colour_panel(&mut self, ui: &mut Ui) {
+        {
+            theme::panel(ui, |ui| {
                 theme::heading(ui, "Colour");
                 ui.add_space(4.0);
                 let uses_color = mode_uses_color(self.state.mode);
@@ -787,8 +838,12 @@ impl LightingTab {
                     );
                 }
             });
+        }
+    }
 
-            theme::panel(c1, |ui| {
+    fn sliders_panel(&mut self, ui: &mut Ui) {
+        {
+            theme::panel(ui, |ui| {
                 let left = egui::Layout::top_down(egui::Align::Min);
                 ui.with_layout(left, |ui| {
                     theme::heading(ui, "Brightness");
@@ -816,7 +871,7 @@ impl LightingTab {
                     }
                 });
             });
-        });
+        }
     }
 
     /// Everything under the board in Per key: selecting, colour, editing.

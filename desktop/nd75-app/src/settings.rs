@@ -145,6 +145,12 @@ impl SettingsTab {
         theme::page_header(ui, "Settings", "", |_| {});
         ui.add_space(10.0);
 
+        self.device_panel(ui, send);
+        ui.add_space(22.0);
+        Self::appearance_panel(ui, variant, legends, case, close);
+    }
+
+    fn device_panel(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
         let config = |what: &'static str, payload, results: &mut HashMap<_, _>| {
             results.remove(what);
             send(Cmd::Config { what, payload });
@@ -212,8 +218,15 @@ impl SettingsTab {
                 self.result(ui, "debounce", "Applied.");
             });
         });
+    }
 
-        ui.add_space(22.0);
+    fn appearance_panel(
+        ui: &mut Ui,
+        variant: &mut Variant,
+        legends: &mut LegendSet,
+        case: &mut CaseColor,
+        close: Option<&mut CloseAction>,
+    ) {
         ui.label(RichText::new("Appearance").font(theme::semibold(18.0)));
         ui.add_space(8.0);
         theme::panel(ui, |ui| {
@@ -256,6 +269,16 @@ pub(crate) fn row(ui: &mut Ui, title: &str, body: &str, controls: impl FnOnce(&m
         ui.add_space(14.0);
         theme::rule(ui);
         ui.add_space(14.0);
+    }
+    // Too narrow for side by side: controls go under the title.
+    if ui.available_width() < 700.0 {
+        ui.label(RichText::new(title).font(medium(16.0)));
+        if !body.is_empty() {
+            ui.label(RichText::new(body).color(MUTED).size(14.0));
+        }
+        ui.add_space(8.0);
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), controls);
+        return;
     }
     ui.columns(2, |c| {
         c[0].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
