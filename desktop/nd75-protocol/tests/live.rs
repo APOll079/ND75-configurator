@@ -29,7 +29,14 @@ fn a_frame_reaches_the_fake_with_the_documented_steps() {
 #[test]
 fn frames_closer_than_the_minimum_gap_are_skipped() {
     let (mut d, st) = live_device();
+    let start = std::time::Instant::now();
     assert!(d.live_frame(&[(1, [1, 1, 1])]).unwrap());
+    // The gap runs from the start of a frame. Where the timer is coarse
+    // (Windows sleeps in steps of about 15 ms) one frame can outlast it, and
+    // then the next one is rightly sent.
+    if start.elapsed() >= nd75_protocol::live::MIN_GAP {
+        return;
+    }
     assert!(!d.live_frame(&[(1, [2, 2, 2])]).unwrap());
     assert_eq!(st.lock().unwrap().live_frames.len(), 1);
 }

@@ -42,7 +42,7 @@ impl Drop for GlobalKeys {
 
 /// Start capturing, or say why it can't.
 pub fn start() -> Result<GlobalKeys, String> {
-    let (tx, rx) = channel();
+    let (tx, rx) = channel::<KeyEvent>();
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]
     {
