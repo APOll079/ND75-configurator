@@ -270,8 +270,9 @@ pub(crate) fn row(ui: &mut Ui, title: &str, body: &str, controls: impl FnOnce(&m
         theme::rule(ui);
         ui.add_space(14.0);
     }
-    // Too narrow for side by side: controls go under the title.
-    if ui.available_width() < 700.0 {
+    // Too narrow for side by side (the widest control row is about 550 px,
+    // in the right half): controls go under the title.
+    if ui.available_width() < 1100.0 {
         ui.label(RichText::new(title).font(medium(16.0)));
         if !body.is_empty() {
             ui.label(RichText::new(body).color(MUTED).size(14.0));

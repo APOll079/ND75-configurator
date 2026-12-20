@@ -200,7 +200,9 @@ impl ProfilesPanel {
                     }
                 },
             );
-            ui.add_space(10.0);
+            if !self.auto.rules.is_empty() || !self.list.is_empty() {
+                ui.add_space(10.0);
+            }
             let mut remove = None;
             for (i, (c, p)) in self.auto.rules.iter().enumerate() {
                 ui.horizontal(|ui| {
