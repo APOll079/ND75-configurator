@@ -67,3 +67,16 @@ arguments and compare the PNGs / SHA-1s. `Emu` is importable for scripting
   GIF-style uploads and the final-chunk side effects (0xDEEE settings save)
   run but are unchecked.
 - `emu.py` was developed against V1.03 only; address constants are hardcoded.
+
+## Round 16 scripts
+
+- `radio_emu.py IMG [frames|edge|nobegin|wrap|full]`: drives the radio `7F`/`8x`
+  image upload through the real UART parser `0x4448` and prints replies and
+  ext-flash writes (docs/FIRMWARE_RADIO_IMAGE.md). Needs `emu.py` beside it.
+- `fonts.py IMG OUTDIR`: renders the five ASCII font tables to PNG.
+- `draw_events.py IMG`: runs the effect-screen and menu draw paths and lists
+  the draw-event ids they queue (MAP_2 Q4).
+
+Naming note: by the manual, `0x4001C000` is SPI0 (panel) and `0x40058000` is
+SPI1 (external flash). The text above and `emu.py` comments swap the names;
+the addresses are right.

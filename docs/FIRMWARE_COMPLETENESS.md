@@ -138,10 +138,10 @@ Without the LED_EXACT override, H is 110 functions, 30.0% of the code.
 | Macros (store, player) | 100% | H | |
 | Settings page `0x9000` | 100% | M-H | byte `0x10` of page `0x8000` resolved (4.6) |
 | Lighting engine, 21 modes | 100% | H (bit-exact) | FIRMWARE_LED_EXACT |
-| Per-key RGB `0x9C00` | 100% | H layout / M editor slots | |
+| Per-key RGB `0x9C00` | 100% | H | editor slots in FIRMWARE_RADIO_IMAGE 11.3 |
 | Second light (side strip) | 72% of functions / 64% of bytes | L | dead on ND75 (driver `sidelight=0`) |
-| Screen: UI state machine, draw events | 100% | M | draw-event gaps remain (5) |
-| Fonts | 95% | M | cited, not decoded per glyph |
+| Screen: UI state machine, draw events | 100% | M (gaps H) | gaps closed in FIRMWARE_RADIO_IMAGE 11.2 |
+| Fonts | 100% | H | glyph map in FIRMWARE_RADIO_IMAGE 11.1 |
 | Battery, gauge, charger | 100% | M-H gauge / L charger pins | CW2217-family (4.8) |
 | Radio UART protocol | 100% | H framing / M event meaning | 4.10 and 4.11 |
 | Flash layout, page loaders and savers | 100% | H | |
@@ -205,13 +205,12 @@ fonts are counted as unexplained at glyph level.
 | Non-row wake pins P0.10, P1.1, P1.2 | `0xDBA` | **needs the board**: armed for both edges; candidates are a module wake/IRQ line and VBUS detect | PCB trace or logic probe |
 | Meaning of the module events `5B 21/22/23/31/32/33/42/43` and the `5A` host-LED frame | `0x4818..0x49F6` | **needs the radio module firmware or a capture**: RAM effects are decoded (4.10), the module-side trigger is not | UART capture between module and MCU (P1.6/P1.7) during pairing, link loss and sleep |
 | Exact slice and ISR cycle time | `0x611C` | **needs a scope**: the emulator counts instructions and the manual gives no flash wait-state cycle figures | scope on a PWM pin |
-| Driver speed mapping and live-effect frames on the wire | driver | **needs capture**: static values known (round 13); timing of the stream is not | usbmon capture while the driver runs |
+| Live-effect frame timing on the wire | driver | **needs capture**: the speed mapping is settled (FIRMWARE_RADIO_IMAGE 11.5: slider 0..15, divider `15 - s`, no 1..5 mapping); the tick period of the stream is not | usbmon capture while the driver runs |
 | Key Response Time latencies | driver strings | the driver quotes wired latencies of 2-3 / 5-6 / 8-9 / 13-14 / 17-18 ms for levels 1-5. The firmware debounce counts 2/3/7/10/14 scan passes. At my pass estimate of 2.1-2.3 ms that gives about 4-32 ms, which does not match. The text is shared with other products (M87, Timeless82), so it may not describe the ND75 | measured key latency on hardware |
-| Font glyph map | `0x1552A..0x19F94` | **just not looked at**; the fonts are internal so exact rendering is possible by running the code | run the text draw routine in the emulator and dump the pixels |
 | Second-light orphan effects and tables | `0xE174..0xEF4A`, `0x151EE..0x1551A` | **not looked at, dead**: the ND75 has no side strip (`sidelight=0`) | not worth it |
-| Per-key editor slot offsets (MAP_2 Q7) | `0x9C00` editor path | **just not looked at** beyond the 144-slot layout | trace the editor key-to-slot table |
-| `S[1]` values `0x1E` / `0x1F` (MAP_2 Q12) | LED state | **just not looked at**; no writer found in the named code paths | `basewr.py` over all code for that byte |
-| Draw-event gaps `0x0F`, `0x1D..0x20`, `0x5D..0x60`, `0x63..0x68` (MAP_2 Q4) | UI draw switch | **just not looked at**; they hit the default case or no-op entries | emulate each event id in `ui_emu.py` and dump the panel calls |
+| Dongle forwarding of radio `7F` / `8x` | dongle | **needs the dongle firmware**: none in the updater or driver (FIRMWARE_RADIO_IMAGE 9) | the dongle's firmware |
+| Ext flash chip size and erase time | board | 16 MB inferred from `gif_maxframes = 141` (M-H); erase time decides whether the 500-read busy poll is enough | chip marking |
+| Size-18 font past `'9'`, 12 px Chinese blitter | `0x15F8E`, `0x12C16` | table misaligned past 26 glyphs; 12 px path reads the 16 px table (firmware bugs, L whether reachable) | trace callers of `0x12C16` |
 | Unnamed USB stubs | 2.1 list | **just not looked at**, low value | |
 | End block `0x3FFFC` = `55 55 AA AA` | image tail | **deliberately not pursued** (boot/option area) | not needed for the app |
 | nRF24 build option (MAP_2 Q9) | P3.5/P3.6 code | **not possible** from this image: the code is present but compiled out by config; the ND75 build uses the UART module | another build |
@@ -400,14 +399,17 @@ that range). No emulation is needed.
     and the ext address `[0x200000CC]` := `0x740000`.
   * It disables IRQ19, stops the PWM, LEDs and matrix, sets the menu cursor `[0x200001DB]` := 9 and UI state `0xE`.
 * **`8x`: image chunk** (handler `0x5ACC`).
-  * The index is `(cmd & 0xF) << 16 | chunk << 8 | len`.
+  * The index is `(cmd & 0xF) << 16 | chunk << 8 | len` (round 16: verified in the emulator and in the
+    driver; there is no length field).
   * 28 bytes go to `0x740000 + 28 x index` via `0x6F06`, which erases a 4 KB sector whenever the
     address is 4K-aligned.
   * It shows "LOADING" at index 1, then a percentage.
   * On the last chunk it saves (`0xDEEE`) and sets `[0xB0]` := 3. It then enters user pictures if the cursor is
-    9, otherwise it goes to UI state 1 plus the status screen. Then it runs `0x1368E` (timers back on) and `0x4380`.
+    9, otherwise it goes to UI state 1 plus the status screen. Then it runs `0x1368E` (timers back on). (Round 16: `0x4380`, the idle reload, runs at the start of every `8x`.)
 * **Driver side.** The driver's dongle image upload is `7F` with length 03 (VA `0x4237D0`). It is hidden for the
   ND75 because `menu_wireless screen=0`.
+* **Round 16:** full frame layout, replies, failure cases, the 24-bit wrap into the factory assets and example
+  frames are in [FIRMWARE_RADIO_IMAGE.md](FIRMWARE_RADIO_IMAGE.md).
 
 ### 4.12 Driver features not documented before (H, static strings and code)
 
