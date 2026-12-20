@@ -803,7 +803,17 @@ impl eframe::App for App {
                                         self.keymap.ui(ui, &self.layout, self.legends, &send)
                                     }
                                     Tab::Lighting => {
-                                        self.lighting.ui(ui, &self.layout, self.legends, &send);
+                                        let map = match &self.keymap.read {
+                                            keymap::ReadState::Ok(r) => Some(r.base.as_slice()),
+                                            _ => None,
+                                        };
+                                        self.lighting.ui(
+                                            ui,
+                                            &self.layout,
+                                            self.legends,
+                                            map,
+                                            &send,
+                                        );
                                         if radio {
                                             ui.add_space(12.0);
                                             self.wireless_music_ui(ui);

@@ -15,6 +15,7 @@ use nd75_protocol::rgb::{
     mode_directions, mode_uses_color, Color, RgbState, DEFAULT_RGB_STATE, LIGHTING_MODE_NAMES,
     MODE_PER_KEY,
 };
+use nd75_protocol::KeyBinding;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const STORAGE_KEY: &str = "lighting";
@@ -106,6 +107,11 @@ pub struct LightingTab {
     grad_end: [u8; 3],
     pub live: crate::live_ui::LiveUi,
     preview: FwPreview,
+    /// Read-only reader of the keyboard's own input reports; runs only while a
+    /// reactive mode is showing.
+    watcher: Option<nd75_protocol::input::Watcher>,
+    /// Board slots lit by the watcher on the last frame.
+    watched: HashSet<usize>,
 }
 
 impl LightingTab {
@@ -147,6 +153,8 @@ impl LightingTab {
             grad_end: [0, 120, 255],
             live: Default::default(),
             preview: FwPreview::new(),
+            watcher: None,
+            watched: HashSet::new(),
         }
     }
 
@@ -355,13 +363,20 @@ impl LightingTab {
         .to_string()
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, layout: &LayoutDef, legends: LegendSet, send: &dyn Fn(Cmd)) {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        layout: &LayoutDef,
+        legends: LegendSet,
+        keymap: Option<&[KeyBinding]>,
+        send: &dyn Fn(Cmd),
+    ) {
         if self.need_rgb {
             self.need_rgb = false;
             send(Cmd::ReadRgb);
         }
         let before = self.state;
-        self.ui_inner(ui, layout, legends, send);
+        self.ui_inner(ui, layout, legends, keymap, send);
         if self.state != before {
             self.mark_dirty();
         }
@@ -372,6 +387,7 @@ impl LightingTab {
         ui: &mut Ui,
         layout: &LayoutDef,
         legends: LegendSet,
+        keymap: Option<&[KeyBinding]>,
         send: &dyn Fn(Cmd),
     ) {
         if self.awaiting_write {
@@ -564,6 +580,8 @@ impl LightingTab {
             }
         }
         if per_key {
+            self.stop_watcher();
+            self.preview.release_all();
             self.board_input(ui, layout, clicked);
             if side.is_none() {
                 self.per_key_ui(ui, layout);
@@ -573,8 +591,9 @@ impl LightingTab {
                 self.preview.press(led, t);
             }
             if reactive {
-                self.real_keys(ui, layout, legends, t);
+                self.real_keys(ui, layout, legends, keymap, t);
             } else {
+                self.stop_watcher();
                 self.preview.release_all();
             }
             if side.is_none() {
@@ -595,10 +614,24 @@ impl LightingTab {
         }
     }
 
-    /// Key presses in this window light the matching board key. The two ISO
-    /// keys without a key event are known by what they type. Modifiers are
-    /// not reported per key, so they stay dark.
-    fn real_keys(&mut self, ui: &Ui, layout: &LayoutDef, legends: LegendSet, now: f64) {
+    /// Key presses light the matching board key. The keyboard's own reports
+    /// (read-only) cover every key, also Caps Lock, Win, left and right
+    /// modifiers, and work without focus; their layout is not confirmed on
+    /// hardware, so key events in this window stay as the fallback. The two ISO
+    /// keys without a key event are known by what they type.
+    fn real_keys(
+        &mut self,
+        ui: &Ui,
+        layout: &LayoutDef,
+        legends: LegendSet,
+        keymap: Option<&[KeyBinding]>,
+        now: f64,
+    ) {
+        if self.poll_watcher(layout, keymap) {
+            // Reports are exact; only the typed-character keys need the window.
+            self.text_keys(ui, layout, legends, now);
+            return;
+        }
         if ui.ctx().wants_keyboard_input() {
             self.preview.release_all();
             return;
@@ -615,29 +648,81 @@ impl LightingTab {
                     let Some(u) = crate::key_tester::usage_of(physical_key.unwrap_or(key)) else {
                         continue;
                     };
-                    for led in crate::key_tester::slots_for(layout, None, u)
+                    for led in crate::key_tester::slots_for(layout, keymap, u)
                         .into_iter()
                         .filter_map(led_slot)
                     {
                         self.preview.key(led, pressed);
                     }
                 }
-                egui::Event::Text(t) => {
-                    for c in t.chars() {
-                        if let Some(u @ (0x32 | 0x64)) =
-                            nd75_data::typing::usage_of_char(c, legends)
+                egui::Event::WindowFocused(false) => self.preview.release_all(),
+                _ => {}
+            }
+        }
+        self.text_keys(ui, layout, legends, now);
+    }
+
+    /// Keys known by the character they type (ISO `<` and `#`), as a flash.
+    fn text_keys(&mut self, ui: &Ui, layout: &LayoutDef, legends: LegendSet, now: f64) {
+        if ui.ctx().wants_keyboard_input() {
+            return;
+        }
+        for e in ui.input(|i| i.events.clone()) {
+            if let egui::Event::Text(t) = e {
+                for c in t.chars() {
+                    if let Some(u @ (0x32 | 0x64)) = nd75_data::typing::usage_of_char(c, legends) {
+                        for led in crate::key_tester::slots_for(layout, None, u)
+                            .into_iter()
+                            .filter_map(led_slot)
                         {
-                            for led in crate::key_tester::slots_for(layout, None, u)
-                                .into_iter()
-                                .filter_map(led_slot)
-                            {
-                                self.preview.press(led, now);
-                            }
+                            self.preview.press(led, now);
                         }
                     }
                 }
-                egui::Event::WindowFocused(false) => self.preview.release_all(),
-                _ => {}
+            }
+        }
+    }
+
+    /// Start the reader if needed and apply its report to the board. Returns
+    /// true while reports are arriving.
+    fn poll_watcher(&mut self, layout: &LayoutDef, keymap: Option<&[KeyBinding]>) -> bool {
+        if fake_mode() {
+            return false;
+        }
+        // The thread ends when idle or on failure; a failed one is not retried.
+        if self.watcher.as_ref().is_some_and(|w| w.done()) {
+            if self.watcher.as_ref().is_some_and(|w| w.failed()) {
+                return false;
+            }
+            self.watcher = None;
+        }
+        let w = self
+            .watcher
+            .get_or_insert_with(nd75_protocol::input::Watcher::start);
+        if !w.reporting() {
+            return false;
+        }
+        let now = lit_slots(layout, keymap, &w.held());
+        for s in self.watched.difference(&now) {
+            if let Some(led) = led_slot(*s) {
+                self.preview.key(led, false);
+            }
+        }
+        for s in &now {
+            if let Some(led) = led_slot(*s) {
+                self.preview.key(led, true);
+            }
+        }
+        self.watched = now;
+        true
+    }
+
+    /// Stop reading the keyboard and let go of the keys it held.
+    fn stop_watcher(&mut self) {
+        self.watcher = None;
+        for s in std::mem::take(&mut self.watched) {
+            if let Some(led) = led_slot(s) {
+                self.preview.key(led, false);
             }
         }
     }
@@ -1394,6 +1479,23 @@ pub(crate) fn steps(ui: &mut Ui, id: &str, value: &mut u8) -> bool {
 /// Page margins (left, right) free for control panels beside the board, as
 /// rectangles starting at the board's top. `None` unless both margins are
 /// wide enough.
+/// Keymap slots whose current binding sends one of the held usages. The
+/// keyboard reports the usage a key sends, so a remap is undone by looking
+/// the usage up in the keymap read from the board (default keymap until read).
+fn lit_slots(
+    layout: &LayoutDef,
+    keymap: Option<&[KeyBinding]>,
+    held: &std::collections::BTreeSet<u8>,
+) -> HashSet<usize> {
+    held.iter()
+        .flat_map(|u| crate::key_tester::slots_for(layout, keymap, *u))
+        .collect()
+}
+
+fn fake_mode() -> bool {
+    std::env::var_os("ND75_FAKE").is_some_and(|v| v != "0")
+}
+
 fn side_room(ui: &Ui) -> Option<(egui::Rect, egui::Rect)> {
     const MIN_PANEL: f32 = 290.0;
     const GAP: f32 = 16.0;
@@ -1417,6 +1519,24 @@ fn side_room(ui: &Ui) -> Option<(egui::Rect, egui::Rect)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_usages_light_the_slot_that_sends_them() {
+        let l = nd75_data::layout::layout(nd75_data::layout::Variant::Iso);
+        let held: std::collections::BTreeSet<u8> = [0xe1, 0xe5, 0x39].into();
+        let lit = lit_slots(&l, None, &held);
+        assert_eq!(lit.len(), 3);
+        let q = l
+            .keys
+            .iter()
+            .find(|k| k.default_base == KeyBinding::key(0x14))
+            .unwrap()
+            .slot;
+        let mut map = vec![KeyBinding::default(); 144];
+        map[q] = KeyBinding::key(0x04);
+        let a: std::collections::BTreeSet<u8> = [0x04].into();
+        assert!(lit_slots(&l, Some(&map), &a).contains(&q));
+    }
 
     #[test]
     fn settings_and_favourites_round_trip() {
