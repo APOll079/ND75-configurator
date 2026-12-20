@@ -921,3 +921,93 @@ page 0xFFFF collection), not on 3 or 4. The app does not use them: a header
 "Asleep" indicator was built and removed again (it is hardly ever visible,
 since waking the keyboard to reach the window clears it). Bluetooth
 configuration does not work with the current Windows driver.
+
+## Round 12: idle timer and sleep (static; V1.03 image, nothing sent)
+
+Question: over 2.4G the keyboard sleeps after its sleep setting and then the PC
+cannot write to it. Can the app keep it awake while it writes, or know it must
+wake it? Source: the V1.03 image (updater offset 0x1baa4c, word sum 0x25FD,
+re-extracted and re-disassembled; byte-identical to the image used in earlier
+rounds). Addresses are firmware offsets. Confidence tags H / M / L as before.
+
+### Verdicts
+
+| # | Question | Verdict | Conf. |
+|---|---|---|---|
+| 1 | Is there one idle counter, and what are its units and thresholds? | Yes: word `0x20000100`, one unit = 100 ms. Setting `[6]` = 0 off, 1 -> 600 (60 s), 2 -> 3000 (5 min, also the forced value for anything >= 4), 3 -> 18000 (30 min). | H for the code and the 100 ms tick; M for "48 MHz" (see below), but the owner's capture fits it exactly |
+| 2 | Does a radio frame reset the counter? | **Yes, every radio command except `0x20` (battery read) and `0x0B` (music bars).** That includes the harmless read `0x02` and all the write commands. Replies/echo do not matter; a frame with a bad sum also resets it. | H |
+| 3 | Do key presses reset it? | Yes: every debounced key change (press and release) calls the reload; while a key or modifier is held the countdown is paused. | H |
+| 4 | Do the link events `05 A6 FF 01` / `FE 02` reset it? | No. They are outputs of the timer, not inputs. `FE 02` = counter reached 2 (0.2 s before sleep), `FF 01` = sent right after waking. (The module's own events `5B 32`, `5B 33` reload it; `5B 22` sets it to 100 = 10 s; `5B 31` pauses it, see below.) | H code, M meaning of the module events |
+| 5 | Can a frame sent while the MCU is in deep sleep wake it? | By design anything that raises an enabled interrupt wakes it (the UART interrupt stays enabled), but the first frame is almost certainly lost or garbled, and whether the radio module even forwards a frame while the MCU sleeps is not in this image. Treat a frame to a sleeping keyboard as lost; only a key press is a sure wake. | M that the UART IRQ can wake it, M-L that the frame survives (verdict: lost); the hardware test below settles it |
+| 6 | USB mode, plugged in: does it sleep? | In USB mode (mode byte 0) the sleep setting is not used at all. The keyboard sleeps only when the USB bus is suspended (host asleep / port suspended) and at least ~28 s after the last wake. A host that is awake and polling never sleeps it. | H for the code path, M for the meaning of the bit tested (bus suspend) |
+| 7 | 2.4G with the cable also plugged in (charging)? | No code in the idle routine looks at USB power; the mode byte only changes by Fn chords. So it should still use the 2.4G timer and still sleep. Not tested. | M |
+
+### Evidence
+
+**Time base (H code, M clock).**
+
+* SysTick reload is 23999 (`0x6fa4`, enabled with CSR = 7 at `0x6f58`). The ISR (`0x6f68`, vector 15 = `0x6f69`) calls `0x900`, which counts the byte `0x20000000+0` to 4 and then sets flag `+2`; the main loop (`0x42a..0x53e`) counts flag `+2` into byte `+6` and at 0x32 (50) sets flag `+5`. So flag `+5` = 4 x 50 = 200 SysTicks.
+* The idle routine `0x194` (and the USB variant `0x2e4`) run once per flag `+5` and clear it. At 48 MHz one SysTick is 0.5 ms, so one idle tick is **100 ms**. The core clock after `SystemInit` (`0x14052`: PLL, then CLKCFG = PLL) is not read out of the PLL register, but 48 MHz is supported by two other facts: the UART divisor `0x1a` = 26 written at `0x13b9a` gives 48 MHz / (16 x 26) = 115 385 baud, and `0x13fa8` compares against 12/16/24/48 MHz constants.
+* **Owner's capture (2026-12-20, Round 10 table):** `05 a6 fe 02` at 59.8 s and `05 a6 ff 01` at 62.1 s after the listen started. That is 600 ticks - 2 ticks = 59.8 s after the last key press (pressing Enter on the same keyboard to start `probe_dongle` is the reset), i.e. the 1-minute preset, 100 ms per tick, and `FF 01` at the next key press. This is the best confirmation of the whole timer (H for the numbers, given the owner's setting was 1).
+
+**The counter (H).**
+
+* Reload routine `0x4380`: reads setting `[6]` (`0x200000ee`): 0 -> counter untouched (and the countdown never runs, because `0x1d6`/`0x84a` skip when `0xee` is 0); 1 -> `0x258` = 600; 3 -> `0x4650` = 18000; anything else -> `0xBB8` = 3000 and the byte is rewritten to 2. After that, at `0x4398`: **if the link flag `0x200000eb` is 0 the counter is set to `0x64` = 100 (10 s)** regardless of the preset. (So an unlinked 2.4G keyboard sleeps 10 s after the last activity.)
+* Countdown in `0x194..0x234` (modes 1 and 2): per 100 ms tick, it decrements `0x20000100` only if all of these hold: `0x200000e0` == 0, `0x200000ee` != 0, boot report byte 0 (modifiers) and byte 2 (first key slot) at `0x20000099` / `0x2000009b` are both 0. When the counter hits 5 in mode 1 (Bluetooth) it sets `0x200000e9` / `0x200000fd` = 0x55 (BT-specific, not decoded); **when it hits 2 in mode 2 with link flag `0xeb` set it queues `05 A6 FE 02`** (`0x20e..0x224`); at 0 (or when the "sleep now" flag `0x2000010e` is non-zero, set by something outside this analysis) it runs the sleep sequence at `0x234`.
+* `0x200000e0` is set to 1 by `0x43f8` (called for module event `5B 31`) and cleared for `5B 32`. While it is 1 the idle countdown is paused. Meaning of `5B 31` is not known (searching / re-pairing?); L.
+* Other writes to the counter: only `0x4380` and module event `5B 22` (`0x4906`: counter = 100). Only two literal references to `0x20000100` exist (`0x1c6`, `0x836`).
+
+**Who calls the reload `0x4380` (H):**
+
+| Call site | What it is |
+|---|---|
+| `0x3190` | start of the key-event handler `0x318e`, called from the debounced matrix scan (`0x36e6`) for **every changed key**, press and release |
+| `0x49f2` | after the radio-frame handler `0x5644` returned (see below) |
+| `0x586a`, `0x5acc` | inside `0x5644` for two of the write commands (redundant with `0x49f2`) |
+| `0x3cc8` | after a USB settings page write |
+| `0x493a`, `0x494c` | module events `5B 32` (link up) and `5B 33` (link lost): `0x4380` runs after the link flag is set / cleared, so a link loss turns the counter to 100 |
+| `0x2bc`, `0x8f2` | the wake path (after `wfi`) |
+| `0xb104`, `0xb75a` | boot / re-init |
+| `0x1192e`, `0x11a7c`, `0x11a9c`, `0x11bc2` | the on-screen menu (screen activity) |
+
+**Radio frames (H).** The 34-byte module frame (`0x81`, command, len, chunk, 28 data, sum) is dispatched in the receive state machine at `0x4966..0x49f6` when the state byte `0x2000025b` is `0x22`:
+
+* `0x49d2`: only if the mode byte `0x200000de` is 2 (2.4G) does it call `0x5644`; in any other mode the frame is dropped.
+* `0x49e6..0x49f2`: after the handler returns it loads the command byte of the received frame (`0x20001499`) and **returns without reloading only if it is `0x20` or `0x0B`**; every other value, including `0x02`, unknown commands and frames the handler rejected for a bad sum, falls through to `bl 0x4380`. So `0x02` (28 bytes of the info page, no side effect) is a free keep-alive; the battery read the Windows driver polls does **not** keep the keyboard awake, and neither does the 30 ms music stream (`0x0B`).
+* The reload happens after the handler, so a long write cannot be cut off by its own timer unless the gap between two frames exceeds the whole timeout (at least 60 s, or 10 s while unlinked).
+
+**Sleep entry (`0x234..0x29e`, duplicated at `0x87a..0x8da`) (M, peripheral names inferred from addresses only).**
+SysTick off (`CSR = 0`), NVIC IRQ19 disabled (`0x98c`), peripheral clock bits 5-8 and 10 of `0x4005e000` cleared (`0x13782`), matrix/LED ports reconfigured (`0x60c0`, `0x386c`, `0x39b0`, `0x7c66`), USB off and the core switched back to the 12 MHz internal oscillator with the PLL disabled (`0x1096`), GPIO edge interrupts armed on three ports (`0xdba`: IRQ31, IRQ30 and IRQ28, pin masks `0xC0400`, `0x8C006`, bit 19) and `[0x40032040] = 2` (probably the PMU sleep request, L), then `wfi`. The UART clock bit (bit 18 of `0x4005e000`) is not cleared and the UART interrupt (IRQ8, enabled once at `0x13bb6`, never disabled in the image; only IRQ19, 25, 6 and the three GPIO IRQs are ever touched) stays enabled. No UART frame is sent to the radio module on the way into sleep except the `AB` link report (`FE 02`); there is no "module sleep" frame in the Round 11 table, so the module stays powered and linked (M-H).
+
+**Wake path (`0x29e..0x2e0`).** There is no check of what woke the CPU: after `wfi` it clears `0x40032040`, restores clocks (`0xeec`), ports (`0x393c`), SysTick (`0x6f58`), runs `0x4380`, and sets `0x2000010a` = 0x118 (a post-wake timer, purpose not traced). In mode 2 with link flag `0xeb` set it then queues `05 A6 FF 01` (`0x2d0..0x2e0`). So any enabled interrupt, key (GPIO) or UART, does a full wake.
+
+**Why the first frame is lost (M-L).** In sleep the core runs from the 12 MHz oscillator, but the UART divisor stays at 26, so a 115 200 baud byte is sampled at about 28.8 kbaud: the first characters of a frame arrive as garbage or framing errors (the UART IER `0x317` has the receive-line-status interrupt on, so that may still raise IRQ8 and wake the CPU), and the PLL needs time to lock again (`0x14052` busy-waits for it) while the rest of the 34 bytes arrive. The receive state machine then holds a partial frame until its own time-out. A second frame some hundreds of milliseconds later should land on a fully awake MCU. None of this can be proven without hardware; what the radio module does with a frame while it knows the MCU is asleep is outside this image.
+
+**USB mode (H code).** The main loop (`0x7f0..0x802`) calls `0x194` when `0x200000de` != 0 and `0x2e4` when it is 0. `0x2e4` never reads the sleep setting: it counts `0x20000108` down from 280 (28 s, reloaded by wake) or 100 (`0x116ce`), and sleeps only if `0x200012e8` bit 1 is set (set at `0x1326` by the USB interrupt handler `0xf06` on the third status bit, i.e. very likely bus suspend) or `0x200000ac` is non-zero (not resolved, L) while that counter is 0. A host that keeps the bus awake keeps the keyboard awake; a Linux/Hyprland host does not suspend an HID device by default (autosuspend off for HID), so in practice USB mode never sleeps.
+
+### Plan for the app
+
+1. **Keep-alive while a session runs.** While any 2.4G write session, live-lighting or music stream is active, send one `0x02` info read every 15 s (and one at the start of the session). It is one 32-byte frame, has no side effect, and by `0x49e6` resets the idle counter at every preset (the shortest is 60 s). Do not use the `0x20` battery read for this and do not count the `0x0B` stream: neither resets the counter, so music mode without keep-alive stops after 1/5/30 minutes. Stop sending it when the session ends so the keyboard can still sleep.
+2. **Detect "asleep" instead of guessing.** The app already can read interface 2 (`probe_dongle -- listen`); `05 a6 fe 02` = going to sleep, `05 a6 ff 01` = awake. Use them only as a hint (they are only sent when the link flag is set and only in 2.4G). Do not use them to block writes: a missed event must not lock the UI.
+3. **Probe before a session.** Send `0x02` first. If the echo-style reply (`02 ...` with `36 b5 a7 2b`) comes back within about 300 ms the keyboard is awake and linked: go on. If not, retry 2 or 3 times at about 0.5 s; if there is still no reply show one sentence ("The keyboard seems to be asleep. Press any key and try again.") and wait for `FF 01` or a successful `02`, then continue. Do not report an error from the first frame alone, since it is expected to be lost on a sleeping keyboard.
+4. **No synthetic wake.** There is no radio command that wakes it for sure; a key press is the only certain wake. Do not try to wake it by sending writes.
+5. **Settings UI.** Setting `[6]` presets are now known to be 60 s / 5 min / 30 min (the capture matches the 1 min preset), so the labels can say minutes. Document that "Off" (0) means the 2.4G keyboard never idle-sleeps (it only dims/sleeps by other means) and note that an unlinked keyboard sleeps after 10 s regardless of the setting.
+6. **USB:** nothing to do, there is no idle timer there.
+
+### Read-only hardware test (nothing is written except what the tool already sends)
+
+Uses `desktop/nd75-protocol/examples/probe_dongle.rs` unchanged. `send IFACE` sends exactly two read frames, `0x02` then `0x20`; `listen SECONDS` only reads (interface 2 for the link events, run it as a user that may open `/dev/hidraw` of the dongle). Keyboard on 2.4G, sleep preset 1 (1 min) so a run is short. Open two terminals; use for `send` an interface that `listen` is not using (`listen` printed which interfaces it opened) so replies are not stolen.
+
+* **T1, baseline (already done by the owner):** press a key, start `listen 150` right away, touch nothing. Expect `fe 02` at about 59.8 s. Repeat once and note the time; this confirms 100 ms per tick and the preset.
+* **T2, does a read keep it awake?** Press a key, start `listen 150`. In the second terminal run `send IFACE` at 20 s, 40 s, 60 s, 80 s, 100 s (each run sends `02` and `20`). Prediction: no `fe 02` for the whole 150 s; the first `fe 02` appears about 60 s after the last `send`. If `fe 02` still appears at about 60 s from the start, the radio frame does not reset the counter and the static result is wrong.
+* **T3, wake or lost?** Press a key, start `listen 150`, wait for `fe 02`, then do not touch the keyboard for 10 s. Run `send IFACE` once and note (a) whether `send` prints a reply, (b) whether `ff 01` appears on `listen`, (c) the time. Run `send IFACE` again 1 s later. Readings: no reply to the first and no `ff 01` = lost, the module does not wake the MCU (and a key press afterwards still gives `ff 01`); `ff 01` but no reply to the first, reply to the second = wakes but the first frame is lost (the plan above handles it); reply to the first = it is processed (then step 3 of the plan is only a safety net). Finish by pressing a key and noting `ff 01`.
+* **T4, which command keeps it awake?** Needs a tiny change that is not made here: a probe mode that sends only `0x02`, or only `0x20`, (a command filter on `send`). Then repeat T2 with only `0x20` (prediction: `fe 02` at about 60 s after the last `send`, i.e. the battery read does not help) and with only `0x02` (prediction: stays awake). T2 with the unchanged tool already proves the combination; T4 only separates the two.
+* **T5, cable plugged in while on 2.4G:** with the USB cable attached and the keyboard still on 2.4G, run `listen 150` after a key press and see whether `fe 02` still comes at about 60 s. Prediction: yes (M).
+
+### Not settled
+
+* The pin mapping of the three GPIO wake ports (is the radio module's UART RX or a module-wake line one of them?). It would need the board netlist; the image only shows pin masks.
+* What the module does with an air frame while the MCU is asleep (module firmware is not in the image or the updater).
+* The exact meaning of module event `5B 31`/`5B 22`, the flags `0x200000ac`, `0x2000010e` and `0x2000010a`, and `[0x40032040]`.
+* Whether the PLL really gives 48 MHz (supported by the baud divisor and the owner's 59.8 s timing, not read out of a register).
+* Bluetooth: the counter hits 5 sets `0x200000e9`/`0x200000fd`; the BT sleep behaviour was not traced.
