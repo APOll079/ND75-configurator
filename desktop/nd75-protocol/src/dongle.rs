@@ -171,13 +171,26 @@ impl Dongle {
     pub fn write_perkey(&mut self, page: &crate::keymap::Layer9) -> Result<()> {
         for (i, f) in perkey_frames(page).iter().enumerate() {
             self.dev.write(f).map_err(|e| Error::Io(e.to_string()))?;
+            // The keyboard erases the page while frame 0 is handled, so give
+            // it much longer than the others.
+            let tries = if i == 0 { 150 } else { 20 };
             let mut acked = false;
-            for _ in 0..20 {
+            let mut seen: Vec<String> = Vec::new();
+            for _ in 0..tries {
                 let mut buf = [0u8; 64];
                 match self.dev.read_timeout(&mut buf, 10) {
                     Ok(n) if n >= 32 && buf[..3] == f[1..4] => {
                         acked = true;
                         break;
+                    }
+                    Ok(n) if n > 0 => {
+                        let h: String = buf[..6.min(n)]
+                            .iter()
+                            .map(|b| format!("{b:02x} "))
+                            .collect();
+                        if seen.len() < 3 && !seen.contains(&h) {
+                            seen.push(h);
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => return Err(Error::Io(e.to_string())),
@@ -185,8 +198,13 @@ impl Dongle {
                 std::thread::sleep(Duration::from_millis(10));
             }
             if !acked {
+                let got = if seen.is_empty() {
+                    "no reply at all".to_string()
+                } else {
+                    format!("other replies: {}", seen.join("| ").trim_end())
+                };
                 return Err(Error::Unexpected(format!(
-                    "the keyboard did not acknowledge per-key chunk {i} of {PERKEY_FRAMES}"
+                    "the keyboard did not acknowledge per-key chunk {i} of {PERKEY_FRAMES} ({got})"
                 )));
             }
             std::thread::sleep(Duration::from_millis(2));
