@@ -544,6 +544,11 @@ impl LightingTab {
             if let Some(led) = clicked.filter(|_| reactive).and_then(led_slot) {
                 self.preview.press(led, t);
             }
+            if reactive {
+                self.real_keys(ui, layout, legends, t);
+            } else {
+                self.preview.release_all();
+            }
             self.effects_ui(ui);
         }
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -557,6 +562,53 @@ impl LightingTab {
         if !self.wireless {
             ui.add_space(12.0);
             self.live.ui(ui, layout);
+        }
+    }
+
+    /// Key presses in this window light the matching board key. The two ISO
+    /// keys without a key event are known by what they type. Modifiers are
+    /// not reported per key, so they stay dark.
+    fn real_keys(&mut self, ui: &Ui, layout: &LayoutDef, legends: LegendSet, now: f64) {
+        if ui.ctx().wants_keyboard_input() {
+            self.preview.release_all();
+            return;
+        }
+        for e in ui.input(|i| i.events.clone()) {
+            match e {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    repeat: false,
+                    ..
+                } => {
+                    let Some(u) = crate::key_tester::usage_of(physical_key.unwrap_or(key)) else {
+                        continue;
+                    };
+                    for led in crate::key_tester::slots_for(layout, None, u)
+                        .into_iter()
+                        .filter_map(led_slot)
+                    {
+                        self.preview.key(led, pressed);
+                    }
+                }
+                egui::Event::Text(t) => {
+                    for c in t.chars() {
+                        if let Some(u @ (0x32 | 0x64)) =
+                            nd75_data::typing::usage_of_char(c, legends)
+                        {
+                            for led in crate::key_tester::slots_for(layout, None, u)
+                                .into_iter()
+                                .filter_map(led_slot)
+                            {
+                                self.preview.press(led, now);
+                            }
+                        }
+                    }
+                }
+                egui::Event::WindowFocused(false) => self.preview.release_all(),
+                _ => {}
+            }
         }
     }
 

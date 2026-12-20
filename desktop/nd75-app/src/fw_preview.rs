@@ -36,6 +36,8 @@ pub struct FwPreview {
     owed: f64,
     /// A click being held: the key's matrix index and when to let go.
     held: Option<(usize, f64)>,
+    /// Keys held on the real keyboard: matrix indexes.
+    down: Vec<usize>,
     /// LED number to its place in `LED_LIST`.
     place: [Option<usize>; 128],
 }
@@ -58,6 +60,7 @@ impl FwPreview {
             last: None,
             owed: 0.0,
             held: None,
+            down: Vec::new(),
             place,
         }
     }
@@ -107,6 +110,29 @@ impl FwPreview {
         }
         self.engine.key(kidx, true);
         self.held = Some((kidx, now + PRESS));
+    }
+
+    /// A real key going down or up, at per-key page slot `page_slot`.
+    pub fn key(&mut self, page_slot: usize, down: bool) {
+        let Some(kidx) = self.led_of(page_slot).and_then(Engine::led_to_kidx) else {
+            return;
+        };
+        if down == self.down.contains(&kidx) {
+            return;
+        }
+        if down {
+            self.down.push(kidx);
+        } else {
+            self.down.retain(|k| *k != kidx);
+        }
+        self.engine.key(kidx, down);
+    }
+
+    /// Let go of every real key (focus lost).
+    pub fn release_all(&mut self) {
+        for kidx in std::mem::take(&mut self.down) {
+            self.engine.key(kidx, false);
+        }
     }
 
     fn led_of(&self, page_slot: usize) -> Option<usize> {
@@ -200,6 +226,25 @@ mod tests {
         assert!(p.glow(slot).unwrap().1 > quiet);
         run(&mut p, &s, t, 0.6);
         assert!(p.held.is_none());
+    }
+
+    #[test]
+    fn a_real_key_lights_while_down_and_not_twice() {
+        let mut p = FwPreview::new();
+        let s = state(1);
+        let t = run(&mut p, &s, 0.0, 1.0);
+        let slot = (0..144)
+            .find(|&i| p.led_of(i).and_then(Engine::led_to_kidx).is_some())
+            .unwrap();
+        let quiet = p.glow(slot).unwrap().1;
+        p.key(slot, true);
+        p.key(slot, true);
+        assert_eq!(p.down.len(), 1);
+        assert!(p.glow(slot).unwrap().1 > quiet);
+        run(&mut p, &s, t, 0.6);
+        assert_eq!(p.down.len(), 1);
+        p.release_all();
+        assert!(p.down.is_empty());
     }
 
     #[test]
