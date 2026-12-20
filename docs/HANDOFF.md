@@ -160,7 +160,8 @@ desktop/
                              "control-room/nd75-keymap-backup")
     lighting.rs              Lighting tab (remembered settings, favourites,
                              Per key mode: select/colour/clear/write)
-    light_preview.rs         per-key colours for the animated effect preview
+    fw_preview.rs            Lighting-tab preview: runs the firmware engine (nd75-protocol fwlight)
+    light_preview.rs         key positions and colour helpers for the live effects
     colour_picker.rs         shared SV square + hue bar + hex picker
     macros.rs                Macros tab (record, edit, run mode, write, read
                              macros back from the keyboard)
