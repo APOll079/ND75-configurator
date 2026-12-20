@@ -1107,3 +1107,28 @@ Notes and limits:
   brightness (an assumption: strength = value / 253 over the key). Untested on the owner's screen.
 * The vector harness sets a colour index after the state packet and re-runs the mode init; the
   app always sends colour index 0xFF, so the index paths are only reachable on the keyboard itself.
+
+## Round 15: corrections from the SN32F290 manual
+
+Details and page numbers: `SN32F290_MANUAL_CHECK.md`. Coverage numbers and what is still open:
+`FIRMWARE_COMPLETENESS.md`. These override older lines in this file and in the maps.
+
+* `0x40042000` is the pin-mux block (PFPA), not a timer. All five timers run at 0.5 us per tick;
+  the scan timer counts 256 ticks (128 us), about 150 us with interrupt cost, so the matrix
+  refreshes at roughly 300-340 Hz (M, from an emulator cycle model; a scope would settle it).
+* PWM duty is value/256, linear, no gamma in hardware. 253 is 98.8 % on.
+* Sleep: before WFI the core runs from the ~32 kHz internal low-speed oscillator divided by 4
+  (IHRC and PLL off), not from 12 MHz. Deep sleep wakes only on GPIO, RTC, LCD, CT16B5 and
+  reset; the UART cannot wake it. The first radio frame is lost because the core runs at about
+  8 kHz for 15-20 ms after waking, not because of a baud mismatch. USB suspend uses plain Sleep
+  mode, which any interrupt wakes. The keep-alive design stands.
+* IRQ0 is the 5 V noise detector (not a wake pin); IRQ6 is the SPI0 DMA interrupt (not the UART);
+  `0x40062000` is the flash wait-state register; `0x4005C048` is the USB EP1 buffer offset;
+  the nRF24-style pins are P3.5/P3.6 (also the SWD pins), not P4.
+* Radio UART: 48 MHz / (16 x 26) = 115 385 baud (+0.16 %), on P1.6/P1.7.
+* Chip is very likely the SN32F299 in the 80-pin package (pins P0.18, P0.19, P1.19, P3.19 are
+  used and exist only there).
+* Slide-show timer unit is 2 ms. Screen states never time out by themselves (emulated 300 s).
+* Fn-swap tables are at `0x1477C`, `0x147C2`, `0x14808`, `0x1483E` (70 bytes each).
+* Driver opcode `0x2B` was a false positive. The ND75 has no picture pack in the updater or the
+  driver: the pictures live only on the keyboard's external flash chip.
