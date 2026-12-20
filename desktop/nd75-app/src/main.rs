@@ -769,6 +769,13 @@ impl eframe::App for App {
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                     )
                     .show(ui, |ui| {
+                        let outer = ui.max_rect();
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                egui::Id::new(keyboard::PAGE_OUTER),
+                                (outer.left(), outer.right()),
+                            )
+                        });
                         // Centre the page column when the window is wider.
                         let pad = ((ui.available_width() - 1180.0) / 2.0).max(0.0);
                         ui.horizontal_top(|ui| {

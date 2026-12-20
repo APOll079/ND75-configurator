@@ -520,8 +520,9 @@ impl LightingTab {
             }));
         let reactive = !per_key && !off && fw_preview::reacts_to_keys(s.mode);
         let empty = HashMap::new();
-        // On a wide window the effect list sits beside the board.
-        let wide = !per_key && ui.available_width() >= 1100.0;
+        // On a very wide window the controls sit in the empty margins
+        // beside the board, so the board keeps its size and place.
+        let side = if per_key { None } else { side_room(ui) };
         let selection = self.selection.clone();
         let board = |ui: &mut Ui| {
             Keyboard {
@@ -545,32 +546,16 @@ impl LightingTab {
                 },
             )
         };
-        let clicked = if wide {
-            let total = ui.available_width();
-            let gap = 16.0;
-            let bw = (total * 0.56).floor();
+        let clicked = board(ui);
+        if let Some((left, right)) = side {
             let top = egui::Layout::top_down(egui::Align::Min);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                let clicked = ui
-                    .allocate_ui_with_layout(egui::vec2(bw, 0.0), top, |ui| {
-                        let clicked = board(ui);
-                        ui.add_space(12.0);
-                        self.colour_panel(ui);
-                        clicked
-                    })
-                    .inner;
-                ui.allocate_ui_with_layout(egui::vec2(total - bw - gap, 0.0), top, |ui| {
-                    self.effects_panel(ui, 3);
-                    ui.add_space(12.0);
-                    self.sliders_panel(ui);
-                });
-                clicked
-            })
-            .inner
-        } else {
-            board(ui)
-        };
+            let mut l = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(top));
+            self.effects_panel(&mut l, 2);
+            let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(top));
+            self.colour_panel(&mut r);
+            r.add_space(12.0);
+            self.sliders_panel(&mut r);
+        }
         if per_key {
             self.board_input(ui, layout, clicked);
             self.per_key_ui(ui, layout);
@@ -583,7 +568,7 @@ impl LightingTab {
             } else {
                 self.preview.release_all();
             }
-            if !wide {
+            if side.is_none() {
                 self.effects_ui(ui);
             }
         }
@@ -1099,6 +1084,13 @@ impl LightingTab {
     }
 
     pub(crate) fn favourites_ui(&mut self, ui: &mut Ui) {
+        // Only as wide as its contents need, not the whole page.
+        let w = ui.available_width().min(420.0);
+        let top = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(egui::vec2(w, 0.0), top, |ui| self.favourites_panel(ui));
+    }
+
+    fn favourites_panel(&mut self, ui: &mut Ui) {
         theme::panel(ui, |ui| {
             theme::heading(ui, "Favourites");
             ui.add_space(6.0);
@@ -1364,6 +1356,29 @@ pub(crate) fn steps(ui: &mut Ui, id: &str, value: &mut u8) -> bool {
     let refs: Vec<(u8, &str)> = opts.iter().map(|(v, t)| (*v, t.as_str())).collect();
     ui.push_id(id, |ui| theme::segmented(ui, "", value, &refs))
         .inner
+}
+
+/// Page margins (left, right) free for control panels beside the board, as
+/// rectangles starting at the board's top. `None` unless both margins are
+/// wide enough.
+fn side_room(ui: &Ui) -> Option<(egui::Rect, egui::Rect)> {
+    const MIN_PANEL: f32 = 290.0;
+    const GAP: f32 = 16.0;
+    const EDGE: f32 = 14.0;
+    let (outer_l, outer_r) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(f32, f32)>(egui::Id::new(crate::keyboard::PAGE_OUTER)))?;
+    let col = ui.max_rect();
+    let room = (col.left() - outer_l).min(outer_r - col.right()) - GAP - EDGE;
+    if room < MIN_PANEL {
+        return None;
+    }
+    let w = room.min(360.0);
+    let top = ui.cursor().top() + 8.0;
+    let size = egui::vec2(w, 4000.0);
+    let left = egui::Rect::from_min_size(egui::pos2(col.left() - GAP - w, top), size);
+    let right = egui::Rect::from_min_size(egui::pos2(col.right() + GAP, top), size);
+    Some((left, right))
 }
 
 #[cfg(test)]
