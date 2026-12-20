@@ -211,6 +211,15 @@ impl Nd75Device {
         Ok((is_ack(&r) && r[4] <= 5).then_some(r[4]))
     }
 
+    /// Battery percent as the dongle reports it (2.4G only; `None` over USB
+    /// or when the keyboard is asleep).
+    pub fn radio_battery_percent(&mut self) -> Result<Option<u8>> {
+        match self.radio.as_mut() {
+            Some(g) => g.battery_percent(),
+            None => Ok(None),
+        }
+    }
+
     /// The 64-byte settings page: `04 18`, `04 16` `[8]=1`, ACK, one packet, `04 02`.
     pub fn read_settings_page(&mut self) -> Result<Packet> {
         if self.radio.is_some() {
@@ -363,7 +372,14 @@ impl Nd75Device {
     /// Read the page, change only the listed slots, write and verify. Returns
     /// the page now on the keyboard.
     pub fn set_perkey(&mut self, changes: &[(usize, Option<[u8; 3]>)]) -> Result<Layer9> {
-        let target = patch_perkey(&self.read_perkey()?, changes);
+        // Over 2.4G with no saved copy the whole page is built from the
+        // colours given (every slot is written anyway).
+        let base = if self.is_radio() && self.shadow.get(op::READ_PERKEY).is_none() {
+            crate::perkey::blank_perkey()
+        } else {
+            self.read_perkey()?
+        };
+        let target = patch_perkey(&base, changes);
         self.write_perkey(&target)?;
         Ok(target)
     }
@@ -598,6 +614,10 @@ impl Nd75Device {
     /// applied to a copy before sending.
     pub fn write_config(&mut self, payload: &crate::Packet) -> Result<()> {
         if self.radio.is_some() {
+            // The radio's config command (0x0C) only takes the clock.
+            if payload[2] != 0x5a {
+                return Err(no_usb());
+            }
             let mut payload = *payload;
             apply_terminator(&mut payload);
             return self

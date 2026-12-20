@@ -13,6 +13,7 @@ use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep};
 use nd75_protocol::perkey::{decode_perkey, LED_SLOTS};
 use nd75_protocol::rgb::RgbState;
 use nd75_protocol::settings_page::{debounce_preset, flags, sleep_preset, Flag};
+use nd75_protocol::shadow::Shadow;
 use nd75_protocol::tft::rgba_to_rgb565;
 use nd75_protocol::{Layer, Nd75Device, Packet};
 use std::collections::BTreeMap;
@@ -23,35 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
-/// How often to check that the keyboard is still on the USB bus.
-/// The app is linked through the 2.4G dongle: lighting commands go there.
-static WIRELESS: AtomicBool = AtomicBool::new(false);
-
-pub fn set_wireless(on: bool) {
-    WIRELESS.store(on, Ordering::SeqCst);
-}
-
-fn wireless() -> bool {
-    WIRELESS.load(Ordering::SeqCst)
-}
-
-/// Lighting (and per-key colours first) through the dongle.
-fn dongle_lighting(
-    page: Option<nd75_protocol::keymap::Layer9>,
-    state: &RgbState,
-) -> Result<(), String> {
-    use nd75_protocol::dongle::Dongle;
-    let mut g = Dongle::open().map_err(|e| e.to_string())?;
-    if let Some(page) = page {
-        g.write_perkey(&page).map_err(|e| e.to_string())?;
-    }
-    match g.write_rgb(state) {
-        Ok(_) | Err(nd75_protocol::Error::Timeout(_)) => Ok(()),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
 const DONGLE_EVERY: Duration = Duration::from_secs(15);
+/// How often to check that the keyboard is still on the USB bus.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 
 pub enum Change {
@@ -73,6 +47,9 @@ pub enum Cmd {
     Connect {
         fake: bool,
     },
+    /// Link through the 2.4G dongle: writes go over the radio, reads come
+    /// from the saved copy the USB sessions keep.
+    ConnectRadio,
     Disconnect,
     ReadBoth,
     Write {
@@ -190,6 +167,8 @@ pub enum Event {
     Connected {
         firmware: String,
         fake: bool,
+        /// Linked through the 2.4G dongle.
+        radio: bool,
     },
     ConnectFailed(String),
     Disconnected,
@@ -368,13 +347,14 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
             }
         }
         if let Some(cmd) = cmd {
-            let connecting = matches!(cmd, Cmd::Connect { .. });
+            let connecting = matches!(cmd, Cmd::Connect { .. } | Cmd::ConnectRadio);
             match &cmd {
                 Cmd::Connect { fake } => {
                     lost = false;
                     watch_due = (!fake).then(|| Instant::now() + WATCH_EVERY);
                 }
-                Cmd::Disconnect => {
+                // The USB presence watch doesn't apply to the dongle.
+                Cmd::ConnectRadio | Cmd::Disconnect => {
                     lost = false;
                     watch_due = None;
                 }
@@ -404,7 +384,13 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                         wrote: false,
                         result: page.map(|p| flags(&p)),
                     });
-                    battery_due = Some(Instant::now());
+                    if d.is_radio() {
+                        // The dongle poll below reports the percent instead.
+                        battery_due = None;
+                        dongle_due = Some(Instant::now());
+                    } else {
+                        battery_due = Some(Instant::now());
+                    }
                 }
                 _ => {}
             }
@@ -426,7 +412,12 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
         }
         if dongle_due.is_some_and(|t| Instant::now() >= t) {
             dongle_due = Some(Instant::now() + DONGLE_EVERY);
-            let read = nd75_protocol::dongle::Dongle::open().and_then(|mut g| g.battery_percent());
+            // Over 2.4G ask through the open link, so the poll never
+            // interleaves with a page write from a second handle.
+            let read = match dev.as_mut().filter(|d| d.is_radio()) {
+                Some(d) => d.radio_battery_percent(),
+                None => nd75_protocol::dongle::Dongle::open().and_then(|mut g| g.battery_percent()),
+            };
             match read {
                 Ok(p) => {
                     dongle_seen = true;
@@ -452,7 +443,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
 /// unanswered while the keyboard is still starting up, so try a few times.
 fn read_settings_retry(d: &mut Nd75Device) -> Result<nd75_protocol::Packet, String> {
     let mut last = String::new();
-    for attempt in 0..4 {
+    // Over 2.4G this is the saved copy: no point asking again.
+    let tries = if d.is_radio() { 1 } else { 4 };
+    for attempt in 0..tries {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(600));
         }
@@ -477,8 +470,30 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                             emit(Event::Connected {
                                 firmware: info.version,
                                 fake,
+                                radio: false,
                             });
                         }
+                        Err(e) => emit(Event::ConnectFailed(e.to_string())),
+                    },
+                    Err(e) => emit(Event::ConnectFailed(e)),
+                }
+            }
+            Cmd::ConnectRadio => {
+                *dev = None;
+                keep.forget_sent();
+                match open_radio() {
+                    Ok(mut d) => match d.firmware_version() {
+                        Ok(info) => {
+                            *dev = Some(d);
+                            emit(Event::Connected {
+                                firmware: info.version,
+                                fake: false,
+                                radio: true,
+                            });
+                        }
+                        Err(nd75_protocol::Error::Timeout(_)) => emit(Event::ConnectFailed(
+                            "The dongle didn't answer. Switch the keyboard to 2.4G with Fn+R and wake it with a key press.".into(),
+                        )),
                         Err(e) => emit(Event::ConnectFailed(e.to_string())),
                     },
                     Err(e) => emit(Event::ConnectFailed(e)),
@@ -566,7 +581,6 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
             Cmd::SetRgb(state) => {
                 let result = match dev.as_mut() {
                     Some(d) => d.set_rgb_state(&state).map_err(|e| e.to_string()),
-                    None if wireless() => dongle_lighting(None, &state),
                     None => Err("Not connected".into()),
                 };
                 emit(Event::Done {
@@ -631,15 +645,6 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                         .set_perkey(&changes)
                         .and_then(|_| d.set_rgb_state(&state))
                         .map_err(|e| e.to_string()),
-                    // Nothing can be read over 2.4G: the whole page is built
-                    // from the colours the app holds.
-                    None if wireless() => {
-                        let page = nd75_protocol::perkey::patch_perkey(
-                            &nd75_protocol::perkey::blank_perkey(),
-                            &changes,
-                        );
-                        dongle_lighting(Some(page), &state)
-                    }
                     None => Err("Not connected".into()),
                 };
                 emit(Event::Done {
@@ -817,7 +822,27 @@ fn open(fake: bool) -> Result<Nd75Device, String> {
         return Ok(Nd75Device::new(control, Some(screen)));
     }
     let (control, screen) = nd75_protocol::hid::open_nd75().map_err(|e| e.to_string())?;
-    Ok(Nd75Device::new(control, screen))
+    let mut d = Nd75Device::new(control, screen);
+    d.set_shadow(Shadow::load(shadow_path()));
+    Ok(d)
+}
+
+/// The saved copy of the keyboard's pages, read over 2.4G.
+pub fn shadow_path() -> std::path::PathBuf {
+    crate::paths::data_dir().join("radio_shadow.bin")
+}
+
+fn open_radio() -> Result<Nd75Device, String> {
+    use nd75_protocol::dongle::Dongle;
+    let g = Dongle::open().map_err(|e| match e {
+        nd75_protocol::Error::Permission => {
+            "No permission to open the dongle. Install the udev rule below, then replug it."
+                .to_string()
+        }
+        nd75_protocol::Error::NotFound => "2.4G dongle not found. Is it plugged in?".to_string(),
+        e => e.to_string(),
+    })?;
+    Ok(Nd75Device::new_radio(g, Shadow::load(shadow_path())))
 }
 
 /// Re-read, check nothing moved since the UI's read, patch, write, read back.

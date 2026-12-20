@@ -69,7 +69,7 @@ pub struct LightingTab {
     pub need_read: bool,
     /// The keyboard's per-key page has been read since connecting.
     perkey_loaded: bool,
-    /// Over the 2.4G dongle: nothing can be read, and live lighting is not available.
+    /// Over the 2.4G dongle: reads come from the saved copy, and live lighting is not available.
     pub(crate) wireless: bool,
     /// Per-key colours were changed here, so a late read won't replace them.
     perkey_edited: bool,
@@ -238,16 +238,15 @@ impl LightingTab {
         self.picker.set(c);
     }
 
-    /// A keyboard connected: load its lighting when the tab is shown.
-    /// Over 2.4G the stored colours are all there is to show.
+    /// Linked over 2.4G: same as a USB connect (reads come from the app's
+    /// saved copy), with live lighting hidden.
     pub(crate) fn enter_wireless(&mut self) {
+        self.on_connect();
         self.wireless = true;
-        self.need_rgb = false;
-        self.need_read = false;
-        self.perkey_loaded = true;
         self.status = None;
     }
 
+    /// A keyboard connected: load its lighting when the tab is shown.
     pub fn on_connect(&mut self) {
         self.wireless = false;
         self.need_rgb = true;
@@ -322,6 +321,8 @@ impl LightingTab {
                     self.baseline_perkey.clear();
                 }
             }
+            // Over 2.4G with no saved copy: keep the colours the app holds.
+            Err(_) if self.wireless => self.perkey_loaded = true,
             Err(e) => self.status = Some(Err(format!("Couldn't read the key colours: {e}"))),
         }
     }

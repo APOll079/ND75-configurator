@@ -60,9 +60,9 @@ enum Conn {
     Connected {
         firmware: String,
         fake: bool,
+        /// Linked through the 2.4G dongle.
+        radio: bool,
     },
-    /// Linked through the 2.4G dongle: lighting only.
-    Wireless,
     Failed(String),
     Disconnected,
 }
@@ -208,15 +208,27 @@ impl App {
     fn handle_events(&mut self) {
         for e in self.worker.poll() {
             match e {
-                Event::Connected { firmware, fake } => {
-                    worker::set_wireless(false);
-                    self.conn = Conn::Connected { firmware, fake };
+                Event::Connected {
+                    firmware,
+                    fake,
+                    radio,
+                } => {
+                    self.conn = Conn::Connected {
+                        firmware,
+                        fake,
+                        radio,
+                    };
                     self.battery = None;
                     self.keymap = keymap::KeymapTab::new();
                     self.screen.forget_kept();
                     self.lighting.live.stop();
                     self.lighting.need_read = true;
-                    self.lighting.on_connect();
+                    if radio {
+                        self.lighting.enter_wireless();
+                    } else {
+                        self.music = None;
+                        self.lighting.on_connect();
+                    }
                 }
                 Event::ConnectFailed(m) => self.conn = Conn::Failed(m),
                 Event::Battery(b) => self.battery = b,
@@ -228,6 +240,7 @@ impl App {
                 Event::Rgb(r) => self.lighting.on_rgb(r),
                 Event::Lost => {
                     self.battery = None;
+                    self.music = None;
                     self.conn = Conn::Failed(
                         "Keyboard unplugged. It reconnects when you plug it back in.".into(),
                     );
@@ -236,6 +249,7 @@ impl App {
                 }
                 Event::Disconnected => {
                     self.battery = None;
+                    self.music = None;
                     self.conn = Conn::Disconnected;
                     self.screen.forget_kept();
                     self.lighting.live.stop();
@@ -277,10 +291,6 @@ impl App {
                     self.lighting.status = Some(result);
                 }
                 Event::Done {
-                    what: "wireless",
-                    result,
-                } => self.wireless_err = result.err(),
-                Event::Done {
                     what: "live",
                     result,
                 } => self.lighting.live.on_done(result),
@@ -304,9 +314,12 @@ impl App {
                 Variant::Ansi => "ANSI",
             };
             ui.label(RichText::new(name).font(semibold(15.0)).color(light));
-            if let Conn::Connected { firmware, fake } = &self.conn {
+            let radio = self.radio();
+            if let Conn::Connected { firmware, fake, .. } = &self.conn {
                 let t = if *fake {
                     format!("Pretend keyboard \u{b7} firmware {firmware}")
+                } else if radio {
+                    format!("Connected by 2.4G dongle \u{b7} firmware {firmware}")
                 } else {
                     format!("Connected by USB \u{b7} firmware {firmware}")
                 };
@@ -326,19 +339,13 @@ impl App {
                     );
                 }
             }
-            if matches!(self.conn, Conn::Wireless) {
-                ui.label(
-                    RichText::new("Connected by 2.4G dongle")
-                        .font(semibold(15.0))
-                        .color(light),
-                );
-            }
             if let Some(p) = self.dongle {
-                ui.label(
-                    RichText::new(format!("2.4G dongle \u{b7} Battery {p}%"))
-                        .font(semibold(15.0))
-                        .color(light),
-                );
+                let t = if radio {
+                    format!("Battery {p}%")
+                } else {
+                    format!("2.4G dongle \u{b7} Battery {p}%")
+                };
+                ui.label(RichText::new(t).font(semibold(15.0)).color(light));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let r = ui
@@ -355,14 +362,8 @@ impl App {
                     );
                 }
                 if r.clicked() {
-                    if matches!(self.conn, Conn::Wireless) {
-                        self.music = None;
-                        worker::set_wireless(false);
-                        self.lighting.wireless = false;
-                        self.conn = Conn::Disconnected;
-                    } else {
-                        self.worker.send(Cmd::Disconnect);
-                    }
+                    self.music = None;
+                    self.worker.send(Cmd::Disconnect);
                 }
                 if let Some(label) = self.screen.keeping_label() {
                     ui.add_space(14.0);
@@ -386,10 +387,6 @@ impl App {
                 }
             });
         });
-        if matches!(self.conn, Conn::Wireless) {
-            ui.add_space(12.0);
-            return;
-        }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -433,47 +430,20 @@ impl App {
         });
     }
 
-    fn connect_dongle(&mut self) {
-        use nd75_protocol::dongle::Dongle;
-        match Dongle::open() {
-            Ok(_) => {
-                self.wireless_err = None;
-                self.lighting.enter_wireless();
-                worker::set_wireless(true);
-                self.conn = Conn::Wireless;
-            }
-            Err(nd75_protocol::Error::Permission) => {
-                self.conn = Conn::Failed(
-                    "No permission to open the dongle. Install the udev rule below, then replug it."
-                        .into(),
-                );
-            }
-            Err(nd75_protocol::Error::NotFound) => {
-                self.conn = Conn::Failed("2.4G dongle not found. Is it plugged in?".into());
-            }
-            Err(e) => self.conn = Conn::Failed(e.to_string()),
-        }
+    /// Over 2.4G.
+    fn radio(&self) -> bool {
+        matches!(self.conn, Conn::Connected { radio: true, .. })
     }
 
-    /// The full Lighting tab, with its writes going through the dongle. The
-    /// keyboard can't be read this way, so the board shows what was last
-    /// written from here.
-    fn wireless_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new(
-                "Over 2.4G. The keyboard can't be read wirelessly, so this shows what you last wrote from here. Plug in the cable for keymap, macros, screen and settings.",
-            )
-            .color(MUTED)
-            .size(13.5),
-        );
-        let send = |c: Cmd| self.worker.send(c);
-        self.lighting.ui(ui, &self.layout, self.legends, &send);
-        ui.add_space(12.0);
-        self.wireless_music_ui(ui);
-        if let Some(e) = &self.wireless_err {
-            ui.add_space(10.0);
-            theme::note(ui, false, e);
-        }
+    /// One line above each tab over 2.4G: what the page shows.
+    fn radio_note(&self, ui: &mut egui::Ui) {
+        let t = if worker::shadow_path().exists() {
+            "Over 2.4G. The keyboard can't be read wirelessly, so this shows the app's last copy."
+        } else {
+            "Over 2.4G. No saved copy yet: connect once with the cable so the app can read the keyboard."
+        };
+        ui.label(RichText::new(t).color(MUTED).size(13.5));
+        ui.add_space(8.0);
     }
 
     fn wireless_music_ui(&mut self, ui: &mut egui::Ui) {
@@ -560,7 +530,7 @@ impl App {
                     [
                         "Plug in the 2.4G dongle.",
                         "Switch the keyboard to 2.4G with Fn+R.",
-                        "Click Connect. Only lighting works over 2.4G for now.",
+                        "Click Connect. Screen images and live lighting need the cable.",
                     ]
                 } else {
                     [
@@ -578,10 +548,10 @@ impl App {
                 ui.add_space(14.0);
                 let busy = matches!(self.conn, Conn::Connecting);
                 if theme::primary(ui, if busy { "Connecting…" } else { "Connect" }, !busy).clicked() {
+                    self.conn = Conn::Connecting;
                     if self.link == Link::Dongle {
-                        self.connect_dongle();
+                        self.worker.send(Cmd::ConnectRadio);
                     } else {
-                        self.conn = Conn::Connecting;
                         self.worker.send(Cmd::Connect { fake: self.want_fake });
                     }
                 }
@@ -750,8 +720,7 @@ impl eframe::App for App {
             self.keymap.pump(&|c| worker.send(c));
         }
 
-        let wireless = matches!(self.conn, Conn::Wireless);
-        if connected || wireless {
+        if connected {
             egui::TopBottomPanel::top("header")
                 .frame(
                     egui::Frame::new()
@@ -789,22 +758,30 @@ impl eframe::App for App {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 ui.set_max_width(1180.0);
-                                if wireless {
-                                    self.wireless_ui(ui);
-                                    return;
-                                }
                                 if !connected {
                                     self.connect_screen(ui);
                                     return;
                                 }
                                 self.keymap.macros = self.macros.summary();
+                                let radio = self.radio();
+                                if radio {
+                                    self.radio_note(ui);
+                                }
                                 let send = |c: Cmd| self.worker.send(c);
                                 match self.tab {
                                     Tab::Keymap => {
                                         self.keymap.ui(ui, &self.layout, self.legends, &send)
                                     }
                                     Tab::Lighting => {
-                                        self.lighting.ui(ui, &self.layout, self.legends, &send)
+                                        self.lighting.ui(ui, &self.layout, self.legends, &send);
+                                        if radio {
+                                            ui.add_space(12.0);
+                                            self.wireless_music_ui(ui);
+                                            if let Some(e) = &self.wireless_err {
+                                                ui.add_space(10.0);
+                                                theme::note(ui, false, e);
+                                            }
+                                        }
                                     }
                                     Tab::Macros => self.macros.ui(ui, self.legends, &send),
                                     Tab::Screen => self.screen.ui(ui, &send),
