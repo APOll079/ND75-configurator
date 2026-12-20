@@ -753,6 +753,9 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(28, 22)),
             )
             .show(ctx, |ui| {
+                // On the connect screen the bar floats over the page, so it
+                // takes no width and the column stays centred.
+                ui.spacing_mut().scroll.floating = !connected;
                 egui::ScrollArea::vertical()
                     .scroll_source(
                         egui::scroll_area::ScrollSource::SCROLL_BAR
@@ -760,8 +763,14 @@ impl eframe::App for App {
                     )
                     .auto_shrink([false, false])
                     // A fixed bar width keeps the page column, and the
-                    // board in it, in place when a tab is short.
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    // board in it, in place when a tab is short. The connect
+                    // screen has no tabs to keep in place, and a bar there
+                    // would pull it off the window's centre.
+                    .scroll_bar_visibility(if connected {
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                    } else {
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                    })
                     .show(ui, |ui| {
                         // Centre the page column when the window is wider.
                         let pad = ((ui.available_width() - 1180.0) / 2.0).max(0.0);
