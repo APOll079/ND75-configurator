@@ -581,3 +581,86 @@ chunk handling matters. Not attempted.
 * **Link events:** the driver polls an input report every 200 ms: `05 A6 FF 01`
   and `05 A6 FE 02` set and clear a link flag; `05 A6 08..0B` are the run-on-PC
   events. `probe_dongle -- listen` prints what the dongle sends.
+
+### Round 10b: the "17 custom effects" and the driver's own lighting engine (static, nothing run)
+
+Source: `ND75_ISO_Driver-1.0.0.0.exe` (Inno 6.1, LZMA, call filter undone),
+`DeviceDriver.exe` and the UI library DLL (`CustomLightMode` and friends).
+
+**The 17 names are not computed by the UI library (H).** The language file
+lists "Stellar Epoch ... Hourglass of Time" (ids 500 to 516, plus 519
+"Backlight Off") next to the plain names Static, SingleOn, SingleOff,
+Glittering, Fluttering, Colourful, Breath, Spectrum, Outward, Scrolling,
+Rolling, Rotating, Explode, Launch, Ripples, Flowing, Pulsating, Tilt, Shuttle,
+LED Off (ids 521 to 540). In order, the 17 map one to one onto firmware modes
+0 to 16 (Gravitational Wave = Outward, Wormhole Travel = Scrolling,
+Electromagnetic Catapult = Rolling, Particle Acceleration = Rotating,
+Spacetime Warp = Explode, Ion Propulsion = Launch, Hyper-Membrane Broadcast =
+Ripples, Polarized Light Wave = Flowing, Hourglass of Time = Pulsating,
+Stellar Epoch = Static). The driver fills a combo box with ids 500..517 (code
+at VA 0x437235 and 0x4405EF) and sends the pick in byte 0 of the `04 13`
+lighting-state packet (functions 0x44B7F0, 0x434016). The mapping by order is M-H;
+the code path (a list, then the existing `04 13` state) is H. So these are
+the firmware's own effects, already in the app's `LIGHTING_MODE_NAMES`; there
+is nothing in the driver to decode for them. What is in the keyboard's ROM
+(maths, timing) can only come from the firmware image, not from the driver.
+
+**What the UI library does compute** (`CustomLightMode::UpdateLightEffect`,
+RVA 0x23C40): ten per-key animators, advanced by a library timer
+(`SetMTimer(0x10)`, so about 16 ms; M) and streamed by the driver as live
+`04 20` frames (function 0x427F60: for every key, `[slot, R, G, B]` with
+`channel * item_brightness >> 8`, packets of 64 bytes, `[8]` = 8; H). The mode
+numbers are the firmware mode index plus 1 (H for 1, 4, 7, 9, 10, 11, 12 from
+the real-time list; M for the rest):
+
+| Mode | UI name | Function (RVA) | Decoded |
+|---|---|---|---|
+| 1 | Static On | UpdateConst 0x23CD0 | white at the global brightness, only when the library's colour switch (+0x250) is 0 |
+| 4 | Starlight | UpdateStar 0x23D80 | per-key down-counter table (140 start values, 0x100AF841), restart at 0xFF with a random palette colour; partly (random source `rand`, 107-colour table at 0x100AF700) |
+| 5 | Fluttering | UpdateRain 0x23F90 | rotating bit masks (23 columns, table 0x100AF6E8), random palette colours; partly |
+| 6 | Colourful | UpdateFlower 0x240B0 | **done** |
+| 7 | Dynamic Breathing | UpdateBreath 0x24260 | 128-step brightness table 0x100AF560, per-column rainbow 0x100AF5E0; partly |
+| 8 | Spectrum | UpdateSpectrum 0x24440 | **done** |
+| 9 | Colorful Fountain | UpdateSpring 0x24730 | rings of keys by HID code (table 0x100AF418, 9 rings), three phase counters, wheel 0x100AF628; not done |
+| 10 | Rainbow Wave | UpdateVertical 0x24A70 | per-row phases, brightness table 0x100AF3A0 (96 steps); not done |
+| 11 | Following Currents | UpdateRoll 0x24D70 | not read in full |
+| 12 | Peak Revolving | UpdateRotate 0x250E0 | not read in full |
+
+Not offered in the real-time list: Fluttering (id 372 is in the language
+file but never added to the list), Colourful, Spectrum (they are per-key modes
+of the Custom Light page). Modes 2 and 3 (SingleOn/Off) are key-press driven
+and not in the library. The effects `live_fx.rs` already had for modes
+1, 4, 7, 9, 10, 11, 12 are lookalikes by name, **not** these algorithms; they
+were left unchanged.
+
+**Done: Colourful and Spectrum (live_fx.rs).** Every key shows one colour.
+Step `n` (the colour counter, mod 192): R = table[n], G = table[(n+64)],
+B = table[(n+128)] (mod 192). "Colourful" uses the 192-entry table at
+0x100AF628 (0 to 255), "Spectrum" the one at 0x100AF4A0, which tops out at
+**0x3F** (so the driver's Spectrum is a quarter as bright as its Colourful; H
+for the table, M that nothing multiplies it up later). Start: n = 0 (red). Colour
+and key brightness: the stream scales by the item brightness 0xFF (255/256).
+Timing: each timer tick adds 1 to a counter and the effect steps when it
+reaches `15 - speed` (speed 1..15, divider at least 1; table at RVA 0x20ECC;
+H). The 16 ms tick is M, and the mapping of the app's speeds 1..5 to library
+speeds 3, 6, 9, 12, 15 is **not decoded** (the library's slider range was not
+read). Colourful's three-way phase offsets (+0x40 steps) and the counters'
+start values (0, 0x40, 0x80 for Spectrum) are H; per-key phase arrays in
+Colourful start at 0 and all advance together, so keys never differ (H).
+
+**Matrix and key ids (H).** Every library effect works on a 6-row matrix
+(`SetKeyMap`, 8 bytes per column) built from the layout XML's `row_col`
+(`row#col`); the values are the HID usage codes in the XML `code` attribute
+(0x29 Esc, 0x64 for the ISO `<`, 0xAF for Fn); `key_index == light_index` is
+only the LED slot used in the frame. The ND75 ISO XML has 81 keys, 17 columns
+by 6 rows (row 4 starts at column 0 with Left Shift; column 13 is skipped in
+rows 3 and 4). Lookups in the per-key arrays are indexed by HID code in
+arrays of 140 entries spaced 0x230 apart, so the modifier codes (0xE0..0xE7)
+spill into the neighbouring array: a quirk any exact port would have to copy.
+
+**What would settle the open points:** a live capture of the driver's `04 20`
+stream while Static On / Colorful Fountain runs (gives the true speed and
+brightness scale and settles the 16 ms tick), and a read of the library's
+speed slider range. The exact algorithms for modes 4 to 12 (apart from 6 and 8)
+need the same table-by-table reading as 6 and 8; the tables are all at the
+RVAs above in the UI library.
