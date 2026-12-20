@@ -295,6 +295,13 @@ pub fn rule(ui: &mut Ui) {
 
 /// Text in red or normal, for the result of an action.
 pub fn note(ui: &mut Ui, ok: bool, text: &str) {
+    // "Not over 2.4G" is a limit, not a fault: say it quietly.
+    if !ok {
+        if let Some(calm) = nd75_protocol::wireless_note(text) {
+            ui.label(RichText::new(calm).color(MUTED));
+            return;
+        }
+    }
     ui.label(RichText::new(text).color(if ok { TEXT_2 } else { DANGER }));
 }
 

@@ -291,6 +291,11 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
     let mut reconnecting = false;
     loop {
         let guarded_now = dev.as_ref().is_some_and(|d| d.live_guarded());
+        // While live frames are going out, housekeeping that can block the
+        // thread (dongle poll, USB scan, battery read) waits: a gap of more
+        // than about 100 ms between frames lets the keyboard drop back to its
+        // own effect, and the dongle poll alone can take 400 ms.
+        let streaming = dev.as_ref().is_some_and(|d| d.live_active());
         let wait = [
             keep.wait().map(|d| {
                 if guarded_now {
@@ -299,9 +304,15 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                     d
                 }
             }),
-            battery_due.map(|t| t.saturating_duration_since(Instant::now())),
-            dongle_due.map(|t| t.saturating_duration_since(Instant::now())),
-            watch_due.map(|t| t.saturating_duration_since(Instant::now())),
+            battery_due
+                .filter(|_| !streaming)
+                .map(|t| t.saturating_duration_since(Instant::now())),
+            dongle_due
+                .filter(|_| !streaming)
+                .map(|t| t.saturating_duration_since(Instant::now())),
+            watch_due
+                .filter(|_| !streaming)
+                .map(|t| t.saturating_duration_since(Instant::now())),
             dev.as_ref()
                 .is_some_and(|d| d.live_active())
                 .then_some(Duration::from_millis(250)),
@@ -324,7 +335,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
             pending.fetch_sub(1, Ordering::SeqCst);
         }
         let mut cmd = cmd;
-        if cmd.is_none() && watch_due.is_some_and(|t| Instant::now() >= t) {
+        let streaming = dev.as_ref().is_some_and(|d| d.live_active());
+        if !streaming && cmd.is_none() && watch_due.is_some_and(|t| Instant::now() >= t) {
             watch_due = Some(Instant::now() + WATCH_EVERY);
             let present = nd75_protocol::hid::is_present();
             if present {
@@ -410,7 +422,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
         if let Some(d) = dev.as_mut() {
             d.close_if_open();
         }
-        if dongle_due.is_some_and(|t| Instant::now() >= t) {
+        let streaming = dev.as_ref().is_some_and(|d| d.live_active());
+        if !streaming && dongle_due.is_some_and(|t| Instant::now() >= t) {
             dongle_due = Some(Instant::now() + DONGLE_EVERY);
             // Over 2.4G ask through the open link, so the poll never
             // interleaves with a page write from a second handle.
@@ -431,7 +444,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
             }
         }
         if let (Some(d), Some(t)) = (dev.as_mut(), battery_due) {
-            if Instant::now() >= t {
+            if !streaming && Instant::now() >= t {
                 emit(Event::Battery(d.battery_level().unwrap_or(None)));
                 battery_due = Some(Instant::now() + BATTERY_EVERY);
             }

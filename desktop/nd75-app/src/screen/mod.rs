@@ -346,7 +346,13 @@ impl Job {
     }
 }
 
+/// Shown on the Screen tab over 2.4G.
+pub const WIRELESS_NOTE: &str =
+    "Pictures need the cable; they can't be sent over 2.4G. The clock still works: set it in Settings.";
+
 pub struct ScreenTab {
+    /// Linked over 2.4G: pictures can't be sent, the clock can still be set.
+    pub wireless: bool,
     mode: Mode,
     text: String,
     text_opts: TextOpts,
@@ -428,6 +434,7 @@ impl ScreenTab {
     /// With history and presets kept in `dir`.
     fn with_dir(dir: PathBuf) -> Self {
         Self {
+            wireless: false,
             history: History::load(dir.join("history")),
             presets: Presets::load(dir.join("presets.json")),
             thumbs: HashMap::new(),
@@ -1159,6 +1166,10 @@ impl ScreenTab {
         self.update_preview(&ctx);
 
         theme::page_header(ui, "Screen", "", |_| {});
+        if self.wireless {
+            ui.add_space(6.0);
+            ui.label(RichText::new(WIRELESS_NOTE).color(MUTED));
+        }
         ui.add_space(14.0);
 
         let top = ui.cursor().min.y;
