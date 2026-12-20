@@ -989,12 +989,11 @@ impl KeymapTab {
             self.start_swap(layout, a, b);
         }
 
-        ui.add_space(8.0);
         if let (Some(slot), None, None) = (self.selected, &self.pending, &self.picker) {
             if !matches!(self.read, ReadState::Reading) {
                 if let Some(k) = layout.keys.iter().find(|k| k.slot == slot) {
                     let k = k.clone();
-                    ui.add_space(10.0);
+                    ui.add_space(18.0);
                     self.details(ui, &k, legends);
                 }
             }
