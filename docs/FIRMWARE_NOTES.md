@@ -1132,3 +1132,6 @@ Details and page numbers: `SN32F290_MANUAL_CHECK.md`. Coverage numbers and what 
 * Fn-swap tables are at `0x1477C`, `0x147C2`, `0x14808`, `0x1483E` (70 bytes each).
 * Driver opcode `0x2B` was a false positive. The ND75 has no picture pack in the updater or the
   driver: the pictures live only on the keyboard's external flash chip.
+* Owner's call: Single off (firmware mode 2) is left out of the Lighting tab's effect list because it
+  is too faint to be useful. A keyboard already set to it keeps it shown. To bring it back, change
+  `HIDDEN_MODE` in `lighting.rs`.

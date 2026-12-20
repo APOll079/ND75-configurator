@@ -37,6 +37,9 @@ pub(crate) const PRESETS: [[u8; 3]; 9] = [
 /// Colours by LED slot (the per-key page's slot numbers).
 pub(crate) type PerKeyMap = BTreeMap<usize, [u8; 3]>;
 
+/// The effect left out of the picker (Single off).
+const HIDDEN_MODE: usize = 2;
+
 fn mode_name(mode: u8) -> &'static str {
     if mode == MODE_PER_KEY {
         "Per key"
@@ -638,7 +641,14 @@ impl LightingTab {
             egui::Grid::new("effects")
                 .spacing([gap, gap])
                 .show(ui, |ui| {
+                    let mut shown = 0usize;
                     for (i, name) in LIGHTING_MODE_NAMES.iter().enumerate() {
+                        // Single off is left out of the list: it is too faint
+                        // to be useful. A board that already uses it keeps it.
+                        if i == HIDDEN_MODE && self.state.mode != i as u8 {
+                            continue;
+                        }
+                        shown += 1;
                         if theme::tile(ui, name, self.state.mode == i as u8, w).clicked() {
                             self.state.mode = i as u8;
                             let dirs = mode_directions(i as u8);
@@ -650,7 +660,7 @@ impl LightingTab {
                                 self.state.direction = if i == 9 { 3 } else { 0 };
                             }
                         }
-                        if (i + 1) % cols == 0 {
+                        if shown.is_multiple_of(cols) {
                             ui.end_row();
                         }
                     }
