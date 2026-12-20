@@ -522,7 +522,7 @@ impl LightingTab {
         let empty = HashMap::new();
         // On a very wide window the controls sit in the empty margins
         // beside the board, so the board keeps its size and place.
-        let side = if per_key { None } else { side_room(ui) };
+        let side = side_room(ui);
         let selection = self.selection.clone();
         let board = |ui: &mut Ui| {
             Keyboard {
@@ -550,15 +550,24 @@ impl LightingTab {
         if let Some((left, right)) = side {
             let top = egui::Layout::top_down(egui::Align::Min);
             let mut l = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(top));
-            self.effects_panel(&mut l, 2);
             let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(top));
-            self.colour_panel(&mut r);
-            r.add_space(12.0);
-            self.sliders_panel(&mut r);
+            if per_key {
+                theme::panel(&mut l, |ui| self.per_key_tools(ui, layout));
+                self.per_key_colour(&mut r, true);
+                r.add_space(10.0);
+                self.per_key_more(&mut r, layout);
+            } else {
+                self.effects_panel(&mut l, 2);
+                self.colour_panel(&mut r);
+                r.add_space(12.0);
+                self.sliders_panel(&mut r);
+            }
         }
         if per_key {
             self.board_input(ui, layout, clicked);
-            self.per_key_ui(ui, layout);
+            if side.is_none() {
+                self.per_key_ui(ui, layout);
+            }
         } else {
             if let Some(led) = clicked.filter(|_| reactive).and_then(led_slot) {
                 self.preview.press(led, t);
@@ -862,6 +871,15 @@ impl LightingTab {
     /// Everything under the board in Per key: selecting, colour, editing.
     fn per_key_ui(&mut self, ui: &mut Ui, layout: &LayoutDef) {
         ui.add_space(8.0);
+        self.per_key_tools(ui, layout);
+        ui.add_space(10.0);
+        self.per_key_colour(ui, false);
+        ui.add_space(10.0);
+        self.per_key_more(ui, layout);
+    }
+
+    /// Select, clear, undo and the hint line.
+    fn per_key_tools(&mut self, ui: &mut Ui, layout: &LayoutDef) {
         let some = !self.selection.is_empty();
         ui.horizontal_wrapped(|ui| {
             ui.menu_button("Select", |ui| {
@@ -912,10 +930,18 @@ impl LightingTab {
             hint.push_str(&format!("  {} selected", self.selection.len()));
         }
         ui.label(RichText::new(hint).color(MUTED).size(13.5));
-        ui.add_space(10.0);
+    }
 
+    /// Brush colour, recent colours, custom colour and brightness. `narrow`
+    /// puts the colour picker under the swatches, not beside them.
+    fn per_key_colour(&mut self, ui: &mut Ui, narrow: bool) {
         theme::panel(ui, |ui| {
-            ui.horizontal_top(|ui| {
+            let layout = if narrow {
+                egui::Layout::top_down(egui::Align::Min)
+            } else {
+                egui::Layout::left_to_right(egui::Align::Min)
+            };
+            ui.with_layout(layout, |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
@@ -943,22 +969,27 @@ impl LightingTab {
                         });
                     }
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    let row = |ui: &mut Ui| {
                         let rgb = self.brush;
                         if colour_button(ui, "Custom", rgb, self.picking).clicked() {
                             self.picking = !self.picking;
                             self.picker.set(rgb);
                         }
-                        ui.add_space(16.0);
+                        ui.add_space(if narrow { 10.0 } else { 16.0 });
                         ui.label(RichText::new("Brightness").color(MUTED).size(13.5));
                         let mut b = self.state.brightness;
                         if steps(ui, "brightness", &mut b) {
                             self.state.brightness = b;
                         }
-                    });
+                    };
+                    if narrow {
+                        ui.vertical(row);
+                    } else {
+                        ui.horizontal_wrapped(row);
+                    }
                 });
                 if self.picking {
-                    ui.add_space(28.0);
+                    ui.add_space(if narrow { 10.0 } else { 28.0 });
                     let mut rgb = self.brush;
                     let (changed, done) = colour_picker::picker(ui, &mut self.picker, &mut rgb);
                     if changed {
@@ -970,8 +1001,10 @@ impl LightingTab {
                 }
             });
         });
-        ui.add_space(10.0);
+    }
 
+    /// Gradient and group tools.
+    fn per_key_more(&mut self, ui: &mut Ui, layout: &LayoutDef) {
         egui::CollapsingHeader::new(
             RichText::new("Gradient and groups").font(theme::semibold(15.0)),
         )
