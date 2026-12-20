@@ -1024,3 +1024,72 @@ Uses `desktop/nd75-protocol/examples/probe_dongle.rs` unchanged. `send IFACE` se
 * The exact meaning of module event `5B 31`/`5B 22`, the flags `0x200000ac`, `0x2000010e` and `0x2000010a`, and `[0x40032040]`.
 * Whether the PLL really gives 48 MHz (supported by the baud divisor and the owner's 59.8 s timing, not read out of a register).
 * Bluetooth: the counter hits 5 sets `0x200000e9`/`0x200000fd`; the BT sleep behaviour was not traced.
+
+## Round 13: driver real-time effects (static; UI library `mui.dll`, nothing run or sent)
+
+Source: the seven update functions of `CustomLightMode::UpdateLightEffect`
+(RVA 0x23C40), disassembled from the call-filter-undone library. Ported in
+`desktop/nd75-app/src/live_fx.rs`; the old lookalikes are gone. Tables were
+read from `.rdata` (file offset = VA - 0x10000000 - 0xAA000 + 0xA8A00); the
+port was checked against an independent script that walks the same counters.
+
+**Common frame (H).** One update runs all ten animators; each does nothing
+unless the colour flag (+0x250) is set, which the constructor sets to 1 and
+nothing ever clears. The update fires every `+0x214` timer ticks (the existing
+`driver_steps`: divider `15 - speed`, 16 ms tick; the 1..5 to library-speed
+map is still not decoded). Every effect keeps its own counters, which free-run
+from `SetKeyMap` (it calls the init functions 0x23ED0, 0x24570, 0x24940,
+0x24C30, 0x24F90, 0x241C0), so the phase when a user picks an effect is
+arbitrary; the app starts every effect at the init state. Keys are the
+library's key list in layout-XML order (key +0x4 = HID code, +0x40 = mode,
++0x4C = enabled). The matrix is `[col * 8 + row]` = HID code from the XML
+`row_col`, 17 columns (`col_count`) by 6 rows; ISO `<` is row 4 column 1 and
+Left Shift column 0. The frame writer (0x427F60) sends `channel * brightness
+>> 8` with brightness = key +0x48 (0..255); the global brightness slider is
+not applied by these seven (they overwrite +0x48 from their own table). So
+the effects ignore the app's colour picker (`uses_colour` is now only true
+for Static On), and the app's brightness 1..5 is applied on top of the
+driver's result. All colour wheels are the 192-entry table at 0x100AF628
+with R = t[n], G = t[n+64], B = t[n+128]. Moving effects use the 96-entry
+triangle at 0x100AF3A0 (0x18 up to 0xFF and back).
+
+| App name | Library | Decoded | Colour per key | Brightness per key |
+|---|---|---|---|---|
+| Colorful Fountain | mode 9, UpdateSpring 0x24730 | H | ring r (9 rings of 12 HID codes around H, table 0x100AF418): wheel n = 16r + 0x40 + steps | triangle[(8r + steps) % 96] |
+| Rainbow Wave | mode 10, UpdateVertical 0x24A70 | H | row: n = 0x40 + 0x20 row - steps | triangle[(T[row] - steps) % 96], T = 0, 16, 32, 48, 64, 72 |
+| Following Currents | mode 11, UpdateRoll 0x24D70 | H | column c: n = base[c] + 0x40 - steps, base 0, 9, 18, ... 148 (0x100AF348) | triangle[(phase[c] - steps) % 96], phase 0, 4, 9, 13, ... (0x100AF330) |
+| Peak Revolving | mode 12, UpdateRotate 0x250E0 | H | group g (45 groups of 3 HID codes, 0x100AF278): n = base[g] + 0x40 + steps | triangle[(phase[g] + steps) % 96] |
+| Dynamic Breathing | mode 7, UpdateBreath 0x24260 | H | column colour from 0x100AF5E0 (stored G, R, B; a rainbow from teal through green and yellow to red and blue, 17 entries) | one 128-step swell (0x100AF560), same for all keys |
+| Starlight | mode 4, UpdateStar 0x23D80 | H structure, M random | palette colour (107, 0x100AF108), new one each cycle | per-key down-counter 255..0 (start values 0x100AF841, every second byte, in XML key order), brightness = counter, 256 updates per cycle |
+| Fluttering | mode 5, UpdateRain 0x23F90 | H structure, M random | each key takes a new random palette colour when a moving bit passes it | 0xFF (the init loop 0x23ED0 fills a per-key 0xFF array nothing reads; key +0x48 is 0xFF from SetKeyInfo, M) |
+
+Notes and limits:
+* **Random effects (Starlight, Fluttering).** The library picks
+  `palette[fold((rand() + n) & 0x7F)]` (`n` a counter 1..100; 107 to 127 fold
+  back by 106). `rand` is the C runtime's, seeding unknown, so these cannot be
+  exact: the app uses a fixed hash for the random number. Fluttering: one bit
+  per column (mask table 0x100AF6E8) shifts left each update and resets to 1
+  after bit 6, so it has 7 positions per column (row 0 to 5 and one off the
+  board); the key under it is recoloured. Before a key's first hit (and before
+  a Starlight key's first zero) the driver shows whatever colour the key had;
+  the app uses the first random colour instead.
+* **Keys not in the driver tables** (H): Colorful Fountain's rings are for a
+  104-key board, so the ISO `<` (0x64) and `#` (0x32) are in no ring and stay
+  dark, as in the driver. Codes 0xE4 and 0xE6 are in two rings; the later one
+  wins (both loops overwrite). All other 79 keys are covered; Peak Revolving
+  covers all 81.
+* **ANSI** (M): only the ISO layout XML is in the installer. The ANSI `\` key
+  (LED 67) is mapped to HID 0x31, row 2, column 14; everything else about ANSI
+  is the ISO data.
+* **State after n updates** is taken as init +/- n (the driver updates before
+  it shows, so the true value is off by one; invisible).
+* **Mode names** (M): Colorful Fountain = 9 (Outward), Rainbow Wave = 10
+  (Scrolling), Following Currents = 11 (Rolling), Peak Revolving = 12
+  (Rotating), Starlight = 4 (Glittering), Fluttering = 5, Dynamic Breathing
+  = 7, from the order of the language-file ids. The library functions are
+  also what the Custom Light page runs per key, so whether the driver's
+  real-time page runs them unchanged is unconfirmed until a capture of its
+  `04 20` stream.
+* Other mode details found: the library's Static On branch (UpdateConst) only
+  runs when the colour flag is 0, which never happens, so the real-time Static
+  On colour comes from the UI, not the library.
