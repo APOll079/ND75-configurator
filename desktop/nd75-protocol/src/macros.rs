@@ -464,7 +464,7 @@ mod tests {
         for (macros, steps) in [(1, 4), (1, 5), (1, 20), (3, 60), (10, 7)] {
             // The last event is a release, so the encoder adds none.
             let one: Vec<MacroStep> = (0..steps)
-                .map(|i| step(4, (steps - i).is_multiple_of(2), 5, StepKind::Key))
+                .map(|i: usize| step(4, (steps - i).is_multiple_of(2), 5, StepKind::Key))
                 .collect();
             let list = vec![one; macros];
             let ie = macros * 2 + macros * steps * 2;
@@ -546,7 +546,7 @@ mod tests {
 
     #[test]
     fn a_macro_over_127_events_has_a_16_bit_header() {
-        let m: Vec<MacroStep> = (0..200)
+        let m: Vec<MacroStep> = (0..200usize)
             .map(|i| step(4, i.is_multiple_of(2), 1, StepKind::Key))
             .collect();
         let p = encode_macros(std::slice::from_ref(&m)).unwrap();
