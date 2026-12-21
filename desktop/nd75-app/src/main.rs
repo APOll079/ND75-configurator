@@ -807,6 +807,11 @@ impl eframe::App for App {
                                             keymap::ReadState::Ok(r) => Some(r.base.as_slice()),
                                             _ => None,
                                         };
+                                        let fn_map = match &self.keymap.read {
+                                            keymap::ReadState::Ok(r) => Some(r.fn_layer.as_slice()),
+                                            _ => None,
+                                        };
+                                        self.lighting.set_fn_map(fn_map);
                                         self.lighting.ui(
                                             ui,
                                             &self.layout,

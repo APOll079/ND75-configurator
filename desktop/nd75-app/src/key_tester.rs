@@ -115,6 +115,23 @@ pub fn slots_for(layout: &LayoutDef, map: Option<&[KeyBinding]>, usage: u8) -> H
         .collect()
 }
 
+/// Board slots whose binding on the Fn layer sends `usage`. Unlike
+/// `slots_for` there is no default to fall back on, so a layer that has not
+/// been read matches nothing.
+pub fn slots_for_fn(layout: &LayoutDef, fn_map: &[KeyBinding], usage: u8) -> HashSet<usize> {
+    layout
+        .keys
+        .iter()
+        .filter(|k| {
+            fn_map
+                .get(k.slot)
+                .filter(|b| !nd75_data::labels::is_unbound(b))
+                .is_some_and(|b| usages(b).contains(&usage))
+        })
+        .map(|k| k.slot)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

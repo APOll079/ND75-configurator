@@ -112,6 +112,8 @@ pub struct LightingTab {
     watcher: Option<nd75_protocol::input::Watcher>,
     /// Board slots lit by the watcher on the last frame.
     watched: HashSet<usize>,
+    /// The Fn layer as last read from the board; empty until read.
+    fn_map: Vec<KeyBinding>,
 }
 
 impl LightingTab {
@@ -155,6 +157,7 @@ impl LightingTab {
             preview: FwPreview::new(),
             watcher: None,
             watched: HashSet::new(),
+            fn_map: Vec::new(),
         }
     }
 
@@ -361,6 +364,14 @@ impl LightingTab {
                 .collect::<Vec<_>>(),
         })
         .to_string()
+    }
+
+    /// The Fn layer read from the board, for keys that only exist there.
+    pub fn set_fn_map(&mut self, map: Option<&[KeyBinding]>) {
+        let map = map.unwrap_or(&[]);
+        if self.fn_map != map {
+            self.fn_map = map.to_vec();
+        }
     }
 
     pub fn ui(
@@ -627,13 +638,15 @@ impl LightingTab {
         keymap: Option<&[KeyBinding]>,
         now: f64,
     ) {
+        if ui.ctx().wants_keyboard_input() {
+            // Typing in one of this app's text fields is not a key test.
+            self.release_watched();
+            self.preview.release_all();
+            return;
+        }
         if self.poll_watcher(layout, keymap) {
             // Reports are exact; only the typed-character keys need the window.
             self.text_keys(ui, layout, legends, now);
-            return;
-        }
-        if ui.ctx().wants_keyboard_input() {
-            self.preview.release_all();
             return;
         }
         for e in ui.input(|i| i.events.clone()) {
@@ -702,7 +715,7 @@ impl LightingTab {
         if !w.reporting() {
             return false;
         }
-        let now = lit_slots(layout, keymap, &w.held());
+        let now = lit_slots(layout, keymap, &self.fn_map, &w.held());
         for s in self.watched.difference(&now) {
             if let Some(led) = led_slot(*s) {
                 self.preview.key(led, false);
@@ -720,6 +733,10 @@ impl LightingTab {
     /// Stop reading the keyboard and let go of the keys it held.
     fn stop_watcher(&mut self) {
         self.watcher = None;
+        self.release_watched();
+    }
+
+    fn release_watched(&mut self) {
         for s in std::mem::take(&mut self.watched) {
             if let Some(led) = led_slot(s) {
                 self.preview.key(led, false);
@@ -1476,19 +1493,26 @@ pub(crate) fn steps(ui: &mut Ui, id: &str, value: &mut u8) -> bool {
         .inner
 }
 
-/// Page margins (left, right) free for control panels beside the board, as
-/// rectangles starting at the board's top. `None` unless both margins are
-/// wide enough.
 /// Keymap slots whose current binding sends one of the held usages. The
 /// keyboard reports the usage a key sends, so a remap is undone by looking
 /// the usage up in the keymap read from the board (default keymap until read).
+/// A usage no base-layer key sends is looked up on the Fn layer. Whether Fn is
+/// held is not reported, so a usage that exists on both layers counts as base.
 fn lit_slots(
     layout: &LayoutDef,
     keymap: Option<&[KeyBinding]>,
+    fn_map: &[KeyBinding],
     held: &std::collections::BTreeSet<u8>,
 ) -> HashSet<usize> {
     held.iter()
-        .flat_map(|u| crate::key_tester::slots_for(layout, keymap, *u))
+        .flat_map(|u| {
+            let base = crate::key_tester::slots_for(layout, keymap, *u);
+            if base.is_empty() {
+                crate::key_tester::slots_for_fn(layout, fn_map, *u)
+            } else {
+                base
+            }
+        })
         .collect()
 }
 
@@ -1496,6 +1520,9 @@ fn fake_mode() -> bool {
     std::env::var_os("ND75_FAKE").is_some_and(|v| v != "0")
 }
 
+/// Page margins (left, right) free for control panels beside the board, as
+/// rectangles starting at the board's top. `None` unless both margins are
+/// wide enough.
 fn side_room(ui: &Ui) -> Option<(egui::Rect, egui::Rect)> {
     const MIN_PANEL: f32 = 290.0;
     const GAP: f32 = 16.0;
@@ -1521,10 +1548,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_usage_only_on_the_fn_layer_lights_its_fn_key() {
+        let l = nd75_data::layout::layout(nd75_data::layout::Variant::Iso);
+        let q = l.keys[0].slot;
+        let mut fn_map = vec![KeyBinding::default(); 144];
+        // Media-page-free check: bind a key on Fn to F20 (usage 0x6f), which
+        // no base key sends.
+        fn_map[q] = KeyBinding {
+            page: nd75_protocol::keycodes::KeyPage::Keyboard,
+            usage_low: 0x6f,
+            ..KeyBinding::default()
+        };
+        let held = std::collections::BTreeSet::from([0x6f]);
+        assert!(lit_slots(&l, None, &[], &held).is_empty());
+        assert!(lit_slots(&l, None, &fn_map, &held).contains(&q));
+    }
+
+    #[test]
     fn held_usages_light_the_slot_that_sends_them() {
         let l = nd75_data::layout::layout(nd75_data::layout::Variant::Iso);
         let held: std::collections::BTreeSet<u8> = [0xe1, 0xe5, 0x39].into();
-        let lit = lit_slots(&l, None, &held);
+        let lit = lit_slots(&l, None, &[], &held);
         assert_eq!(lit.len(), 3);
         let q = l
             .keys
@@ -1535,7 +1579,7 @@ mod tests {
         let mut map = vec![KeyBinding::default(); 144];
         map[q] = KeyBinding::key(0x04);
         let a: std::collections::BTreeSet<u8> = [0x04].into();
-        assert!(lit_slots(&l, Some(&map), &a).contains(&q));
+        assert!(lit_slots(&l, Some(&map), &[], &a).contains(&q));
     }
 
     #[test]
