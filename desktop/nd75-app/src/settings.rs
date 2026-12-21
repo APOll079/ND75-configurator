@@ -185,7 +185,10 @@ impl SettingsTab {
 
             for (i, flag) in Flag::ALL.into_iter().enumerate() {
                 let (title, body) = match flag {
-                    Flag::WinLock => ("Windows key lock", "Windows mode only."),
+                    Flag::WinLock => (
+                        "Windows key lock",
+                        "Windows mode only. Lost at power-off; Fn+Win on the keyboard keeps it.",
+                    ),
                     Flag::FnLatch => ("Fn key", ""),
                     Flag::BlockAltTab => ("Block Alt+Tab", "Resets when the keyboard loses power."),
                     Flag::BlockAltF4 => ("Block Alt+F4", "Resets when the keyboard loses power."),

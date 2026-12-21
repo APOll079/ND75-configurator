@@ -46,6 +46,39 @@ pub fn macros_fit(packets: &[crate::Packet]) -> bool {
         .all(|&b| b == 0)
 }
 
+/// Most bytes a paged write command may carry (the page's size; the macro area
+/// stops 20 bytes short of its 3072), or `None` for a command that is not a
+/// paged write. The keyboard does not check the chunk number: it
+/// writes 28 bytes at `page + chunk * 28` and erases a flash page whenever a
+/// write lands on a 1 KB boundary, so a chunk past the end of the page would
+/// erase the next page. In the emulator that reaches the lighting page, the Fn
+/// keymap and the firmware's own code (docs/FIRMWARE_DECODE_4.md, section 10).
+pub fn max_bytes(cmd: u8) -> Option<usize> {
+    match cmd {
+        CMD_PERKEY | CMD_KEYMAP_BASE | CMD_KEYMAP_FN => Some(PAGE_BYTES),
+        CMD_MACROS => Some(MACRO_FRAMES * 28),
+        _ => None,
+    }
+}
+
+/// A keymap or per-key page: 9 packets of 64 bytes, 21 frames of 28 (the last 16).
+const PAGE_BYTES: usize = 576;
+
+/// Refuses a paged write that would run past its page, before anything is sent.
+pub fn check_page_write(cmd: u8, len: usize) -> Result<()> {
+    let Some(max) = max_bytes(cmd) else {
+        return Err(Error::Unexpected(format!(
+            "command {cmd:#04x} is not a paged write"
+        )));
+    };
+    if len > max {
+        return Err(Error::Unexpected(format!(
+            "{len} bytes for command {cmd:#04x}, at most {max} fit in its page"
+        )));
+    }
+    Ok(())
+}
+
 /// The frames for `data` (report id included): 28 bytes each, the last one
 /// as long as what is left. The frame number is the chunk byte.
 pub fn page_frames(cmd: u8, data: &[u8]) -> Vec<[u8; 33]> {
@@ -278,6 +311,7 @@ impl Dongle {
     /// erases flash while handling the first frame, so that one gets a long
     /// wait.
     pub fn write_page(&mut self, cmd: u8, data: &[u8]) -> Result<()> {
+        check_page_write(cmd, data.len())?;
         let total = data.len().div_ceil(28);
         for (i, f) in page_frames(cmd, data).iter().enumerate() {
             let tries = if i == 0 { 150 } else { 30 };
@@ -356,6 +390,33 @@ mod tests {
         assert!(!awake_check_due(Duration::from_millis(9_999)));
         assert!(awake_check_due(Duration::from_secs(10)));
         assert!(awake_check_due(Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn a_paged_write_cannot_run_past_its_page() {
+        // The real pages fit exactly.
+        assert!(check_page_write(CMD_PERKEY, 576).is_ok());
+        assert!(check_page_write(CMD_KEYMAP_BASE, 576).is_ok());
+        assert!(check_page_write(CMD_KEYMAP_FN, 576).is_ok());
+        assert!(check_page_write(CMD_MACROS, MACRO_FRAMES * 28).is_ok());
+        // One frame more would erase the next page.
+        assert!(check_page_write(CMD_PERKEY, 576 + 1).is_err());
+        assert!(check_page_write(CMD_KEYMAP_FN, 22 * 28).is_err());
+        assert_eq!(576usize.div_ceil(28), PERKEY_FRAMES);
+        assert!(check_page_write(CMD_MACROS, MACRO_FRAMES * 28 + 1).is_err());
+        // Commands that are not paged writes are refused.
+        for c in [
+            CMD_RGB,
+            CMD_SETTINGS,
+            CMD_CLOCK,
+            CMD_MUSIC,
+            0x0F,
+            0x1F,
+            0x7F,
+            0x80,
+        ] {
+            assert!(check_page_write(c, 28).is_err());
+        }
     }
 
     #[test]
