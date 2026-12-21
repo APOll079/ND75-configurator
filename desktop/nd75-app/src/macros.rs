@@ -1381,7 +1381,8 @@ mod tests {
     fn macro_of(n: usize) -> Macro {
         Macro {
             name: "M".into(),
-            steps: (0..n).map(|_| step(4, true)).collect(),
+            // Ends with a release, so the encoder adds no events.
+            steps: (0..n).map(|i| step(4, (n - i).is_multiple_of(2))).collect(),
             mode: RunMode::PlayOnce,
             count: 1,
         }

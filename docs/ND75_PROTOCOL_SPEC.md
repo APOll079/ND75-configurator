@@ -251,8 +251,10 @@ The packets are one byte stream, cut into 64-byte packets:
 - An offset table of 4-byte entries `[lo, hi, 0, 0]`, one per macro; the first
   macro starts at byte 400.
 - Per macro: a header `[steps × 2, 0, …]`, then one 8-byte entry per key event:
-  `[0, 0, usage, 0xB0 (down) / 0x30 (up), delay, 0, 0, 0x50]`, delay in 10 ms
-  units.
+  `[0, 0, usage, 0xB0 (down) / 0x30 (up), delay b0, delay b1, delay b2, 0x50]`,
+  the wait after the event in **milliseconds** (the firmware counts a 1 ms tick;
+  an earlier version of this note said 10 ms units, which is wrong, see
+  FIRMWARE_DECODE_5 section 3). The last event's wait is ignored.
 - At least 7 packets, then a terminator packet with `0xAA 0x55` at bytes 62–63.
 
 Up to 60 events per macro. Writing replaces every macro on the keyboard; there

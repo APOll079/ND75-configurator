@@ -536,6 +536,28 @@ impl KeymapTab {
             .collect()
     }
 
+    /// Keys on the shown layer bound to a macro number past the macros known
+    /// from the Macros tab. The keyboard reads an erased entry for those and
+    /// can reset when one is pressed. Nothing is reported while no macros are
+    /// known (they may just not have been read yet).
+    fn missing_macro_keys(&self, layout: &LayoutDef) -> usize {
+        let ReadState::Ok(r) = &self.read else {
+            return 0;
+        };
+        if self.macros.is_empty() {
+            return 0;
+        }
+        let raw = r.raw(self.layer);
+        layout
+            .keys
+            .iter()
+            .filter(|k| {
+                let now = read_slot_bytes(raw, k.slot);
+                now[0] == 6 && now[1] as usize >= self.macros.len()
+            })
+            .count()
+    }
+
     /// Put one base-layer key back to stock (same confirm and write as Reset).
     fn start_reset_key(&mut self, k: &nd75_data::layout::PhysicalKey) {
         let ReadState::Ok(r) = &self.read else {
@@ -875,6 +897,19 @@ impl KeymapTab {
         }
         if let Some((ok, t)) = &self.config_note {
             theme::note(ui, *ok, t);
+        }
+        let missing = self.missing_macro_keys(layout);
+        if missing > 0 {
+            theme::note(
+                ui,
+                false,
+                &format!(
+                    "{missing} key{} on the {} layer play a macro that isn't there. Rebind {} or write more macros.",
+                    if missing == 1 { "" } else { "s" },
+                    layer_name(self.layer).to_lowercase(),
+                    if missing == 1 { "it" } else { "them" },
+                ),
+            );
         }
         let stale = self.stale_macro_keys(layout);
         if !stale.is_empty() && !self.busy() && self.pending.is_none() {
