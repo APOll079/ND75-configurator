@@ -20,6 +20,7 @@ pub mod live;
 pub mod macros;
 pub mod packet;
 pub mod perkey;
+pub mod radio_image;
 pub mod rgb;
 pub mod settings_page;
 pub mod shadow;
