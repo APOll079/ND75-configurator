@@ -53,6 +53,7 @@ impl Cpu {
             | self.ipsr
     }
 
+    #[inline(always)]
     fn set_flags(&mut self, v: u32) {
         self.n = v >> 31 & 1 != 0;
         self.z = v >> 30 & 1 != 0;
@@ -76,6 +77,7 @@ impl Cpu {
         self.nz(s)
     }
 
+    #[inline(always)]
     fn shift(&mut self, op: u32, v: u32, by: u32) -> u32 {
         let r = match (op, by) {
             (_, 0) => v,
@@ -112,6 +114,7 @@ impl Cpu {
         self.nz(r)
     }
 
+    #[inline(always)]
     fn cond(&self, c: u32) -> bool {
         let r = match c >> 1 {
             0 => self.z,
@@ -194,7 +197,7 @@ impl Cpu {
     }
 
     /// Runs one instruction and returns its cycles.
-    #[inline]
+    #[inline(always)]
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> Result<u32, Fault> {
         let pc = self.r[15];
         let op = u32::from(bus.fetch(pc).ok_or_else(|| self.fault("no code here"))?);
