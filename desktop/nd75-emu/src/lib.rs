@@ -93,6 +93,11 @@ impl Emu {
         self.board.i2c.time = t;
     }
 
+    /// What the clock chip says.
+    pub fn time(&self) -> Time {
+        self.board.i2c.time
+    }
+
     pub fn set_battery(&mut self, percent: u8, charging: bool) {
         self.board.i2c.battery = percent.min(100);
         self.board.charging = charging;
@@ -202,6 +207,11 @@ impl Emu {
     /// 0 USB, 1 Bluetooth, 2 the dongle.
     pub fn link_mode(&self) -> u8 {
         self.board.ram8(0xDE)
+    }
+
+    /// The whole of the picture flash chip.
+    pub fn flash_chip(&self) -> &[u8] {
+        &self.board.chip.mem
     }
 
     /// Frames the firmware handed to the radio module.
