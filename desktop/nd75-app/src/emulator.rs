@@ -523,10 +523,7 @@ mod tests {
             .iter()
             .map(|b| binding_label(b, LegendSet::Us))
             .collect();
-        assert_eq!(
-            names,
-            ["Shift", "Shift+A", "Caps Lock", "Volume up", "Scroll up"]
-        );
+        assert_eq!(names, ["SHIFT", "SHIFT+A", "CAPS", "VOL+", "Scroll up"]);
     }
 
     #[test]
