@@ -301,6 +301,9 @@ impl Board {
                 self.lcd.data(p[0]);
             }
         }
+        // The enable bit drops by itself, so the firmware's next
+        // read-modify-write of the register starts nothing.
+        *self.regs.slot(SCREEN_SPI + 0x24) &= !1;
         *self.regs.slot(SCREEN_SPI + 0x14) |= 0x20;
         self.set_pending(IRQ_SCREEN);
     }
