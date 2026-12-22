@@ -22,7 +22,7 @@ pub const PAGE_TOP: &str = "nd75-page-top";
 /// Left and right x of the whole page area, outside the centred column.
 pub const PAGE_OUTER: &str = "nd75-page-outer";
 /// Distance from the start of the tab's content to the top of the board.
-const BOARD_TOP: f32 = 26.0;
+const BOARD_TOP: f32 = 40.0;
 const INSET_X: f32 = 4.0;
 const INSET_TOP: f32 = 3.0;
 const INSET_BOTTOM: f32 = 7.0;

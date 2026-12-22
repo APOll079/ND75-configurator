@@ -766,7 +766,11 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(egui::Margin::symmetric(MARGIN_X, 0)),
+                    // The right margin is inside, so the scroll bar can use it.
+                    .inner_margin(egui::Margin {
+                        left: MARGIN_X,
+                        ..egui::Margin::ZERO
+                    }),
             )
             .show(ctx, |ui| {
                 // The bar floats over the page and shows only when the page
@@ -784,7 +788,9 @@ impl eframe::App for App {
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                     )
                     .show(ui, |ui| {
-                        let outer = ui.max_rect();
+                        let mut outer = ui.max_rect();
+                        *outer.right_mut() -= f32::from(MARGIN_X);
+                        ui.set_max_width(outer.width());
                         ui.ctx().data_mut(|d| {
                             d.insert_temp(
                                 egui::Id::new(keyboard::PAGE_OUTER),

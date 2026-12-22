@@ -1037,7 +1037,7 @@ impl LightingTab {
             ("Across", Direction::Horizontal),
             ("Down", Direction::Vertical),
             ("Diagonal", Direction::Diagonal),
-            ("Centre out", Direction::Radial),
+            ("Centre", Direction::Radial),
         ];
         theme::heading(ui, "Gradient");
         let mut ends: Vec<[u8; 3]> = PRESETS.to_vec();
@@ -1233,7 +1233,7 @@ pub(crate) fn swatches(ui: &mut Ui, list: &[[u8; 3]], chosen: Option<[u8; 3]>) -
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
         for c in list {
             let label = (*c == [0, 0, 0]).then_some("Off");
-            if swatch(ui, *c, 26.0, chosen == Some(*c), label).clicked() {
+            if swatch(ui, *c, 22.0, chosen == Some(*c), label).clicked() {
                 hit = Some(*c);
             }
         }

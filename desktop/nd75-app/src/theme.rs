@@ -550,10 +550,13 @@ pub fn heading(ui: &mut Ui, text: &str) {
 
 /// Section title followed by a count or state in grey.
 pub fn heading_with(ui: &mut Ui, text: &str, state: &str) {
-    ui.horizontal(|ui| {
+    ui.scope(|ui| {
+        // As high as a plain heading.
         ui.spacing_mut().interact_size.y = 0.0;
-        ui.label(RichText::new(text).font(semibold(14.0)).color(TEXT));
-        ui.label(RichText::new(state).color(MUTED));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(text).font(semibold(14.0)).color(TEXT));
+            ui.label(RichText::new(state).color(MUTED));
+        });
     });
     ui.add_space(2.0);
 }
@@ -567,7 +570,6 @@ pub fn small(ui: &mut Ui, text: &str) -> Response {
 pub fn hint(ui: &mut Ui, text: &str) {
     ui.add_space(-4.0);
     small(ui, text);
-    ui.add_space(4.0);
 }
 
 /// Text in red or normal, for the result of an action.

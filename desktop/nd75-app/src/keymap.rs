@@ -627,7 +627,7 @@ impl KeymapTab {
                 let r = ui.add(
                     theme::field(&mut d.path)
                         .hint_text("Path to a .json file")
-                        .desired_width(ui.available_width() - 164.0),
+                        .desired_width(ui.available_width() - 158.0),
                 );
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (theme::primary(ui, "Open", !d.path.trim().is_empty()).clicked() || enter)
@@ -658,7 +658,7 @@ impl KeymapTab {
                     ui.add(
                         theme::field(&mut d.name)
                             .hint_text("Name")
-                            .desired_width(ui.available_width() - 122.0),
+                            .desired_width(ui.available_width() - 119.0),
                     );
                     if theme::secondary(ui, "Save preset", !d.name.trim().is_empty()).clicked() {
                         save_as = Some(d.name.trim().to_string());
@@ -1171,7 +1171,7 @@ impl KeymapTab {
                 ],
                 &rows,
             );
-            ui.add_space(4.0);
+            ui.add_space(8.0);
             let disabled: Option<String> = if self.layer == Layer::Fn && is_fn_locked(k.slot) {
                 Some("Built into the keyboard. Only the base layer can change.".into())
             } else if read.is_none() {

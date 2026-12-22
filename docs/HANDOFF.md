@@ -169,7 +169,7 @@ desktop/
                              Alt+Tab / Alt+F4 blocks, Key debounce, layout)
     key_tester.rs            egui key -> HID usage, board slots for a usage
     udev_install.rs          one-click udev rule install via pkexec
-    theme.rs                 colours, fonts (IBM Plex), buttons, panels
+    theme.rs                 colours, fonts (IBM Plex), shared widgets and their rules
     background.rs            `nd75 --background` helper (screen updates
                              after the window closes); unix + Windows
     paths.rs                 data_dir()/state_dir() via `directories`
@@ -242,7 +242,7 @@ keyboard.
   settings into `ScreenTab.keeping`. Changing colours/mode afterwards does
   not affect it until pressed again. "Show on keyboard" clears it (the
   keyboard then shows something else). Stop is in the Screen tab and in the
-  header ("Updating the screen on the keyboard · Stop"). Disconnect also stops.
+  status bar at the bottom, with Stop. Disconnect also stops.
   `forget_kept()` on connect/disconnect makes the tab re-send the job.
 - Weather jobs use the **looked-up place** (`place.query`), not the raw text
   field, so typing doesn't trigger a fetch per keystroke. No job exists until

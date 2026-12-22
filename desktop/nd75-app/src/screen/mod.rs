@@ -1338,10 +1338,8 @@ impl ScreenTab {
                     Mode::Text => self.text_section(ui),
                     Mode::Weather => self.weather_section(ui, ctx),
                     Mode::Picture => self.picture_section(ui, ctx),
-                    Mode::Calendar => {
-                        self.path_section(ui, "Next event", "Path to an .ics file", true)
-                    }
-                    Mode::Mail => self.path_section(ui, "Unread mail", "Path to a Maildir", false),
+                    Mode::Calendar => self.path_section(ui, "Next event", ".ics file", true),
+                    Mode::Mail => self.path_section(ui, "Unread mail", "Maildir folder", false),
                     Mode::Draw => {}
                 }
                 if self.mode != Mode::Picture {
@@ -1363,7 +1361,7 @@ impl ScreenTab {
         } else {
             &mut self.x.mail
         };
-        let r = theme::row(ui, "File", |ui| {
+        let r = theme::row(ui, "Path", |ui| {
             ui.add(
                 theme::field(field)
                     .hint_text(hint)

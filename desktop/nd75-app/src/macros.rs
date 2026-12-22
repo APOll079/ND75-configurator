@@ -764,7 +764,7 @@ impl MacrosTab {
             }
         });
         if !recording && self.recording.is_none() {
-            theme::row(ui, "Wait times", |ui| {
+            theme::row(ui, "Recorded waits", |ui| {
                 ui.horizontal(|ui| {
                     theme::segmented(
                         ui,
@@ -885,6 +885,7 @@ impl MacrosTab {
                         theme::segmented(&mut c, &mut s.down, &[(true, "Down"), (false, "Up")]);
                         c.add_space((rect.left() + WAIT - c.cursor().left()).max(0.0));
                     }
+                    c.spacing_mut().interact_size.x = 80.0;
                     let mut ms = s.delay as u32 * 10;
                     let wait = egui::DragValue::new(&mut ms)
                         .range(10..=MAX_DELAY_MS)
