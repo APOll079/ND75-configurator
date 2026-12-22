@@ -80,3 +80,11 @@ arguments and compare the PNGs / SHA-1s. `Emu` is importable for scripting
 Naming note: by the manual, `0x4001C000` is SPI0 (panel) and `0x40058000` is
 SPI1 (external flash). The text above and `emu.py` comments swap the names;
 the addresses are right.
+
+## Driver library
+
+- `driver_fx_emu.py mui.dll rgb-keyboard.xml MODE STEPS [out.json]`: runs the
+  effect code of the driver's UI library (`CustomLightMode`) in Unicorn and
+  writes, per update, `[LED slot, R, G, B, brightness]` for all 81 keys. The
+  hashes in `live_fx.rs` come from it. Needs `unicorn` and `pefile`; the two
+  input files come from the driver installer.

@@ -8,16 +8,6 @@ pub struct KeyPos {
     pub y: f32,
 }
 
-pub(crate) fn hash(a: u32, b: u32) -> f32 {
-    let mut h = a.wrapping_mul(0x9e37_79b1) ^ b.wrapping_mul(0x85eb_ca6b).wrapping_add(0x1234_5678);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2c1b_3c6d);
-    h ^= h >> 12;
-    h = h.wrapping_mul(0x297a_2d39);
-    h ^= h >> 15;
-    (h & 0xffff) as f32 / 65536.0
-}
-
 pub(crate) fn hsv(h: f32) -> [u8; 3] {
     eframe::egui::ecolor::Hsva::new(h.rem_euclid(1.0), 1.0, 1.0, 1.0).to_srgb()
 }

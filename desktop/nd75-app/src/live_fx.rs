@@ -1,7 +1,7 @@
 //! Live lighting effects: pure frame generators. A frame is the colour of
 //! every LED slot on the board at time `t`; nothing here touches USB.
 
-use crate::light_preview::{hash, positions};
+use crate::light_preview::positions;
 use nd75_data::layout::LayoutDef;
 use nd75_protocol::perkey::led_slot;
 
@@ -55,8 +55,8 @@ const SPECTRUM_WHEEL: [u8; 192] = [
 const DRIVER_TICK: f32 = 0.016;
 
 /// How many times the library has stepped its colours after `t` seconds. The
-/// speed slider (1..15 in the library) sets a divider of `15 - speed` ticks,
-/// at least 1. The app's 1..5 speeds map to 3, 6, 9, 12, 15 (not decoded).
+/// speed slider (0..15 in the driver, 15 at first) sets a divider of
+/// `15 - speed` ticks, at least 1. The app's speeds 1..5 are 3, 6, 9, 12, 15.
 fn driver_steps(speed: u8, t: f32) -> usize {
     let s = u32::from(speed.clamp(1, 5)) * 3;
     let divider = (15 - s).max(1);
@@ -483,9 +483,42 @@ fn palette(r: u32) -> [u8; 3] {
     PALETTE[if v <= 106 { v } else { v - 106 }]
 }
 
-/// Stand-in for the library's `rand()`: a fixed hash, so frames repeat.
-fn rand15(a: usize, b: usize) -> u32 {
-    (hash(a as u32, b as u32) * 32768.0) as u32
+/// What the library's `rand()` returns: it calls `srand(0xE8)` before every
+/// draw, so the C runtime gives the same number each time.
+const RAND: u32 = 796;
+
+/// Random colour number `n`. The library counts its draws 1..=100 and adds the
+/// count to `rand()`, so the colours are a fixed walk through the palette.
+fn nth_colour(n: usize) -> [u8; 3] {
+    palette(RAND + ((n - 1) % 100) as u32 + 1)
+}
+
+/// Row the falling bit of column `col` is on after `update` updates (6 is off
+/// the board).
+fn flutter_row(col: usize, update: usize) -> usize {
+    (FLUTTER_MASK[col].trailing_zeros() as usize + update) % 7
+}
+
+/// Colours drawn by Fluttering in the first `updates` updates. It draws in
+/// every update, also while another effect is on.
+fn flutter_draws(updates: usize) -> usize {
+    let cols = FLUTTER_MASK.len();
+    let on_board = |u| (0..cols).filter(|&c| flutter_row(c, u) < 6).count();
+    updates / 7 * cols * 6 + (1..=updates % 7).map(on_board).sum::<usize>()
+}
+
+/// Colours drawn by Starlight up to and including key `order` in `update`.
+fn star_draws(update: usize, order: usize) -> usize {
+    let resets = |(i, &start): (usize, &u8)| {
+        let until = if i <= order { update } else { update - 1 };
+        let first = usize::from(start) + 1;
+        if until < first {
+            0
+        } else {
+            (until - first) / 256 + 1
+        }
+    };
+    STAR_START.iter().enumerate().map(resets).sum()
 }
 
 /// The ring a code is in (a later ring wins for the two codes in two rings).
@@ -504,24 +537,23 @@ fn driver_rgb(fx: Fx, k: &DriverKey, steps: usize) -> Option<[u8; 3]> {
     Some(match fx {
         Fx::Starlight => {
             // Down-counter from a per-key start to 0, then back to 255 with
-            // a new random colour; brightness is the counter itself.
-            let s = usize::from(STAR_START[k.order]);
-            let b = back(s, steps, 256) as u8;
-            let cycle = if steps < s { 0 } else { (steps - s) / 256 + 1 };
-            lit(palette(rand15(k.order, cycle)), b)
+            // a new colour; brightness is the counter itself. One full turn in,
+            // so every key has had a colour.
+            let update = steps + 257;
+            let start = usize::from(STAR_START[k.order]);
+            let drawn = update - (update - start - 1) % 256;
+            let n = flutter_draws(drawn - 1) + star_draws(drawn, k.order);
+            lit(nth_colour(n), back(start, steps, 256) as u8)
         }
         Fx::Fluttering => {
             // One bit per column walks down the rows (7 positions, the last
-            // off the board); a key gets a new random colour when it passes.
-            let p0 = FLUTTER_MASK[k.col].trailing_zeros() as usize;
-            let d = (k.row + 7 - p0 % 7) % 7;
-            let first = if d == 0 { 7 } else { d };
-            let hits = if steps < first {
-                0
-            } else {
-                (steps - first) / 7 + 1
-            };
-            lit(palette(rand15(usize::from(k.code), hits)), 0xFF)
+            // off the board); a key gets a new colour when it passes. One
+            // full turn in, so every key has had a colour.
+            let update = steps + 7;
+            let drawn = update - (flutter_row(k.col, update) + 7 - k.row) % 7;
+            let in_update = (0..=k.col).filter(|&c| flutter_row(c, drawn) < 6);
+            let n = flutter_draws(drawn - 1) + in_update.count();
+            lit(nth_colour(n), 0xFF)
         }
         Fx::DynamicBreathing => {
             let [g, r, b] = BREATH_COLS[k.col];
@@ -578,7 +610,7 @@ pub fn live_keys(layout: &LayoutDef) -> Vec<LiveKey> {
 
 /// The driver's real-time effects. All but Static On and Turn Off follow the
 /// library's per-key animators (library modes 4, 5, 7, 9, 10, 11, 12;
-/// Starlight and Fluttering use `rand()` there, here a fixed hash).
+/// the random colours of Starlight and Fluttering included).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fx {
     StaticOn,
@@ -888,6 +920,32 @@ mod tests {
         }
     }
 
+    /// Hashes of 500 frames made by the driver's own library code, run in an
+    /// emulator (tools/fw/driver_fx_emu.py).
+    #[test]
+    fn decoded_effects_equal_the_driver_library() {
+        for (fx, want) in [
+            (Fx::Starlight, 0x8447BA766DC4F4DF),
+            (Fx::Fluttering, 0x2FF2DBDE189E501D),
+            (Fx::DynamicBreathing, 0x7E3204324FBAEDA9),
+            (Fx::ColorfulFountain, 0xF46691255405072D),
+            (Fx::RainbowWave, 0x08612CE03C2689B1),
+            (Fx::FollowingCurrents, 0xB99F76D452191FE8),
+            (Fx::PeakRevolving, 0x721184FA884A1BFF),
+        ] {
+            let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+            for steps in 1..=500 {
+                for (led, ..) in DRIVER_KEYS {
+                    let k = driver_key(usize::from(led)).unwrap();
+                    for c in driver_rgb(fx, &k, steps).unwrap_or([0; 3]) {
+                        h = (h ^ u64::from(c)).wrapping_mul(0x100_0000_01B3);
+                    }
+                }
+            }
+            assert_eq!(h, want, "{fx:?}");
+        }
+    }
+
     #[test]
     fn starlight_counts_down_and_recolours_after_zero() {
         // Esc starts at 120 (table entry 0): bright 120 at step 0, black at
@@ -907,8 +965,8 @@ mod tests {
 
     #[test]
     fn fluttering_keeps_a_colour_for_seven_updates() {
-        // Esc (row 0, column 1): mask 4 (bit 2), so a hit when (2 + u) % 7
-        // == 0, the first at u = 5.
+        // Esc (row 0, column 1): mask 4 (bit 2), so a hit at every
+        // (2 + u) % 7 == 0.
         let at = |n| rgb_at(Fx::Fluttering, 1, n);
         for n in 5..12 {
             assert_eq!(at(n), at(5), "{n}");
