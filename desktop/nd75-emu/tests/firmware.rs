@@ -18,6 +18,7 @@ use std::time::Duration;
 const A: (usize, usize) = (1, 3);
 const B: (usize, usize) = (6, 4);
 const R: (usize, usize) = (4, 2);
+const T: (usize, usize) = (5, 2);
 const F1: (usize, usize) = (1, 0);
 const FN: (usize, usize) = (10, 5);
 const LSHIFT: (usize, usize) = (0, 4);
@@ -471,6 +472,20 @@ fn the_radio_link() {
     assert!(keys.iter().any(|f| f[3] == 4), "{keys:02x?}");
     assert_eq!(keys.last().map(|f| f[3]), Some(0));
     assert!(b.reports(1).is_empty(), "nothing over the cable");
+
+    // Fn+T: back to the cable, and the computer sets the keyboard up again.
+    b.press(FN);
+    b.press(T);
+    b.release(T);
+    b.release(FN);
+    b.emu.run_ms(3000);
+    b.ok();
+    assert_eq!(b.emu.link_mode(), 0);
+    assert!(b.emu.host.idle());
+    assert_eq!(b.emu.peek(0x12E0), 1);
+    b.drain();
+    b.press(A);
+    assert_eq!(b.reports(1), [boot_report(0, &[4])]);
 }
 
 #[test]

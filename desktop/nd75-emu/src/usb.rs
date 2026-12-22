@@ -98,11 +98,25 @@ impl Host {
         }
     }
 
+    /// The keyboard has gone: what was under way fails.
+    fn detach(&mut self) {
+        self.attached = false;
+        self.finish(Err(()));
+        for j in self.jobs.drain(..) {
+            self.replies.insert(j.id, Err(()));
+        }
+        self.out.clear();
+    }
+
     /// One look at the bus. The firmware is not in an interrupt.
     pub fn poll(&mut self, b: &mut Board) {
         // One event at a time, as on the wire.
         if b.usb_status & 0xFFF_FFFF != 0 || b.usb_status & RESET != 0 {
             return;
+        }
+        // The firmware takes itself off the bus for the radio modes.
+        if self.attached && !b.usb_pull_up() {
+            self.detach();
         }
         if !self.attached {
             // The pull-up is on.
