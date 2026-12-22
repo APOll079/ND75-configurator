@@ -185,8 +185,11 @@ impl ProfilesPanel {
     /// Which profile goes with which program.
     fn programs_ui(&mut self, ui: &mut Ui) {
         let before = self.auto.enabled;
-        let hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
-        let body = if hyprland { "" } else { "Needs Hyprland." };
+        let body = if autoswitch::supported() {
+            ""
+        } else {
+            "Doesn't work on this desktop."
+        };
         settings::row(ui, "Switch automatically", body, |ui| {
             theme::segmented(ui, &mut self.auto.enabled, &[(false, "Off"), (true, "On")]);
         });

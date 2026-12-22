@@ -83,7 +83,12 @@ impl RunEdit {
             if theme::secondary(ui, "Close", true).clicked() {
                 act = Do::Close;
             }
-            if theme::secondary(ui, "Export Hyprland binds", true).clicked() {
+            let export = if actions::on_niri() {
+                "Export niri binds"
+            } else {
+                "Export Hyprland binds"
+            };
+            if theme::secondary(ui, export, true).clicked() {
                 act = Do::Export;
             }
         });

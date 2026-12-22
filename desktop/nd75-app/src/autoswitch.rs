@@ -1,5 +1,5 @@
 //! Per-program profiles. The active window's class comes from Hyprland's
-//! `.socket2` event socket, `swaymsg` events on Sway, `kdotool` on KDE or
+//! `.socket2` event socket, niri's `$NIRI_SOCKET`, `swaymsg` events on Sway, `kdotool` on KDE or
 //! `xprop` on X11 (the last two are polled). A profile is applied
 //! only after the same class has been active for 2 s, and never more often
 //! than every 10 s, because applying writes to the keyboard's flash. Off by
@@ -136,6 +136,7 @@ impl Debounce {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Hyprland,
+    Niri,
     Sway,
     Kde,
     X11,
@@ -145,6 +146,7 @@ pub enum Backend {
 #[derive(Clone, Debug, Default)]
 pub struct Env {
     pub hyprland: bool,
+    pub niri: bool,
     pub swaysock: bool,
     pub swaymsg: bool,
     pub desktop: String,
@@ -159,6 +161,7 @@ impl Env {
         let var = |k: &str| std::env::var(k).unwrap_or_default();
         Self {
             hyprland: !var("HYPRLAND_INSTANCE_SIGNATURE").is_empty(),
+            niri: !var("NIRI_SOCKET").is_empty(),
             swaysock: !var("SWAYSOCK").is_empty(),
             swaymsg: on_path("swaymsg"),
             desktop: var("XDG_CURRENT_DESKTOP"),
@@ -183,6 +186,8 @@ impl Backend {
     pub fn detect(e: &Env) -> Option<Self> {
         if e.hyprland {
             Some(Self::Hyprland)
+        } else if e.niri {
+            Some(Self::Niri)
         } else if e.swaysock && e.swaymsg {
             Some(Self::Sway)
         } else if e.kdotool && e.desktop.to_ascii_uppercase().contains("KDE") {
@@ -228,6 +233,58 @@ pub fn sway_class(line: &str) -> Option<String> {
             .unwrap_or("")
             .to_owned(),
     )
+}
+
+/// Follows niri's event stream: which windows there are and which has focus.
+#[derive(Default)]
+pub struct NiriState {
+    windows: std::collections::HashMap<u64, String>,
+    focus: Option<u64>,
+}
+
+impl NiriState {
+    fn window(&mut self, w: &serde_json::Value) {
+        let Some(id) = w.get("id").and_then(|i| i.as_u64()) else {
+            return;
+        };
+        let app = w.get("app_id").and_then(|a| a.as_str()).unwrap_or("");
+        self.windows.insert(id, app.to_owned());
+        if w.get("is_focused").and_then(|f| f.as_bool()) == Some(true) {
+            self.focus = Some(id);
+        } else if self.focus == Some(id) {
+            self.focus = None;
+        }
+    }
+
+    /// Takes one line. Returns the focused window's app id (empty when no
+    /// window has focus) if the line could have changed it.
+    pub fn line(&mut self, line: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        if let Some(e) = v.get("WindowsChanged") {
+            self.windows.clear();
+            self.focus = None;
+            for w in e.get("windows")?.as_array()? {
+                self.window(w);
+            }
+        } else if let Some(e) = v.get("WindowOpenedOrChanged") {
+            self.window(e.get("window")?);
+        } else if let Some(e) = v.get("WindowClosed") {
+            let id = e.get("id")?.as_u64()?;
+            self.windows.remove(&id);
+            if self.focus == Some(id) {
+                self.focus = None;
+            }
+        } else {
+            let e = v.get("WindowFocusChanged")?;
+            self.focus = e.get("id")?.as_u64();
+        }
+        Some(
+            self.focus
+                .and_then(|id| self.windows.get(&id))
+                .cloned()
+                .unwrap_or_default(),
+        )
+    }
 }
 
 #[cfg(unix)]
@@ -290,6 +347,31 @@ mod watch {
         }
     }
 
+    fn niri(tx: &Sender<String>) {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let Some(mut stream) =
+            std::env::var_os("NIRI_SOCKET").and_then(|p| UnixStream::connect(p).ok())
+        else {
+            return;
+        };
+        if stream.write_all(b"\"EventStream\"\n").is_err() {
+            return;
+        }
+        let mut state = NiriState::default();
+        let mut last: Option<String> = None;
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { return };
+            let Some(c) = state.line(&line) else { continue };
+            if last.as_deref() != Some(&c) {
+                if tx.send(c.clone()).is_err() {
+                    return;
+                }
+                last = Some(c);
+            }
+        }
+    }
+
     fn sway(tx: &Sender<String>) {
         let Ok(mut child) = Command::new("swaymsg")
             .args(["-t", "subscribe", "-m", "[\"window\"]"])
@@ -336,11 +418,17 @@ mod watch {
     pub fn read(b: Backend, tx: &Sender<String>) {
         match b {
             Backend::Hyprland => hyprland(tx),
+            Backend::Niri => niri(tx),
             Backend::Sway => sway(tx),
             Backend::X11 => x11(tx),
             Backend::Kde => kde(tx),
         }
     }
+}
+
+/// Whether the active window can be told on this desktop.
+pub fn supported() -> bool {
+    cfg!(unix) && Backend::detect(&Env::current()).is_some()
 }
 
 #[cfg(unix)]
@@ -418,6 +506,13 @@ mod tests {
             ..env()
         };
         assert_eq!(Backend::detect(&hypr), Some(Backend::Hyprland));
+        let niri = Env {
+            niri: true,
+            display: true,
+            session_type: "wayland".into(),
+            ..env()
+        };
+        assert_eq!(Backend::detect(&niri), Some(Backend::Niri));
         let sway = Env {
             swaysock: true,
             swaymsg: true,
@@ -475,6 +570,43 @@ mod tests {
             Some("firefox".into())
         );
         assert_eq!(x11_class("WM_CLASS:  not found.\n"), None);
+    }
+
+    #[test]
+    fn follows_niri_events() {
+        let mut s = NiriState::default();
+        assert_eq!(s.line(r#"{"Ok":"Handled"}"#), None);
+        let all = r#"{"WindowsChanged":{"windows":[
+            {"id":1,"title":"a","app_id":"foot","is_focused":false},
+            {"id":2,"title":"b","app_id":"firefox","is_focused":true}]}}"#
+            .replace('\n', "");
+        assert_eq!(s.line(&all), Some("firefox".into()));
+        assert_eq!(
+            s.line(r#"{"WindowFocusChanged":{"id":1}}"#),
+            Some("foot".into())
+        );
+        assert_eq!(
+            s.line(r#"{"WorkspaceActivated":{"id":1,"focused":true}}"#),
+            None
+        );
+        assert_eq!(
+            s.line(
+                r#"{"WindowOpenedOrChanged":{"window":{"id":3,"app_id":"mpv","is_focused":true}}}"#
+            ),
+            Some("mpv".into())
+        );
+        assert_eq!(s.line(r#"{"WindowClosed":{"id":3}}"#), Some(String::new()));
+        assert_eq!(
+            s.line(r#"{"WindowFocusChanged":{"id":null}}"#),
+            Some(String::new())
+        );
+        // A window without an app id.
+        assert_eq!(
+            s.line(
+                r#"{"WindowOpenedOrChanged":{"window":{"id":4,"app_id":null,"is_focused":true}}}"#
+            ),
+            Some(String::new())
+        );
     }
 
     #[test]

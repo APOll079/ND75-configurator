@@ -160,6 +160,24 @@ fn url_of(text: &str) -> String {
     }
 }
 
+/// A window manager command that works on niri and Hyprland.
+fn on_wm(niri: &str, hyprland: &str) -> String {
+    format!(
+        "if [ -n \"$NIRI_SOCKET\" ]; then niri msg action {niri}; else hyprctl dispatch {hyprland}; fi"
+    )
+}
+
+/// What versions before niri support saved for these kinds.
+fn old_command(kind: Kind) -> Option<&'static str> {
+    Some(match kind {
+        Kind::ShowDesktop => "hyprctl dispatch workspace empty",
+        Kind::CloseWindow => "hyprctl dispatch killactive",
+        Kind::SwitchWindows => "hyprctl dispatch cyclenext",
+        Kind::LogOff => "hyprctl dispatch exit",
+        _ => return None,
+    })
+}
+
 /// The default command line for a kind. Empty for `Text`.
 pub fn build_command(kind: Kind, text: &str) -> String {
     let t = text.trim();
@@ -178,12 +196,13 @@ pub fn build_command(kind: Kind, text: &str) -> String {
         Kind::Homepage => "gtk-launch \"$(xdg-settings get default-web-browser)\" \
              || xdg-open https://"
             .into(),
-        Kind::ShowDesktop => "hyprctl dispatch workspace empty".into(),
+        // niri keeps an empty workspace last and stops there.
+        Kind::ShowDesktop => on_wm("focus-workspace 255", "workspace empty"),
         Kind::MyComputer => "xdg-open \"$HOME\"".into(),
         Kind::Lock => "loginctl lock-session".into(),
-        Kind::CloseWindow => "hyprctl dispatch killactive".into(),
-        Kind::SwitchWindows => "hyprctl dispatch cyclenext".into(),
-        Kind::LogOff => "hyprctl dispatch exit".into(),
+        Kind::CloseWindow => on_wm("close-window", "killactive"),
+        Kind::SwitchWindows => on_wm("focus-window-previous", "cyclenext"),
+        Kind::LogOff => on_wm("quit --skip-confirmation", "exit"),
         Kind::Sleep => "systemctl suspend".into(),
         Kind::Shutdown => "systemctl poweroff".into(),
         Kind::Restart => "systemctl reboot".into(),
@@ -388,8 +407,8 @@ pub fn from_json(text: &str) -> Vec<Action> {
         };
         let text = e["text"].as_str().unwrap_or("").to_string();
         let command = match e["command"].as_str() {
-            Some(c) => c.to_string(),
-            None => build_command(kind, &text),
+            Some(c) if old_command(kind) != Some(c) => c.to_string(),
+            _ => build_command(kind, &text),
         };
         out.retain(|a| a.code != code);
         out.push(Action {
@@ -442,13 +461,66 @@ pub fn hyprland_binds(actions: &[Action], have: &dyn Fn(&str) -> bool) -> String
     s
 }
 
+/// The name niri matches for F13..F24. XKB gives these keys other symbols;
+/// F19 and F24 have none.
+fn niri_key(code: u8) -> Option<&'static str> {
+    Some(match code - 0x68 + 13 {
+        13 => "XF86Tools",
+        14 => "XF86Launch5",
+        15 => "XF86Launch6",
+        16 => "XF86Launch7",
+        17 => "XF86Launch8",
+        18 => "XF86Launch9",
+        20 => "XF86AudioMicMute",
+        21 => "XF86TouchpadToggle",
+        22 => "XF86TouchpadOn",
+        23 => "XF86TouchpadOff",
+        _ => return None,
+    })
+}
+
+/// A `binds` block for niri, one bind per action.
+pub fn niri_binds(actions: &[Action], have: &dyn Fn(&str) -> bool) -> String {
+    let mut s = String::from("// ND75 actions\nbinds {\n");
+    for a in actions {
+        let Some(line) = shell_line(a, have) else {
+            continue;
+        };
+        let line = line
+            .replace('\n', " ")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        match niri_key(a.code) {
+            Some(k) => s.push_str(&format!(
+                "    {k} repeat=false {{ spawn-sh \"{line}\"; }} // {}\n",
+                a.key_name()
+            )),
+            None => s.push_str(&format!("    // {}: niri can't bind it\n", a.key_name())),
+        }
+    }
+    s.push_str("}\n");
+    s
+}
+
+pub fn on_niri() -> bool {
+    std::env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty())
+}
+
 pub fn export_binds_path() -> PathBuf {
-    crate::config_file::folder().join("nd75-actions.conf")
+    crate::config_file::folder().join(if on_niri() {
+        "nd75-actions.kdl"
+    } else {
+        "nd75-actions.conf"
+    })
 }
 
 /// Write the bind lines next to the configs; returns the text and the file.
 pub fn export_binds(actions: &[Action]) -> std::io::Result<(String, PathBuf)> {
-    let text = hyprland_binds(actions, &on_path);
+    let text = if on_niri() {
+        niri_binds(actions, &on_path)
+    } else {
+        hyprland_binds(actions, &on_path)
+    };
     let p = export_binds_path();
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
@@ -685,6 +757,29 @@ mod tests {
         assert!(s.contains("bind = , F13, exec, loginctl lock-session\n"));
         assert!(s.contains("bind = , F14, exec, wtype -- 'x'\n"));
         assert!(!s.contains("F15"));
+    }
+
+    #[test]
+    fn niri_lines() {
+        let list = vec![
+            Action::new(0x68, Kind::File, "~/a b"),
+            Action::new(0x6e, Kind::Lock, ""),
+        ];
+        assert_eq!(
+            niri_binds(&list, &none),
+            "// ND75 actions\nbinds {\n    XF86Tools repeat=false { spawn-sh \
+             \"xdg-open \\\"$HOME\\\"/'a b'\"; } // F13\n    // F19: niri can't bind it\n}\n"
+        );
+    }
+
+    #[test]
+    fn old_window_commands_are_updated() {
+        let t = |c: &str| {
+            format!(r#"{{"actions":[{{"key":"F13","kind":"close-window","command":"{c}"}}]}}"#)
+        };
+        let new = from_json(&t("hyprctl dispatch killactive"));
+        assert!(new[0].command.contains("niri msg action close-window"));
+        assert_eq!(from_json(&t("my-own"))[0].command, "my-own");
     }
 
     #[test]
