@@ -164,6 +164,10 @@ class Emu:
                     todo.append(int(i.op_str.lstrip('#'), 16))
                 elif mn == 'bx' or (mn == 'pop' and 'pc' in i.op_str):
                     break
+                elif mn == 'add' and i.op_str.startswith('pc'):     # halfword jump table right behind
+                    n = next((self.img[b] for b in range(a - 2, a - 20, -2) if self.img[b + 1] >> 3 == 5), 0)
+                    todo += [a + 4 + 2 * struct.unpack_from('<H', self.img, a + 2 + 2 * k)[0] for k in range(n)]
+                    break
                 elif mn == 'mov' and i.op_str.startswith('pc'):
                     break
                 a += i.size
@@ -332,7 +336,7 @@ def run_case(emu, img, c, trials, seed0, verbose=True):
                     why = f'return model {(r or 0) & mask:#x} code {r0 & mask:#x}'
         if why:
             fails += 1
-            if verbose and fails <= 2:
+            if verbose and fails <= int(os.environ.get('SHOW', 2)):
                 print(f'   {c.addr:#x} trial {t} args {[hex(a) for a in args]}: {why}')
         else:
             for a, s in emu.blocks.items():
