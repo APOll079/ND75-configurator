@@ -140,6 +140,28 @@ pub fn reply_ok(reply: &[u8], cmd: u8, len: u8) -> bool {
         && reply[..31].iter().fold(0u8, |a, &b| a.wrapping_add(b)) == reply[31]
 }
 
+/// Sends per write, the first one included.
+const SENDS: usize = 3;
+
+/// Runs a write, again if its reply went missing. The keyboard sends each reply
+/// once, so a lost one says nothing about the write itself. `once` must send the
+/// whole page: its first frame erases, so flash is never written twice without
+/// an erase between. Gives up when the keyboard does not answer a read either.
+fn resend<T>(
+    link: &mut T,
+    once: impl Fn(&mut T) -> Result<()>,
+    answers: impl Fn(&mut T) -> bool,
+) -> Result<()> {
+    let mut last = once(link);
+    for _ in 1..SENDS {
+        if !matches!(last, Err(Error::Unexpected(_))) || !answers(link) {
+            break;
+        }
+        last = once(link);
+    }
+    last
+}
+
 pub struct Dongle {
     dev: HidDevice,
     /// When the keyboard last answered. Its idle timer (60 s at the shortest)
@@ -312,6 +334,14 @@ impl Dongle {
     /// wait.
     pub fn write_page(&mut self, cmd: u8, data: &[u8]) -> Result<()> {
         check_page_write(cmd, data.len())?;
+        resend(
+            self,
+            |d| d.write_page_once(cmd, data),
+            |d| d.info().is_ok(),
+        )
+    }
+
+    fn write_page_once(&mut self, cmd: u8, data: &[u8]) -> Result<()> {
         let total = data.len().div_ceil(28);
         for (i, f) in page_frames(cmd, data).iter().enumerate() {
             let tries = if i == 0 { 150 } else { 30 };
@@ -350,7 +380,11 @@ impl Dongle {
         let mut f = page_frames(cmd, &page[..28])[0];
         f[2] = if cmd == CMD_RGB { 1 } else { 0x1c };
         f[32] = f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b));
-        self.send_acked(&f, 60, "the write")
+        resend(
+            self,
+            |d| d.send_acked(&f, 60, "the write"),
+            |d| d.info().is_ok(),
+        )
     }
 
     /// One bars frame. The reply (an echo) is read if it is there but not
@@ -390,6 +424,47 @@ mod tests {
         assert!(!awake_check_due(Duration::from_millis(9_999)));
         assert!(awake_check_due(Duration::from_secs(10)));
         assert!(awake_check_due(Duration::from_secs(300)));
+    }
+
+    /// Counts sends; replies are lost until send number `ok_at`.
+    struct Lossy {
+        sends: usize,
+        ok_at: usize,
+        awake: bool,
+    }
+
+    fn run(ok_at: usize, awake: bool, err: fn() -> Error) -> (bool, usize) {
+        let mut l = Lossy {
+            sends: 0,
+            ok_at,
+            awake,
+        };
+        let r = resend(
+            &mut l,
+            |l| {
+                l.sends += 1;
+                if l.sends >= l.ok_at {
+                    Ok(())
+                } else {
+                    Err(err())
+                }
+            },
+            |l| l.awake,
+        );
+        (r.is_ok(), l.sends)
+    }
+
+    #[test]
+    fn a_lost_reply_is_sent_again() {
+        let lost = || Error::Unexpected("no reply".into());
+        assert_eq!(run(1, true, lost), (true, 1));
+        assert_eq!(run(2, true, lost), (true, 2));
+        assert_eq!(run(3, true, lost), (true, 3));
+        assert_eq!(run(9, true, lost), (false, SENDS));
+        // Asleep or out of range: no point in sending again.
+        assert_eq!(run(2, false, lost), (false, 1));
+        // The dongle itself is gone.
+        assert_eq!(run(2, true, || Error::Io("gone".into())), (false, 1));
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub fn parse_report(b: &[u8]) -> Option<Held> {
 }
 
 fn parse_boot(b: &[u8]) -> Option<Held> {
-    if b.len() != 8 || b[1] != 0 || b[2..].iter().any(|k| *k > 0x77) {
+    if b.len() != 8 || b[1] != 0 {
         return None;
     }
     let mut held = Held::new();
@@ -33,7 +33,9 @@ fn parse_boot(b: &[u8]) -> Option<Held> {
             held.insert(0xe0 + bit);
         }
     }
-    held.extend(b[2..].iter().copied().filter(|k| *k >= 4));
+    // A key bound to a code above 0x77 fills a slot too; the other keys and the
+    // modifiers held with it still count.
+    held.extend(b[2..].iter().copied().filter(|k| (4..=0x77).contains(k)));
     Some(held)
 }
 
@@ -218,6 +220,13 @@ mod tests {
         r[0] = 3;
         assert_eq!(parse_report(&r), None);
         assert_eq!(parse_report(&[0; 5]), None);
-        assert_eq!(parse_report(&[0, 0, 0xff, 0, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn a_code_the_tester_does_not_know_hides_no_other_key() {
+        let r = [0x02, 0, 0x04, 0x87, 0x05, 0, 0, 0];
+        assert_eq!(parse_report(&r), Some(set(&[0xe1, 0x04, 0x05])));
+        let r = [0, 0, 0xff, 0, 0, 0, 0, 0];
+        assert_eq!(parse_report(&r), Some(Held::new()));
     }
 }
