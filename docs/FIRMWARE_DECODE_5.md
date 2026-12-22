@@ -117,7 +117,8 @@ shows it. The MCU never checks that any of these actions happen.
 
 ### 1.4 Timing rules (H, emulated with `radio_contract.py`)
 
-- **ACK deadline.** The MCU saves every data frame (A1..AB and 91) and expects `61 0D 0A` (or
+- **ACK deadline.** The MCU saves every data frame A1..AB (not `A6 00`, and not the `91` config reply,
+  which goes out once: emulated in FIRMWARE_DECODE_6) and expects `61 0D 0A` (or
   `5B 42 9D`) within 6 ms.
   - Without one, it resends the frame at about 6 ms intervals, at most 2 times. That is 3 sends in
     total.
@@ -634,43 +635,8 @@ Mismatches:
 | Gauge part number (CW2217 vs a pin-compatible one) | M-H | the chip marking |
 | Real playback timing (lost ticks while the screen redraws) | M | a USB capture of a macro with 50 ms steps |
 | Radio merging of fast macro steps | M (wire model) | a dongle-side USB capture of a 1 ms macro |
-| Kind-6 cross-key release effect on mode 3/4 | M-H | emulate a second key's release while mode 3 or 4 runs |
 
-## 5. Suggested edits to other docs (not applied)
+## 5. Edits to other docs
 
-- **FIRMWARE_MAP_2.md**
-  - 0x40042000 is the PFPA pin-assignment block, not "timer E". `[8] = 0xF00` puts UART2 on P1.6 (RX)
-    and P1.7 (TX).
-  - 6.1: the gauge error counter is `0x20000204`, not `0x200021C8`. `0x13200` is TEMP (0.1 degC), not
-    RRT/alert. VCELL is `raw*5/16` mV. Neither has a reader.
-  - 6.3: `0x2018` runs every 2 ms, so the debounce is 200 ms, not 10 s. P1.16 counts only while P1.17
-    is high.
-- **FIRMWARE_COMPLETENESS.md**
-  - 4.8: add the conversions in section 2.2 here, and that a NACKing gauge reads as 100 % / bucket 5.
-  - Battery row: no ADC is used.
-- **FIRMWARE_UI_WIRELESS.md**
-  - 2.1: add the pins (P1.6/P1.7), that the RX buffer has no overflow check, and the accepted lengths
-    3/6/9/12/34.
-  - 2.4: after 2 retries the frame is dropped silently.
-  - 2.5: any received frame clears `R[7]`, even a bad one. `5A` is ACKed in USB mode too.
-  - Add the boot sequence `A6 mode` (2.0 s), `A9` (2.02 s), `A7` (2.5 s), and the 10 s sleep while
-    link-up is missing.
-- **FIRMWARE_MAP.md 16.1 and FIRMWARE_NOTES round 5**
-  - The delay is the wait after its event. The first event comes 1 ms after the press, and the last
-    event's delay is ignored. The gap between repeats is 10 ms.
-  - Mode 3 plays at least `count` passes. Mode 4 steps on both press and release.
-  - A mode-2 macro is stopped by any macro key.
-  - Release-all also drops physically held keys.
-  - An erased offset entry resets the keyboard (unaligned halfword read, HardFault).
-  - Macro key events accept consumer codes 0xB0..0xCF and system codes 0xA8..0xAA.
-- **ND75_PROTOCOL_SPEC.md 5b and HANDOFF section 8**
-  - The macro delay is in **ms** (the driver writes ms, minimum 10; the firmware ticks at 1 ms), not
-    10 ms units.
-- **Desktop app** (see 3.7)
-  - Switch macro delays to ms.
-  - Grey out the last step's delay.
-  - Add a wheel-reset event after each wheel step.
-  - Use a 10 ms minimum delay.
-  - Clear key bindings that point past the last macro.
-- **tools/fw/README.md**: add `macro_emu.py`, `battery_emu.py`, `radio_contract.py` and `blob_scan.py`
-  with the usage lines from section 0.
+The list that stood here was checked again and applied (see FIRMWARE_DECODE_6 section 8). The app
+already has the macro points of 3.7.

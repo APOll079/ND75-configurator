@@ -276,24 +276,8 @@ Newly identified as dead code:
 - **Bytes 0x903C..0x903F (AA 55).** No reader was found. They might be a marker for the updater (L).
 - **Radio wheel repeat** (section 8). M-H.
 
-## 13. Suggested edits to other docs (not applied)
+## 13. Edits to other docs
 
-- **FIRMWARE_NOTES**
-  - Fn+Esc is a 3 s hold, then a 3 s blink, then the reset, about 6 s in total, not about 1.5 s. The reset keeps the link mode, the BT slot, lighting, per-key colours and macros.
-  - Kind 7 is a 3-key tap sequence, not a no-op.
-  - Codes ≥0x78 are not skipped in the boot report (section 8 table).
-  - The 9e radio reply is not an echo (section 10 format).
-- **FIRMWARE_MAP:** change the kind 7 entry, and add the 0x92..0x9A shortcut table.
-- **FIRMWARE_UI_WIRELESS**
-  - The factory reset keeps the link mode and slot.
-  - A6 52 and A6 53 are dead.
-  - 5B 21 has no visible effect, and 5B 22 means sleep in 10 s.
-- **FIRMWARE_DECODE_3**
-  - 0xB0F2 lies inside 0xB086 (the settings reload), not in a separate function.
-  - The Win lock is restored from 0x800E at boot.
-  - The 0C "+3 offset" is resolved (section 10).
-- **FIRMWARE_COMPLETENESS:** add the dead-code list from section 11 and the confidence changes.
-- **README / tools list:** add `session.py` and `decode4.py`.
-- **Desktop app**
-  - After a Win-lock change through the settings page, trigger a page-0x8000 save, or warn the user that it will not survive a power-off.
-  - Keep the 21/109 frame limits.
+The list that stood here was checked again and applied (see FIRMWARE_DECODE_6 section 8). One app
+point remains: a Win lock set through the settings page is only kept over a power loss once page
+0x8000 has been saved too.

@@ -27,7 +27,7 @@
 0x00d24	34	row_wake_irq_p0	H	E	models_usb.py
 0x00d46	34	row_wake_irq_p1	H	E	models_usb.py
 0x00d68	36	row_wake_irq_p3	H	E	models_usb.py
-0x00d8c	46	wake_knob_only	H	E	models_usb.py
+0x00d8c	46	wake_p1_1_only	H	E	models_usb.py
 0x00dba	134	wake_pins	H	E	models_usb.py
 0x00e40	10	ep6_ack_irq	H	E	models_usb.py
 0x00e4a	10	ep5_ack_irq	H	E	models_usb.py
@@ -108,7 +108,7 @@
 0x02016	2	empty_hook_2ms	H	E	models_keys.py
 0x02018	120	charger_pins	H	E	models_keys.py
 0x02090	2	empty_hook_tick	H	E	models_keys.py
-0x02092	52	knob_release_timer	H	E	models_keys.py
+0x02092	52	menu_release_timer_unused	H	E	models_keys.py
 0x020c6	176	release_all	H	E	models_keys.py
 0x02176	384	report_key	H	E	models_keys.py
 0x022f6	330	macro_step	H	E	models_keys.py

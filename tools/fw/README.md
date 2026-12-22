@@ -80,3 +80,43 @@ arguments and compare the PNGs / SHA-1s. `Emu` is importable for scripting
 Naming note: by the manual, `0x4001C000` is SPI0 (panel) and `0x40058000` is
 SPI1 (external flash). The text above and `emu.py` comments swap the names;
 the addresses are right.
+
+## All other scripts
+
+Every script takes the path of the image first and only prints, unless a line says otherwise.
+Run them with `python3 -I`. `IMG` is the 262,144-byte V1.03 image.
+
+Coverage and proof:
+
+- `coverage.py IMG table [--list CONF]`: confidence of every function by bytes, from
+  `functions.tsv`. Stops if a row claims a passing comparison that `difftest_results.tsv` lacks.
+- `coverage.py IMG data`: checks that code and `data.tsv` cover the image without a gap.
+- `coverage.py IMG docs [--set old|all] [--pick best|first] [--rev GITREV]`: the old way of
+  counting, by the tags in the docs.
+- `difftest.py IMG [--only HEX,..] [--trials N] [--uncovered] [--reads] [--mutate N]
+  [--write difftest_results.tsv]`: compares the Python models in `models_*.py` with the real code.
+  `--reads` lists which table bytes were used by which function, `--mutate N` flips N random bits
+  per function and counts how many flips the comparison notices. A full run takes about 90 s.
+- `functions.tsv`, `data.tsv`: one row per function and per data region. A changed row needs new
+  evidence in its last column.
+
+Static:
+
+- `funcs.py IMG [ADDR ...|--list|--callers ADDR]`: sizes, callers, callees, addresses used.
+- `xref.py IMG ADDR[-END] ...`: who reads or writes a RAM or register address.
+- `blob_scan.py FILE ...`: looks for other MCU images inside a file.
+- `drv_frames.py DeviceDriver.exe`: constant bytes of the driver's frames.
+
+Emulated sessions:
+
+- `session.py`: the shared model (main loop, two interrupts, key matrix, flash controller, UART).
+- `keys_emu.py IMG [codes|fnkey|high|cross|retry|all]`: questions about key codes, the second Fn
+  key, macros disturbing each other and radio repeats (DECODE_6).
+- `flash_wait_time.py IMG`: how long the external-flash wait lasts (DECODE_6).
+- `decode4.py IMG [reset|locks|keys|radio|stuck|leds|volume|watch|all]` (DECODE_4).
+- `macro_emu.py IMG [usb|modes|edge|cross|radio|all]` (DECODE_5 section 3).
+- `battery_emu.py IMG [scale|init|charger|poll|all]` (DECODE_5 section 2).
+- `radio_contract.py IMG [silent|noevent|retry|down|modekey|all]` (DECODE_5 section 1).
+- `timing.py IMG [--ws N] [--preset P] [--col C --row R] [--trials K]`: cycle model (DECODE_3).
+- `ui_emu.py IMG OUTDIR [--scale 2] [--only NAME]`: every screen as PNG.
+- `link_trace.py IMG`: frames between the MCU and the radio module.

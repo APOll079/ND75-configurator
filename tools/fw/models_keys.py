@@ -106,7 +106,7 @@ def report_key_case(m): report_key(m)
 
 
 @case(0x2092, setup=lambda m, r: (pick(m, r, 0x57, 0, 1, 2), pick(m, r, 0x4D, 0, 1)))
-def knob_release_timer(m):
+def menu_release_timer_unused(m):
     if m.b[0x57]:
         m.b[0x57] -= 1
         if m.b[0x57] == 0:
@@ -414,7 +414,7 @@ def function_key(m):
         b[0x46] = 0
         if down:
             b[0x4B] = 0 if b[0x4B] else 1
-    elif c in (1, 2, 3):                            # knob
+    elif c in (1, 2, 3):                            # screen menu keys
         b[0x46] = 0
         call(0x10764, {1: (10, 8), 2: (11, 9), 3: (13, 12)}[c][1 if down else 0])
     elif c == 0xF0:                                 # second light: next effect

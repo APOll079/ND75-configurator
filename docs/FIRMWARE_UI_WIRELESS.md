@@ -149,7 +149,8 @@ pair request `A6 51` (M; this is how a long Fn+Enter on a BT entry starts pairin
   silence timer `[0x2000025F] = 2`.
 * `0x13BBA`, which runs on each 0.5 ms SysTick, counts that timer down. After 2 ticks
   (about 1 ms) without a byte it raises frame-ready `[0x2000025E]`. **Frames are
-  delimited by line silence, not by length or by a start byte.**
+  delimited by line silence, not by length or by a start byte.** Lengths 3, 6, 9, 12 and 34 are
+  looked at. The buffer has no limit: a longer burst runs over the RAM behind it.
 * TX `0x13BDE` writes byte 0 of `0x2000260E`. The THRE ISR sends the rest (index
   `0x2000025C`, length `0x2000025D`).
 * When the TEMT interrupt fires, `R[0x18] = 2`. Two SysTicks later `0x4B38` sets TX-ready
@@ -204,13 +205,14 @@ Emulated examples, all from `link_trace.py`:
 `0x4420` saves each data frame (A1..AB) to `0x20001417` with length `R[0x15]`. It sets the
 retry counter `R[0x16] = 2` and the timeout `R[0x17] = 6`. The 1 ms block in `0x42A`
 counts `R[0x17]` down. If no `61 0D 0A` comes back within 6 ms, it sets `R[9]` and the
-frame is resent, at most 2 times. An incoming `61 0D 0A` clears `R[0x16]`, `R[9]`,
+frame is resent, at most 2 times, then dropped without any sign. The `91` config replies
+are not saved, so they are never resent (emulated, FIRMWARE_DECODE_6). An incoming `61 0D 0A` clears `R[0x16]`, `R[9]`,
 `R[0x17]`, `R[7]` and `R[0xB]` (emulated). The MCU sends its own `61 0D 0A` after every
 valid module triple, so the ACK is the same in both directions.
 
 ### 2.5 Module to MCU frames: parser `0x4818` (H, emulated)
 
-Any received frame clears `R[7]`, the link-down flag.
+Any received frame clears `R[7]`, the link-down flag, even one with a wrong checksum.
 
 | Frame | Effect |
 |---|---|
@@ -219,9 +221,9 @@ Any received frame clears `R[7]`, the link-down flag.
 | `5B 42 9D` | clears `R[7]` and `R[0x16]`, ACKed |
 | other triple | Needs `s == type + code` **and** a 3-byte frame. A wrong checksum is dropped with no ACK (emulated). A valid one is ACKed. |
 | `5A xx` | Only if link mode != 0. If `xx < 8`, the host LED byte `[0x200012EC] = xx` (bit 0 Num, bit 1 Caps, bit 2 Scroll). In 2.4G, the first one after link-up also arms `R[0x13] = 15`, which sends `AB A6 FF 01` 1.5 s later. Then `R[0xF] = 1`. |
-| `5C xx` | ACKed and otherwise ignored |
-| `5B 21` | `R[0x1E] = 600`, then `0x440E` (`[0x154] = 0`, `R[6] = 1`, `R[0x1C] = 200`). M: "reconnecting" (R[6] drives the indicator blink). |
-| `5B 22` | idle word `R[0x24] = 100` |
+| `5C xx` | ACKed and otherwise ignored. `5A` is ACKed in USB mode too |
+| `5B 21` | `R[0x1E] = 600`, then `0x440E` (`[0x154] = 0`, `R[6] = 1`, `R[0x1C] = 200`). No visible effect: the blink flag it drives has no reader left (FIRMWARE_DECODE_4). |
+| `5B 22` | idle word `R[0x24] = 100`: sleep in 10 s |
 | `5B 23` | `R[0x1E] = 0`, `R[6] = 0`, `R[8] = 0` (M: reconnect finished / TX resumed) |
 | `5B 31` | Pairing started: `R[0xF] = 0`, `R[0x19] = 0`, word `R[0x28] = 600`, then `0x43F8` (`[0x168] = 100`, `[0x154] = 0`, `R[4] = 1`, `R[5] = 0`) and `0x43B2`, which shows the **Pairing** screen (UI events `0x48`, `0x46`, emulated) |
 | `5B 32` | Link up: `R[4] = 0`, `R[7] = 0`, `R[0xF] = 1`. In 2.4G it also arms the FF01 countdown. Then the idle reload `0x4380`. |
@@ -270,7 +272,7 @@ Sequence for a mode key, Fn+R to 2.4G (H, read in `0x2CD8`, UI part emulated):
 | USB entry in the chooser (`0x4A82`) | `A6 11` |
 | same key held 3 s in BT (Q/W/E) or 2.4G (R) | `A6 51` pair request, through the 30 x 100 ms hold counter `[0x2000006E]` |
 | code `0xDF` held 3 s | factory test (UI state 13, timer 0x2EE) |
-| code `0xD2` | factory reset (blink routine `0xE50A`) |
+| code `0xD2` | factory reset after 3 s hold and 3 s of blinking (`0xB6FC`); link mode and slot stay |
 
 The `A6` code builder is `0x4A9E`. It maps slot masks 1/2/4/8/0x10 to `0x31..0x35` and
 uses `0x31` as the default.
@@ -282,7 +284,7 @@ uses `0x31` as the default.
 | `0x31..0x35` | BT slot 1..5 (only 3 slots have keys) |
 | `0x51` | Pair. Also sent by state 8 when the Fn+Enter press timer expires. |
 | `0x55` | BT mode when the idle countdown `0x20000100` reaches 5. M: "about to sleep". |
-| `0x52` | Factory-reset blink, step 3 (`0xE53A`). M: "clear pairings". |
+| `0x52` | Built only by `0xE50A`, which nothing reaches (dead) |
 | `0x53` | Built at `0x4AE6`, which has no caller (dead) |
 | `0x00` | Reconnect / wake while link down (2.3, prio 1) |
 
@@ -290,7 +292,8 @@ Other wireless main-loop items (`0x194`, M):
 * In 2.4G with the link flag set, `AB A6 FE 02` is sent when the idle countdown reaches 2,
   and `AB A6 FF 01` on wake.
 * A 2 ms block counts `[0x2000010C]` down and re-sends the link command for the current
-  mode when it expires. The writer of `[0x2000010C]` was not found.
+  mode when it expires. It is loaded only at reset: `A6 mode` goes out 2.0 s after reset, `A9`
+  at 2.02 s, `A7` at 2.5 s. Without a link the keyboard sleeps 10 s after the last key.
 
 Indicator LEDs (the Q/W/E/R blink for pairing and reconnect) were **not traced** in this
 round. Only the flags they most likely read (`R[4]`, `R[6]`, `R[0x1C]`, `[0x168]`) are
@@ -350,7 +353,8 @@ order shown.
   bitmap bit.
 * The boot path has no `< 0x78` check. A code from 0x78 to 0xA7 that no earlier stage
   catches (for example a key remapped to 0x7F..0x81, keyboard-page Mute / Vol+ / Vol-)
-  lands in a boot slot as a raw usage (M).
+  lands in a boot slot as a raw usage (H, emulated with usage 0x80). The stock key map never
+  does this in any layout, with or without Fn (H).
 * The type-2 shortcuts `0x3284` (`0x92..0x9A`, `0xAF`) write modifier bits straight into
   the boot byte.
 
@@ -370,11 +374,10 @@ What matches (H):
 Mismatches and risks:
 1. **The whole boot report is dropped when any slot is above 0x77** (`input.rs:27`). The
    descriptor allows 0..0xFF, and the firmware can put codes 0x78..0xA7 in a slot (3.3,
-   M). When that happens, the held modifiers and the other up-to-4 boot keys disappear
+   H). When that happens, the held modifiers and the other up-to-4 boot keys disappear
    from the tester for as long as that key is held. Suggested fix: skip such codes, or
-   keep them, instead of rejecting the report. Confidence M that it can happen in
-   practice; it needs a keymap entry with such a code. To settle it: assign a key to
-   usage 0x80 and look at the IF0 report.
+   keep them, instead of rejecting the report. It needs a key entry, a
+   three-tap entry or a macro with such a code; the stock key map has none (emulated).
 2. **Linux (hidapi 2.6.7, linux-native backend)**: enumeration lists one entry per
    collection, nested ones included, all with the same hidraw path. The filter
    `usage_page == 1 && usage != 2` therefore opens IF0 once and IF1 **three times**: for
@@ -462,14 +465,10 @@ Findings:
 | Question | Conf. now | What would settle it |
 |---|---|---|
 | Exact meaning of `A6 00`, `A6 55`, `A6 52` and the `5B 21/22/23` events | M | The radio-module firmware, or a UART capture between MCU and module (passive logic analyser on TX/RX, receive only) |
-| Writers of `[0x200000AE]` (A5 frame) and of the link-command countdown `[0x2000010C]` | L / M | A full data-flow pass over the image, which `wfind`-style scanning did not find. It may be computed addresses. |
 | Indicator LED patterns for pairing / reconnect / low battery | L | Trace the LED code that reads `R[4]`, `R[6]`, `R[0x1C]` and `[0x168]` (the 0x611C scan ISR) |
-| Does factory reset (`0xD2` → `0xE50A` → `0x1DC0`) leave the keyboard in USB mode? `0x1DC0` rebuilds the settings pages from the ROM defaults at `0x7000` (link byte 0), and the sequence ends with `A6 11`. | M | Emulate `0xE50A` to the end with flash-write capture and read the RAM link mode afterwards |
-| Can a boot slot really get a code from 0x78 to 0xA7 (input.rs item 1)? | M | Trace every caller of `0x2176` for code filtering, or check a remap on hardware |
-| Whether the 34-byte radio clock frame offset is exactly +3 | M | Locate the 0x81 dispatcher's buffer base for command `0x0C` |
 | Real look of every placeholder bitmap | n/a | Read the external SPI flash. Its contents are not in the updater. |
 
-## 6. Suggested edits to other docs (not applied here)
+## 6. Suggested edits to other docs
 
 1. `FIRMWARE_MAP_2.md` draw-event table, `0x0F` (and the other "fill dark `0x00F0`"
    rows): `FillRect 0x7B4A(colour, x0, y0, x1, y1)`. The fill is **black (0x0000)**;
@@ -488,7 +487,6 @@ Findings:
 7. `FIRMWARE_COMPLETENESS.md`: 34-byte `0x81` config frames are only accepted in 2.4G
    mode. In BT they are dropped by the MCU parser, which explains why config over BT does
    not work.
-8. Notes that say factory reset "keeps the connection mode": this looks wrong (section 5,
-   M). Mark it as unconfirmed.
+8. (Dropped: the factory reset does keep the connection mode, emulated in FIRMWARE_DECODE_4.)
 9. `tools/fw/README.md`: add `ui_emu.py` (screens to PNG) and `link_trace.py` (UART frame
    check) with the usage lines from section 0.

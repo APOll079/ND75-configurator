@@ -42,8 +42,8 @@
 0x14ca7	251	effect_phases	H	12 start-phase tables of the wave, hue and bit effects
 0x14da2	130	decay	H	128 steps of a fade
 0x14e24	194	hue_wheel	H	192 steps of one colour channel; green and blue read it 64 steps apart
-0x14ee6	251	twinkle_delays	H	start values of effect 0xD2A6, one per LED
-0x14fe1	319	palette_light2	H	8 colours, then values with no reader
+0x14ee6	251	twinkle_delays	H	125 halfwords and a count; effect start 0xD2A6 takes the low byte of one per LED
+0x14fe1	319	random_colours	H	106 colours (RGB) and their count; the first 8 are also the palette of the second light
 0x15120	144	slot_to_led	H	LED number of a key slot
 0x151b0	50	levels_and_speeds	H	brightness factors (fixed, custom), step times
 0x151e2	12	light2_defaults	H	colour, number of colours per effect
@@ -53,7 +53,7 @@
 0x1552a	1140	font_12	H	95 characters, 6 x 12, 12 bytes each
 0x1599e	1520	font_16	H	95 characters, 8 x 16
 0x15f8e	1080	font_18	H	27 characters of 40 bytes; later codes run into the next font
-0x163c6	1080	font_20	H	27 characters of 40 bytes; no caller uses size 20
+0x163c6	1080	font_18_shifted	H	a second 9 x 18 set, shifted; reached only through size 20, which no caller uses
 0x167fe	4560	font_24	H	95 characters, 12 x 24
 0x179ce	6080	font_32	H	95 characters, 16 x 32
 0x1918e	130	glyphs_12	H	5 Chinese characters: GB2312 code, bitmap; no caller

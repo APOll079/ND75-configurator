@@ -212,7 +212,7 @@ keyboard.
 | RGB packet | [0] mode+1 (all zero = off), [1..3] RGB, [8] rainbow flag ("colorFull", 1 = rainbow), [9] brightness, [10] speed, [11] direction, [14..15] AA55 | Bundle |
 | Modes | 0 Static, 1 Single on, 2 Single off, 3 Glittering, 4 Falling, 5 Colorful (no colour), 6 Breath, 7 Spectrum (no colour), 8 Outward, 9 Scrolling (dir Up 2 / Down 3), 10 Rolling, 11 Rotating, 12 Explode, 13 Launch, 14 Ripples, 15 Flowing, 16 Pulsating, 17 Tilt (dir Left 0 / Right 1), 18 Shuttle, 19 Off | Bundle |
 | 0x15 | **Macros**, not per-key RGB (upstream guessed wrong) | Bundle |
-| Macro write | 04 19 (read reply) → 04 15 with [8]=packet count (read reply) → packets 20 ms apart → 04 02. Offset table of `[lo,hi,0,0]`, first macro at byte 400; per macro a 16-bit LE header `events*2`; event `[0,0,value,type,delay lo,mid,hi,0x50]`, type 0xB0/0x30 key down/up, 0x90/0x10 mouse button down/up, 0x20 wheel (followed by a flush event); delay is 28 bits; up to about 250 events, ≤ 48 packets incl. terminator | Bundle + firmware; mouse clicks hardware-confirmed, long delays and wheel assumed |
+| Macro write | 04 19 (read reply) → 04 15 with [8]=packet count (read reply) → packets 20 ms apart → 04 02. Offset table of `[lo,hi,0,0]`, first macro at byte 400; per macro a 16-bit LE header `events*2`; event `[0,0,value,type,delay lo,mid,hi,0x50]`, type 0xB0/0x30 key down/up, 0x90/0x10 mouse button down/up, 0x20 wheel (followed by a flush event); delay is 28 bits, in ms; up to about 250 events, ≤ 48 packets incl. terminator | Bundle + firmware; mouse clicks hardware-confirmed, long delays and wheel assumed |
 | Run modes | 0 once, 1 N times, 2 stop when pressed again, 3 release to stop, 4 click to play | Bundle |
 | Macros readable? | Firmware has `0x14` (48 packets, raw flash 0xA000); used by the Macros tab's "Read from keyboard" | Firmware |
 | Macro size | ≤ 48 packets incl. terminator; a 49th lands on the Fn keymap page | Firmware |
@@ -324,8 +324,8 @@ ISO board, Swedish legends, wired USB, firmware V1.01.
   Win (section 11).
 - GIF delays in 2 ms ticks and the shift-by-one frame order (static RE, "M"
   certainty in `FIRMWARE_NOTES.md`). Check one animated GIF.
-- Macro wheel direction (app follows the keymap convention 0xFF up) and macro
-  delay unit (app assumes 10 ms ticks; firmware unit probably 1 to 2 ms).
+- Macro wheel direction (app follows the keymap convention 0xFF up). The macro
+  delay unit is settled: 1 ms.
 - Long macro delays as one event; macro event cap near 250.
 - Keymap presets and the change table in Load config (fake only).
 - Centre-out gradient and Rainbow fills (unit tests only).
@@ -438,10 +438,10 @@ SN32F290, Cortex-M0, 48 MHz. Static analysis only; no hardware debug access.
   0x9400 base keymap, 0x9800 RGB, 0x9C00 per-key colours, 0xA000 macros,
   0xAC00 Fn keymap. External SPI flash holds screen assets; the user image is
   at 0x740000. The flash driver refuses writes below 0x8000 (bootloader).
-- **Fn+Esc held about 1.5 s = factory reset** of both keymaps and settings (RGB,
-  per-key and macros survive). A short tap probably types the Esc/section key.
+- **Fn+Esc held 3 s = factory reset** of both keymaps and settings (RGB,
+  per-key and macros survive). The link mode and Bluetooth slot stay too.
 - Boot checks byte 0x8000 == 0xA5 or factory-resets.
-- Settings page: `[2]` Alt+Tab block, `[3]` Alt+F4 block (reset on power loss),
+- Settings page: `[2]` Alt+Tab block, `[3]` Alt+F4 block (off again after power loss),
   `[4]` Win lock, `[5]` Fn latch, `[6]` sleep preset, `[8]` debounce, `[9]`
   brightness table index.
 - Keymap: key at slot `s` lives at 0x9400 + 4s (base) or 0xAC00 + 4s (Fn). All
@@ -461,7 +461,7 @@ SN32F290, Cortex-M0, 48 MHz. Static analysis only; no hardware debug access.
   keys are recognised from the character they type instead. Fixing the rest
   means patching egui-winit or reading `/dev/input` (needs permissions).
 - Test the GIF delay fix and a keymap preset save/load on the real keyboard.
-- Hardware-check macro wheel direction and delay unit if macros matter again.
+- Hardware-check macro wheel direction if macros matter again.
 - Optional: opcode allowlist in the device layer, full backup/restore of all
   pages, post-write checksum verify, macro-index validation, a "back up first?"
   prompt before the first write. Proposed, not chosen.

@@ -59,7 +59,7 @@ newer text wins; the clearest cases are marked "Superseded".
 * `0x15` (write, `04 19` begin first): count check `<= 0x31` (49). Packets are programmed to `0xA000 + 64*n`; 1 KB pages 0xA000/0xA400/0xA800 are erased as the stream crosses them (no erase at begin).
 * Format confirmed by the consumer (`0x2420..0x2440`, `0x266e..0x267c`, macro runner `0x22f6..`):
   * Key slot `[6, idx, runmode, count]` -> `macro_ptr = 0xA000 + *(uint32*)(0xA000 + 4*idx)`; table = 4-byte LE offsets from the start of the area (first macro at byte 400 ⇒ 100 entries).
-  * Per macro: header word (`[steps*2 ...]`), then 8-byte events; event byte `[3]` bit7 = press(1)/release(0), bits4-6 = type (0x10/0x20/0x30 are the cases dispatched at `0x236c..0x2376`), `[2]` = usage, `[4]` = delay (10 ms units), matching the bundle.
+  * Per macro: header word (`[steps*2 ...]`), then 8-byte events; event byte `[3]` bit7 = press(1)/release(0), bits4-6 = type (0x10/0x20/0x30 are the cases dispatched at `0x236c..0x2376`), `[2]` = usage, `[4]` = delay in ms.
 * **Hazard:** a 49th packet (count 49) would be written at 0xAC00 = the Fn keymap and would erase that page. Never send more than 48 packets (M: from `0x3c40..0x3c4c`, dest not bounded).
 * Safe-to-try: 0x14 read-only. 0x15 write overwrites all macros.
 
@@ -247,7 +247,7 @@ same way. Back up first (Keymap, Save config).
 
 The built-ins cannot be assigned to other keys (H). The ROM scancode table at
 0x146d4 gives each position a code; with Fn held, 0x2fea swaps it for the Fn byte
-from a ROM table (0x1477c, 0x147c0, 0x14804, 0x1483a by layout). Handlers 0x2cd8
+from a ROM table (0x1477c, 0x147c2, 0x14808, 0x1483e by layout). Handlers 0x2cd8
 and 0x2798 act on those codes before the flash keymap (0x24de) is consulted, and a
 flash type-2 entry writes its code after both have run. So flash entries on
 built-in positions are dead, and no base-layer code equals a built-in code.
@@ -272,13 +272,13 @@ type 0 or a bad validity word keeps the ROM code.
 
 ## Fn layer, wireless, battery, screen, macros (round 4, subagent static RE; notes in its scratch file c_misc.md)
 
-* Key path: Fn swap `0x2fea`, mode/BT keys `0x2cd8`, LED/screen keys `0x2798`, then the flash keymap `0x24de`. The built-ins come from a ROM table at `0x1477c` (variants `0x147c0`, `0x14804`, `0x1483a` by OS mode `0x2000004c`), so flash entries on those positions are dead. Built-ins: Fn+Q/W/E BT slots 1-3, Fn+R 2.4G, Fn+T "USB cable" screen only, Fn+Esc lighting reset (long press), Fn+LGui Win lock (OS mode 0/2), Fn+PgUp effect, Fn+PgDn colour, Fn+Up/Down brightness, Fn+Left/Right speed, Fn+,/./; second light state (unknown), Fn+-/=/Enter on-screen menu navigation.
-* Post-keymap codes (H on code flow, never tried on hardware): a type-2 entry with usage 0x92-0x99 gives Alt+Tab, Alt+Esc, Win+E, Win+Tab, Win+Q, Ctrl+Up; 0xAF is the Fn latch; 0xB0-0xCF are consumer usages via the ROM table at `0x14880` (incl. brightness up/down 0xCE/0xCF, calculator, mail); 0xA8-0xAA system keys.
-* Entry types: 1 mouse, 2 keyboard, 3 consumer, 4 system, 5 vendor, 6 macro, 7 unknown, 8+ swallowed.
+* Key path: Fn swap `0x2fea`, mode/BT keys `0x2cd8`, LED/screen keys `0x2798`, then the flash keymap `0x24de`. The built-ins come from a ROM table at `0x1477c` (variants `0x147c2`, `0x14808`, `0x1483e` by OS mode `0x2000004c`), so flash entries on those positions are dead. Built-ins: Fn+Q/W/E BT slots 1-3, Fn+R 2.4G, Fn+T "USB cable" screen only, Fn+Esc factory reset (long press), Fn+LGui Win lock (OS mode 0/2), Fn+PgUp effect, Fn+PgDn colour, Fn+Up/Down brightness, Fn+Left/Right speed, Fn+,/./; second light state (unknown), Fn+-/=/Enter on-screen menu navigation.
+* Post-keymap codes (H on code flow, never tried on hardware): a type-2 entry with usage 0x92-0x99 gives Alt+Tab, Alt+Esc, Win+E, Win+Tab, Win+Q, Ctrl+Up; 0xAF is the Fn latch; 0xB0-0xCF are consumer usages via the ROM table at `0x14884` (incl. brightness up/down 0xCE/0xCF, calculator, mail); 0xA8-0xAA system keys.
+* Entry types: 1 mouse, 2 keyboard, 3 consumer, 4 system, 5 vendor, 6 macro, 7 three taps in a row, 8+ swallowed.
 * Mode state: `0xde` 0 USB, 1 BT, 2 2.4G (M); `0xdf` BT slot; OS mode `0x4c` (0-3) is set from the on-screen menu and stored in flash page 0x8000, which has no HID access.
 * Battery % comes from an external fuel-gauge chip over bit-banged I2C (0xC6/0xC7, CW2015-style: reg 4 = SOC %), read about every 300 ticks. The screen draws it locally and sends it to the radio module (UART frame 0xA7). The host can read only the 0xF6 bucket 0-5. No percentage, charging flag, connection mode or OS mode goes to the host on any path.
 * Screen: only 0x72 image upload (256-byte header, 64,800 bytes per frame), 0x28 clock, and 0x38 (never send). No brightness, on/off or page opcode. Menu text is bitmaps in external flash; the "Volume" menu item is undetermined (no buzzer driver or volume-key sender found; menu handlers 0x11d2e/0x11e24/0x11e98/0x11f04 not traced).
-* Macros: about 333 events total (3072 bytes minus the 400-byte table, 8 bytes each), no 60-step limit, one running at a time. Delay field is 28 bits (app uses 8). Event types 0x30 keyboard, 0x10 mouse buttons, 0x20 wheel. Run modes 0 once, 1 `count` times, 2 repeat until pressed again, 3 repeat while held, 4 step per click (M/L).
+* Macros: about 333 events total (3072 bytes minus the 400-byte table, 8 bytes each), no 60-step limit, one running at a time. Delay field is 28 bits, in ms. Event types 0x30 keyboard, 0x10 mouse buttons, 0x20 wheel. Run modes 0 once, 1 `count` times, 2 repeat until pressed again, 3 repeat while held, 4 one step per press and per release. Mode 3 plays at least one full round. Any other macro key also acts on a running macro (FIRMWARE_DECODE_6 section 4).
 * Polling rate and NKRO are fixed.
 
 ## Lighting and settings (round 4, subagent static RE; notes in its scratch file b_lighting.md)
@@ -299,11 +299,11 @@ type 0 or a bad validity word keeps the ROM code.
 
 ## Macro player and post-keymap codes (round 5, subagent static RE; both built into the app, untested on hardware)
 
-* Macro header: 16-bit little endian `events * 2` (the app wrote one byte, which wraps at 128 events). Event: `[0, 0, value, type, delay lo, delay hi, delay b3, 0x50]`; the delay is 28 bits (low nibble of byte 7 is its top), unit is one player call (nominally 1 ms; the official tool's "10 ms ticks" is unproven). Type `b3 & 0x70`: 0x30 key (0xB0 down / 0x30 up), 0x10 mouse buttons (0x90 down / 0x10 up, value = button mask ORed into the report), 0x20 wheel (value into the wheel byte; **not sent until a later mouse event sets the pending flag**, so the app follows each wheel event with an empty `0x90` mouse press that also carries the wait). Anything else is a pure wait. Capacity about 325 events per write, no step limit in the firmware (the official recorder stops at 60; the app now allows 250). Count 0 or 1 means once for every mode but "Play multiple times".
+* Macro header: 16-bit little endian `events * 2` (the app wrote one byte, which wraps at 128 events). Event: `[0, 0, value, type, delay lo, delay hi, delay b3, 0x50]`; the delay is 28 bits (low nibble of byte 7 is its top), unit is 1 ms and it is the wait after the event; the first event comes 1 ms after the press. Type `b3 & 0x70`: 0x30 key (0xB0 down / 0x30 up), 0x10 mouse buttons (0x90 down / 0x10 up, value = button mask ORed into the report), 0x20 wheel (value into the wheel byte; **not sent until a later mouse event sets the pending flag**, so the app follows each wheel event with an empty `0x90` mouse press that also carries the wait). Anything else is a pure wait. Capacity about 325 events per write, no step limit in the firmware (the official recorder stops at 60; the app now allows 250). Count 0 or 1 means once for every mode but "Play multiple times".
 * Wheel direction: the app uses the keymap's values (0xFF up, 1 down); the agent read it the other way round (M).
-* Bad macro index in a key entry (`idx` unchecked) or an erased offset can hard-fault the keyboard (M); an event count longer than the stored data runs into whatever follows (an erased 0xFF event waits days).
+* Bad macro index in a key entry (`idx` unchecked) or an erased offset hard-faults and so restarts the keyboard (H, emulated); an event count longer than the stored data runs into whatever follows (an erased 0xFF event waits days).
 * Type-2 keymap usages the firmware turns into actions (`0x3284`): 0x92 Alt+Tab, 0x96 Alt+Esc, 0x93 and 0x97 Win+E, 0x94 Win+Tab, 0x95 Win+Q, 0x99 Ctrl+Up, 0x9A Win+Space (timed macro, M), 0xA8/A9/AA system power down / sleep / wake (dangerous, not offered), 0xAF Fn latch (not offered). The entry's modifier byte is ORed in (use 0 for consumer codes). OS mode is ignored, so Win+E is LGui even in Mac mode. Releasing one clears its modifier bit even if the physical key is held.
-* The app offers none of these codes ("Hold with" modifiers cover the same shortcuts). Consumer usages by code (`0xB0..0xCF`, ROM table `0x14880`) are the same as type-3 consumer entries; the app uses type 3 directly, plus Brightness up/down (0x6F/0x70) which are valid there.
+* The app offers none of these codes ("Hold with" modifiers cover the same shortcuts). Consumer usages by code (`0xB0..0xCF`, ROM table `0x14884`) are the same as type-3 consumer entries; the app uses type 3 directly, plus Brightness up/down (0x6F/0x70) which are valid there.
 
 ## Flash map, boot, USB, radio (round 6, subagent static RE; full tables in its scratch file h_rest.md)
 
@@ -319,7 +319,7 @@ type 0 or a bad validity word keeps the ROM code.
 
 ## Hidden features and the full Fn chord table (round 6, subagent static RE; notes in its scratch file g_unknown.md)
 
-* **Fn+Esc held about 1.5 s is a full user-data factory reset** (M-H; tick length unproven): 5-blink animation, then restores page 0x8000 and 0x8400 from the ROM defaults, zeroes both keymap pages (0x9400, 0xAC00), resets the settings page 0x9000 (Fn latch and the Alt blocks too). Keeps connection mode and BT slot; leaves RGB state, per-key colours and macros alone. Boot runs the same routine when byte 0x8000 is not 0xA5. The radio module's frame commands 0x0F and 0x1F do the same reset / zero the keymaps (not on USB).
+* **Fn+Esc held 3 s is a full user-data factory reset** (H, emulated): blinks for 3 s more, then restores page 0x8000 and 0x8400 from the ROM defaults, zeroes both keymap pages (0x9400, 0xAC00), resets the settings page 0x9000 (Fn latch and the Alt blocks too). Keeps connection mode and BT slot; leaves RGB state, per-key colours and macros alone. Boot runs the same routine when byte 0x8000 is not 0xA5. The radio module's frame commands 0x0F and 0x1F do the same reset / zero the keymaps (not on USB).
 * Fn+, / Fn+. / Fn+; step a "second light": a 10-LED WS2812-style chain on P0.2 (preset, colour, brightness 0-5; saved in page 0x8000 bytes 6-9). Nothing visible on this board; no code sends animated frames to the chain (M-H). Fn+X forces that chain black (RAM only). Both invisible.
 * Fn+Del toggles the TFT backlight (P0.16, ST77xx sleep in/out; RAM only). Visible.
 * The on-keyboard per-key editor (10 profile slots, 126-byte palettes at 0x8080-0x8500) cannot be entered on a stock board: its codes (D0, DC-DE) are produced by no key table. E8/E9 (keystroke record/play) likewise. D0, D8, E9, DC-DE, E8, F7, AE, EF are unreachable.
@@ -329,7 +329,7 @@ type 0 or a bad validity word keeps the ROM code.
 
 | Fn + key | Code | Action |
 |---|---|---|
-| Esc | D2 | hold ~1.5 s: factory reset |
+| Esc | D2 | hold 3 s: factory reset |
 | LGui | D1 | Win-lock toggle (Windows mode only) |
 | F1 / F2 | C9 / C7 | media select / calculator (Mac mode: plain F1/F2; without Fn F1/F2 are brightness -/+) |
 | F3 / F4 | 94 / 93 | Win+Tab / Win+E (Mac mode: plain F3/F4; without Fn F3 = Ctrl+Up, F4 = Cmd+Space) |
@@ -339,7 +339,7 @@ type 0 or a bad validity word keeps the ROM code.
 | PgUp / PgDn | D3 / DA | next effect / next colour |
 | Up / Down | D4 / D5 | brightness + / - |
 | Right / Left | D6 / D7 | speed + / - |
-| Q / W / E | EA / EB / EC | BT slot 1 / 2 / 3 (hold ~1.5 s to pair) |
+| Q / W / E | EA / EB / EC | BT slot 1 / 2 / 3 (hold 3 s to pair) |
 | R | F6 | 2.4G (hold to pair) |
 | T | F5 | "USB cable" prompt only |
 | - / = / Enter | 02 / 01 / 03 | screen menu previous / next / select |
@@ -612,10 +612,10 @@ Sources: `DeviceDriver.exe` (unfiltered, VA = file base 0x400000) and the V1.03 
 
 **Live lighting (`0x20`) and the freeze (evidence, not proof).**
 
-* *Firmware window (H code, M timing).* The begin's second stage (`0x58a4..0x58ac`) sets the live flag `0x200000B2` and a counter `0x200000B4` = 0x32. The counter is decremented at `0x642` once per main-loop flag `+2`, which the base tick sets every 4th SysTick. SysTick reload is 23999 (`0x6fa4`), so 4 ticks are 2 ms at 48 MHz (4 ms at 24 MHz, not settled). 50 x 2 ms = **100 ms**, which matches the driver's 100 ms packet budget. When the counter reaches 0 the flag clears (`0x654`), the lighting engine (`0xb108`, `0xb364`) draws its own effect again, and the USB ISR (`0x19d2`) no longer decodes data packets as LED data. So: (a) a frame must be on the wire within 100 ms of its begin; (b) the colours only stay if a new begin arrives within about 100 ms of the last one. The "about 5 s revert" in Round 7b is not what this counter does; where 5 s comes from was not re-derived.
+* *Firmware window (H code, M timing).* The begin's second stage (`0x58a4..0x58ac`) sets the live flag `0x200000B2` and a counter `0x200000B4` = 0x32. The counter is decremented at `0x642` once per 100 ms flag, so the window is 50 x 100 ms = **5.0 s** (corrected in FIRMWARE_DECODE_3 section 4.5; this note first said 100 ms). When the counter reaches 0 the flag clears (`0x654`), the lighting engine (`0xb108`, `0xb364`) draws its own effect again, and the USB ISR (`0x19d2`) no longer decodes data packets as LED data. So the colours stay if a new begin arrives within 5 s of the last one, which is the "about 5 s revert" of Round 7b.
 * *Driver (H).* `0x44efa0`: a command up to 0x41 bytes is Sleep(5), SetFeature, Sleep(5), GetFeature, with one repeat if reply byte `[3]` is 0xFF. More than 0x41 bytes: per 64-byte packet SetFeature then Sleep(2), the 100 ms clock starts at the first packet, and when it runs out the loop stops. The caller (`0x4281e3`) sends `04 02` only if the bulk call succeeded, so an aborted frame is never closed (same as ours). The `04 02` goes through the same single-command path, so it also gets the 5 ms before the read. The driver never reads the input endpoint to keep things moving: the OS keeps polling an interrupt endpoint by itself (hidraw only buffers and drops reports), so the 200 ms poll is for events, not flow control (M-H).
 * *Changes made, each for a reason in the evidence:*
-  1. The worker no longer runs its dongle poll, USB presence scan or battery read while live frames are going out. The dongle poll opens the dongle on the worker thread and can wait up to 20 x (10 ms + 10 ms) = 400 ms when a dongle is plugged in but the keyboard is on USB. That stalls the stream past the 100 ms window every 15 s. They run again right after the stream stops.
+  1. The worker no longer runs its dongle poll, USB presence scan or battery read while live frames are going out. The dongle poll opens the dongle on the worker thread and can wait up to 20 x (10 ms + 10 ms) = 400 ms when a dongle is plugged in but the keyboard is on USB. That stalls the stream every 15 s. They run again right after the stream stops.
   2. Frame period 80 ms to 50 ms (`FRAME_EVERY`). 80 ms plus a frame that takes longer than the gap left about 20 ms before the keyboard drops its colours. The driver ticks every 30 ms. Lower would risk a queue of old frames.
   3. The `04 02` reply is read 5 ms after it is sent, like every driver command (before, the get followed the set at once).
 * *Not settled without hardware:* whether any of these was the cause of the freeze; the real time one frame takes on the owner's PC (`live_trace` has the numbers: run it with `probe_live`); the CPU clock (48 or 24 MHz), which doubles the window if it is 24 MHz; what exactly the keyboard does when data arrives after the window has lapsed (the `0x3c22` flash-write path in Round 4 is inferred from code); the "2.2 s of quiet after an aborted frame" is the firmware's state timeout (about 2000 ticks, M), not something the driver does. After a failed frame the app stops the stream and does not restart it by itself; a manual restart inside 2 s of a failure is not blocked.
@@ -697,7 +697,7 @@ reset opcode. Over the 2.4G dongle the apply routine (`0x435040`) sends
 command `0x0F` first (length 0), then the flagged writes. Per round 9e the
 firmware handles `0x0F`/`0x1F` as the user-data reset (keymaps and settings
 back to ROM defaults), so on radio the driver does "reset, then rewrite";
-that is M, never sent. The keyboard's own reset is Fn+Esc held about 1.5 s and
+that is M, never sent. The keyboard's own reset is Fn+Esc held 3 s and
 the boot check on byte `0x8000`. Nothing was added to the app: the only way to
 a "factory reset" over USB is to write default pages, which the app already
 does per page (Reset base layer, Load config), and the radio reset must not be
@@ -951,7 +951,7 @@ rounds). Addresses are firmware offsets. Confidence tags H / M / L as before.
 | 2 | Does a radio frame reset the counter? | **Yes, every radio command except `0x20` (battery read) and `0x0B` (music bars).** That includes the harmless read `0x02` and all the write commands. Replies/echo do not matter; a frame with a bad sum also resets it. | H |
 | 3 | Do key presses reset it? | Yes: every debounced key change (press and release) calls the reload; while a key or modifier is held the countdown is paused. | H |
 | 4 | Do the link events `05 A6 FF 01` / `FE 02` reset it? | No. They are outputs of the timer, not inputs. `FE 02` = counter reached 2 (0.2 s before sleep), `FF 01` = sent right after waking. (The module's own events `5B 32`, `5B 33` reload it; `5B 22` sets it to 100 = 10 s; `5B 31` pauses it, see below.) | H code, M meaning of the module events |
-| 5 | Can a frame sent while the MCU is in deep sleep wake it? | By design anything that raises an enabled interrupt wakes it (the UART interrupt stays enabled), but the first frame is almost certainly lost or garbled, and whether the radio module even forwards a frame while the MCU sleeps is not in this image. Treat a frame to a sleeping keyboard as lost; only a key press is a sure wake. | M that the UART IRQ can wake it, M-L that the frame survives (verdict: lost); the hardware test below settles it |
+| 5 | Can a frame sent while the MCU is in deep sleep wake it? | No. The UART has no clock in deep sleep and its RX pin is not a wake pin (Round 15). A frame to a sleeping keyboard is lost. | H |
 | 6 | USB mode, plugged in: does it sleep? | In USB mode (mode byte 0) the sleep setting is not used at all. The keyboard sleeps only when the USB bus is suspended (host asleep / port suspended) and at least ~28 s after the last wake. A host that is awake and polling never sleeps it. | H for the code path, M for the meaning of the bit tested (bus suspend) |
 | 7 | 2.4G with the cable also plugged in (charging)? | No code in the idle routine looks at USB power; the mode byte only changes by Fn chords. So it should still use the 2.4G timer and still sleep. Not tested. | M |
 
@@ -992,7 +992,7 @@ rounds). Addresses are firmware offsets. Confidence tags H / M / L as before.
 **Sleep entry (`0x234..0x29e`, duplicated at `0x87a..0x8da`) (M, peripheral names inferred from addresses only).**
 SysTick off (`CSR = 0`), NVIC IRQ19 disabled (`0x98c`), peripheral clock bits 5-8 and 10 of `0x4005e000` cleared (`0x13782`), matrix/LED ports reconfigured (`0x60c0`, `0x386c`, `0x39b0`, `0x7c66`), USB off and the core switched back to the 12 MHz internal oscillator with the PLL disabled (`0x1096`), GPIO edge interrupts armed on three ports (`0xdba`: IRQ31, IRQ30 and IRQ28, pin masks `0xC0400`, `0x8C006`, bit 19) and `[0x40032040] = 2` (probably the PMU sleep request, L), then `wfi`. The UART clock bit (bit 18 of `0x4005e000`) is not cleared and the UART interrupt (IRQ8, enabled once at `0x13bb6`, never disabled in the image; only IRQ19, 25, 6 and the three GPIO IRQs are ever touched) stays enabled. No UART frame is sent to the radio module on the way into sleep except the `AB` link report (`FE 02`); there is no "module sleep" frame in the Round 11 table, so the module stays powered and linked (M-H).
 
-**Wake path (`0x29e..0x2e0`).** There is no check of what woke the CPU: after `wfi` it clears `0x40032040`, restores clocks (`0xeec`), ports (`0x393c`), SysTick (`0x6f58`), runs `0x4380`, and sets `0x2000010a` = 0x118 (a post-wake timer, purpose not traced). In mode 2 with link flag `0xeb` set it then queues `05 A6 FF 01` (`0x2d0..0x2e0`). So any enabled interrupt, key (GPIO) or UART, does a full wake.
+**Wake path (`0x29e..0x2e0`).** There is no check of what woke the CPU: after `wfi` it clears `0x40032040`, restores clocks (`0xeec`), ports (`0x393c`), SysTick (`0x6f58`), runs `0x4380`, and sets `0x2000010a` = 0x118 (a post-wake timer, purpose not traced). In mode 2 with link flag `0xeb` set it then queues `05 A6 FF 01` (`0x2d0..0x2e0`). So any wake pin does a full wake; the UART is not one of them (Round 15).
 
 **Why the first frame is lost (M-L; superseded by Round 15: the core runs at about 8 kHz for 15-20 ms after waking).** In sleep the core runs from the 12 MHz oscillator, but the UART divisor stays at 26, so a 115 200 baud byte is sampled at about 28.8 kbaud: the first characters of a frame arrive as garbage or framing errors (the UART IER `0x317` has the receive-line-status interrupt on, so that may still raise IRQ8 and wake the CPU), and the PLL needs time to lock again (`0x14052` busy-waits for it) while the rest of the 34 bytes arrive. The receive state machine then holds a partial frame until its own time-out. A second frame some hundreds of milliseconds later should land on a fully awake MCU. None of this can be proven without hardware; what the radio module does with a frame while it knows the MCU is asleep is outside this image.
 
@@ -1129,7 +1129,7 @@ Details and page numbers: `SN32F290_MANUAL_CHECK.md`. Coverage numbers and what 
 * Chip is very likely the SN32F299 in the 80-pin package (pins P0.18, P0.19, P1.19, P3.19 are
   used and exist only there).
 * Slide-show timer unit is 2 ms. Screen states never time out by themselves (emulated 300 s).
-* Fn-swap tables are at `0x1477C`, `0x147C2`, `0x14808`, `0x1483E` (70 bytes each).
+* Fn-swap tables are at `0x1477C`, `0x147C2`, `0x14808`, `0x1483E` (35 pairs; the last two overlap).
 * Driver opcode `0x2B` was a false positive. The ND75 has no picture pack in the updater or the
   driver: the pictures live only on the keyboard's external flash chip.
 * Owner's call: Single off (firmware mode 2) is left out of the Lighting tab's effect list because it

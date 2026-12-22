@@ -265,7 +265,7 @@ SCB = 0x40032040
 @case(0x10C2, setup=lambda m, r: (pick(m, r, 0x26, 0, 0, 1), pick(m, r, 0xAC, 0, 0, 0, 1), m.w.__setitem__(0x12E0, r.choice([0, 1])), m.w.__setitem__(F, r.getrandbits(32) & ~0x40080 | r.choice([0, 0x80, 0x40080, 0x40080]))),
       io={SR: lambda k, s: (1 << 30 if dice(s, 'l') % 3 == 0 and k < 1 or dice(s, k) % 2 else 0) if k < 40 else 0}, steps=9000000, trials=60)
 def usb_sleep(m):
-    """bus suspended: stop the clocks until a key, the knob or the host; woken by a key, call the host if it allowed that"""
+    """bus suspended: stop the clocks until a wake pin or the host; woken by a key, call the host if it allowed that"""
     m.w[F] &= ~2
     if m.b[0x26] == 1:
         return
@@ -333,12 +333,12 @@ def wake_on(m, port, bits, irq, falling=0, both=0, cd=True):
 
 
 @case(0xD8C)
-def wake_knob_only(m): wake_on(m, P1, 2, 30, 2, 0)
+def wake_p1_1_only(m): wake_on(m, P1, 2, 30, 2, 0)
 
 
 @case(0xDBA)
 def wake_pins(m):
-    """knob P0.10, P1.1, P1.2 on both edges, the six key rows on a rising edge"""
+    """P0.10, P1.1, P1.2 (purpose unknown) on both edges, the six key rows on a rising edge"""
     wake_on(m, P0, 0xC0400, 31, 0, 0x400), wake_on(m, P1, 0x8C006, 30, 0, 6), wake_on(m, P3, 0x80000, 28, cd=False)
 
 

@@ -1,5 +1,9 @@
 # ND75 firmware and driver: how complete is the decoding (round 15)
 
+**Sections 0 to 2 are the count of round 15. The current count, by a stricter rule, is in
+[FIRMWARE_DECODE_6.md](FIRMWARE_DECODE_6.md): 99.7 % of the code bytes are H.** Sections 3 and 4 are
+kept up to date.
+
 Scope: Chilkey ND75 ISO firmware V1.03 (SN32F290, 262,144-byte image, word sum
 `0x25FD`, embedded in the updater at file offset `0x1BAA4C`, RCDATA 4000) and the
 Windows driver (DeviceDriver.exe, mui.dll, language file, device XML). Static
@@ -122,8 +126,7 @@ Without the LED_EXACT override, H is 110 functions, 30.0% of the code.
 * **USB stub handlers.** `0xE4A..0xE88`, `0x11CC`, `0x120A`, `0x1B02..0x1CBE`, `0xBA8` and
   `0x14C4`. These are per-endpoint and class-request stubs: each does a short register write and
   returns.
-* **`0x6FBA`.** The PRNG seed: constants `0x66D619E1` and `0x10DCD`, a 55-word table. This is
-  probably the "random colour" generator behind the LED effects (M).
+* **`0x6FB8`.** C library `srand`, with `rand` at `0x15C`; its one user is the random colour `0xBB06` (H).
 * **`0x7FBE`.** A delay loop of about 1 us (H, emulated).
 * **`0x12710` and a few 2-6 instruction helpers.**
 
@@ -168,9 +171,8 @@ Without the LED_EXACT override, H is 110 functions, 30.0% of the code.
 
 Data not explained:
 
-* `0x151EE..0x154A5` (695 bytes): second-light tables, read by `0xE174..0xEEDE`. Dead on the ND75.
-* `0x154AF..0x1551A` (108 bytes): unknown, probably also second-light data.
-* The fonts at `0x1552A..0x19F94` are cited, but no glyph-level map has been made.
+Since settled, see `tools/fw/data.tsv`: `0x151EE..0x15529` are second-light tables, and the fonts
+end at `0x19EF3`; behind them lie the start values of RAM.
 
 So 23,556 - 803 = about **96.6% of the data bytes are explained**, or 21% if the
 fonts are counted as unexplained at glyph level.
@@ -202,16 +204,13 @@ fonts are counted as unexplained at glyph level.
 |---|---|---|---|
 | Boot / menu / slideshow bitmaps | external SPI flash from `0x740000` down (and other ext addresses) | **needs hardware**: not in the updater .rsrc (only RCDATA 4000 firmware and 4011 zip of another board) and not in the driver; the firmware has no ext-flash read opcode | an SPI-flash read of the chip on the board (clip on SPI1: SCK P0.12, MOSI P1.11, MISO P1.10, CS P0.13) |
 | Charger state pins P1.17 / P1.16 meaning | `0x2018` | **needs the board**: code samples them but the polarity and charger chip are not visible | trace the PCB or read the levels while charging |
-| Non-row wake pins P0.10, P1.1, P1.2 | `0xDBA` | **needs the board**: armed for both edges; candidates are a module wake/IRQ line and VBUS detect | PCB trace or logic probe |
+| Non-row wake pins P0.10, P1.1, P1.2 | `0xDBA` | **needs the board**: armed for both edges; nothing else in the code reads them; candidates are a module line and VBUS detect | PCB trace or logic probe |
 | Meaning of the module events `5B 21/22/23/31/32/33/42/43` and the `5A` host-LED frame | `0x4818..0x49F6` | **needs the radio module firmware or a capture**: RAM effects are decoded (4.10), the module-side trigger is not | UART capture between module and MCU (P1.6/P1.7) during pairing, link loss and sleep |
-| Exact slice and ISR cycle time | `0x611C` | **needs a scope**: the emulator counts instructions and the manual gives no flash wait-state cycle figures | scope on a PWM pin |
+| Exact slice and ISR cycle time | `0x611C` | **needs a scope**: 140-167 us by the cycle model (FIRMWARE_DECODE_3); the manual gives no flash wait-state figures | scope on a PWM pin |
 | Live-effect frame timing on the wire | driver | **needs capture**: the speed mapping is settled (FIRMWARE_RADIO_IMAGE 11.5: slider 0..15, divider `15 - s`, no 1..5 mapping); the tick period of the stream is not | usbmon capture while the driver runs |
 | Key Response Time latencies | driver strings | the driver quotes wired latencies of 2-3 / 5-6 / 8-9 / 13-14 / 17-18 ms for levels 1-5. The firmware debounce counts 2/3/7/10/14 scan passes. At my pass estimate of 2.1-2.3 ms that gives about 4-32 ms, which does not match. The text is shared with other products (M87, Timeless82), so it may not describe the ND75 | measured key latency on hardware |
-| Second-light orphan effects and tables | `0xE174..0xEF4A`, `0x151EE..0x1551A` | **not looked at, dead**: the ND75 has no side strip (`sidelight=0`) | not worth it |
 | Dongle forwarding of radio `7F` / `8x` | dongle | **needs the dongle firmware**: none in the updater or driver (FIRMWARE_RADIO_IMAGE 9) | the dongle's firmware |
-| Ext flash chip size and erase time | board | 16 MB inferred from `gif_maxframes = 141` (M-H); erase time decides whether the 500-read busy poll is enough | chip marking |
-| Size-18 font past `'9'`, 12 px Chinese blitter | `0x15F8E`, `0x12C16` | table misaligned past 26 glyphs; 12 px path reads the 16 px table (firmware bugs, L whether reachable) | trace callers of `0x12C16` |
-| Unnamed USB stubs | 2.1 list | **just not looked at**, low value | |
+| Ext flash chip size and erase time | board | 16 MB inferred from `gif_maxframes = 141` (M-H); the busy poll gives an erase 0.32-0.47 s or a little more (FIRMWARE_DECODE_6 section 6) | chip marking |
 | End block `0x3FFFC` = `55 55 AA AA` | image tail | **deliberately not pursued** (boot/option area) | not needed for the app |
 | nRF24 build option (MAP_2 Q9) | P3.5/P3.6 code | **not possible** from this image: the code is present but compiled out by config; the ND75 build uses the UART module | another build |
 
@@ -257,7 +256,8 @@ replaced by 25, so the minimum frame time is 50 ms.
 
 ### 4.3 Q11: FnSwap / OS tables and the 0xDF key (H)
 
-* **Tables.** There are four tables of 35 pairs each (70 bytes; the count is ROM halfword `0x7FFC` = 35):
+* **Tables.** There are four tables, always read as 35 pairs (ROM halfword `0x7FFC`). The last two are only 54
+  bytes long, so their pairs 27..34 come from what follows them:
 
   | Address | Table |
   |---|---|
@@ -325,11 +325,12 @@ So the byte is effectively unused, with a ROM default of 0. "No writer" was chec
 `basewr.py` (literal base plus offset) and a direct literal search. An indirect
 write through a computed pointer cannot be ruled out, hence M-H.
 
-### 4.7 New dead feature: WASD / arrow swap (H code, M "dead")
+### 4.7 Dead feature: WASD / arrow swap (H)
 
 * **What the code does.** `0x320E` remaps codes `0xF8..0xFF` through 8 pairs at `0x14874`, swapping W/A/S/D with
   Up/Left/Down/Right, when the flag `[0x2000004A]` is set.
-* **Why it is dead.** `[0x2000004A]` has no writer, and the base table `0x146D4` holds no code at or above `0xF8`.
+* **Why it is dead.** `[0x2000004A]` is only toggled by code `0xF7` (in `0x2798`), and no key table holds `0xF7` or a
+  code at or above `0xF8`.
 * **Use for a virtual ND75.** Ignore it.
 
 ### 4.8 Q8: fuel gauge (M-H)
@@ -339,7 +340,9 @@ write through a computed pointer cannot be ruled out, hence M-H.
   * Register 8 is written `0xF0`, then `0x30`, then `0x00`.
   * An 80-byte battery profile is written from register `0x10` (`cmp r4, #0x50` at `0x133F8`).
   * Register `0x0B` gets `|= 0x80` (profile-update flag).
-  * SOC is read from registers 4/5, VCELL from 2/3, and register 6 is also read.
+  * SOC is read from registers 4/5 (percent = SOC * 100 / 0x6000 in 1/256 steps, so raw 96 % shows as
+    100 %), VCELL from 2/3 (raw * 5 / 16 mV) and the temperature from 6. Only the percent is used.
+  * A gauge that does not answer reads as 100 %, bucket 5. No ADC is used.
 * **Part.** This is the CellWise **CW2217-family** register map (CW2217B / CW2218), not CW2015, which uses a
   64-byte profile at `0x10`. The basis is my knowledge of the vendor's Linux driver, not a datasheet here.
 * **Charger.** The charger chip is still unknown (needs the board).
@@ -363,10 +366,10 @@ write through a computed pointer cannot be ruled out, hence M-H.
   byte count is `[0x2000025B]`.
 * **State block.** Call the state block `R = 0x200000DC`. Then `R+2` = `0x200000DE` is the link mode (0 USB, 1 BT, 2 2.4G).
 * **Framing.**
-  * `61 0D 0A` ("a\r\n") is a sync/reset. It clears `R+7`, `R+9`, `R+0xB`, `R+0x16`, `R+0x17`, the buffer and the count.
+  * `61 0D 0A` ("a\r\n") is the ACK, in both directions. It clears `R+7`, `R+9`, `R+0xB`, `R+0x16`, `R+0x17`, the buffer and the count.
   * Other frames are 3-byte triples `type code check`, with check = type + code (mod 256).
   * Up to 4 triples can arrive back to back. At counts 6, 9 and 12 the buffer is shifted down by 3 and
-    parsed again.
+    parsed again. In such a burst only ACKs and the last triple take effect.
   * A count of `0x22` (34 bytes) in link mode 2 goes to the `0x81` config handler `0x5644`.
     Any other count is dropped.
 * **Effects.** After a valid triple, `R+0xA` = 1 (frame seen) and the type selects the effect:
@@ -377,12 +380,12 @@ write through a computed pointer cannot be ruled out, hence M-H.
 | `5B 42 9D` (count 3) | `R+7` := 0, `R+0x16` := 0, `R+0xA` := 1 | link-status reset (L) |
 | `5A xx` (link mode not 0) | if xx < 8, host LED byte `[0x200012EC]` := xx (Num/Caps/Scroll bits); in 2.4G, if `R+0xF` == 0, then `R+0x13` := 15 (queues `A6 FF 01` after about 15 ticks); then `R+0xF` := 1 | host LED report from the PC (H) |
 | `5C xx` | ignored | |
-| `5B 21` | `R+0x1E` (`0x200000FA`) := 600; call `0x440E` | link timer start: pairing/searching (M) |
+| `5B 21` | `R+0x1E` (`0x200000FA`) := 600; call `0x440E` | none visible: its readers are dead (H) |
 | `5B 22` | word `R+0x24` (`0x20000100`, the idle countdown) := 100 | short sleep countdown, 10 s (H effect) |
-| `5B 23` | `R+0x1E` := 0, `R+6` := 0, `R+8` := 0 | link timer stop (M) |
-| `5B 31` | `R+0xF` := 0, `R+0x19` := 0, word `R+0x28` (`0x20000104`) := 600; call `0x43F8` (sets `0x200000E0` = 1, pauses the idle countdown) and `0x43B2` (link screen) | link lost / reconnecting (M) |
-| `5B 32` | in 2.4G with `R+0xF` == 0, `R+0x13` := 15; `R+4` := 0, `R+7` := 0, `R+0xF` := 1; reload the idle countdown `0x4380` | link up (M-H) |
-| `5B 33` (link mode not 0) | host LED byte := 0, `R+7` := 1, `R+0xF` := 0; reload `0x4380` | link dropped (M-H) |
+| `5B 23` | `R+0x1E` := 0, `R+6` := 0, `R+8` := 0 | none visible (H) |
+| `5B 31` | `R+0xF` := 0, `R+0x19` := 0, word `R+0x28` (`0x20000104`) := 600; call `0x43F8` (sets `0x200000E0` = 1, pauses the idle countdown) and `0x43B2` (link screen) | pairing started, shows the Pairing screen (H) |
+| `5B 32` | in 2.4G with `R+0xF` == 0, `R+0x13` := 15; `R+4` := 0, `R+7` := 0, `R+0xF` := 1; reload the idle countdown `0x4380` | link up (H) |
+| `5B 33` (link mode not 0) | host LED byte := 0, `R+7` := 1, `R+0xF` := 0; reload `0x4380` | link lost (H) |
 
 So `R+0xF` (`0x200000EB`) is the "link up" flag that the docs call the link flag,
 and `R+0x13` (`0x200000EF`) is the `FF 01` countdown already in FIRMWARE_NOTES.
@@ -461,21 +464,17 @@ that range). No emulation is needed.
 
 ### 4.13 Small items
 
+* **Dead code.** `0x804` (old wireless loop) and the nRF24 driver behind it, `0x4AE6`, `0x4AF4`,
+  `0xE50A`, `0xEEF8`, `0x2092`, `0x626E`, the sleep-now branch on `[0x10E]`, the send gate
+  `[0x200000E4]`, the instant reset through `[0x20000009]`, the second light's effects.
 * **`0x7FBE`.** A delay loop of about 1 us (emulated).
-* **`0x6FBA`.** PRNG seeding (M). The LED random paths read the SysTick VAL (range 0..23999), as the
+* **`0x6FB8`.** `srand`; see 2.1. The LED random paths read the SysTick VAL (range 0..23999), as the
   manual check also notes.
 
-## 5. Corrections to existing docs (not applied; listed for the owner)
+## 5. Corrections to existing docs
 
-1. The FnSwap table addresses are `0x1477C` / `0x147C2` / `0x14808` / `0x1483E`, 70 bytes each, not
-   `0x147C0` / `0x14804` / `0x1483A` with 68 bytes. The consumer table is at `0x14884`, not `0x14880`.
-2. `0x40042000` is PFPA, not timer E. IRQ0 is NDT, not a wake pin. IRQ6 is SPI0 DMA, not UART.
-   `0x13B76` writes UART IE, not the divisor.
-3. The nRF24 pins are P3.5 / P3.6, not P4.
-4. The UART cannot wake deep sleep; Round 12 verdict 5 is wrong.
-5. `[0x20000258]` is set by the SPI0 ISR `0x13A44`.
-6. MAP_2 "UI input `0xA` from `0x2092`" is dead (no writer of `[0x20000057]`).
-7. Driver opcode `0x2B` is a false positive.
+The list that stood here was checked again and applied to MAP, MAP_2 and NOTES
+(see FIRMWARE_DECODE_6 section 8).
 
 ## 6. Virtual ND75 readiness
 
@@ -510,10 +509,7 @@ Two ways to build it:
    real image end-to-end with the app talking to it.
 3. **Capture the module UART (P1.6 / P1.7) during pairing, link loss and sleep.** This turns
    the `5B` event meanings in 4.10 from M into H.
-4. **Map the glyphs** by emulating the text routine, for pixel-exact text without hardware.
-5. **Emulate the draw-event gaps** (MAP_2 Q4) and the per-key editor slots (Q7). These are cheap and need only the emulator.
-6. **Check that the app's Windows-Shortcut and consumer bytes match the driver encoder** (4.12).
-7. **Measure the slice time with a scope** on one PWM pin, to settle the refresh-rate and debounce-latency
+4. **Check that the app's Windows-Shortcut and consumer bytes match the driver encoder** (4.12).
+5. **Measure the slice time with a scope** on one PWM pin, to settle the refresh-rate and debounce-latency
    figures.
-8. **Apply the corrections in section 5** to the older docs, when the owner wants.
-9. Low value: the second-light orphans, the USB stubs and the `0x3FFFC` marker.
+6. Low value: the `0x3FFFC` marker.

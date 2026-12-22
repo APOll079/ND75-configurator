@@ -692,7 +692,7 @@ def link_pick(m, e):
                 m.call(0x4B28)
             picture(m, LINKS, *[LINKCUR[k]] if k < 5 else [])
             h[0x1F4] = 0
-    elif e == 13:                                   # knob released before the 3 s hold
+    elif e == 13:                                   # menu key released before the 3 s hold
         if b[0x1E0] == 5:
             h[0x1FC] = 0
         elif h[0x1FC]:
