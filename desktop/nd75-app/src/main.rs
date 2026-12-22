@@ -130,6 +130,10 @@ struct App {
 
 const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x00, 0x8b, 0x77);
 const HEADER_HOVER: egui::Color32 = egui::Color32::from_rgb(0x00, 0x76, 0x65);
+/// The lower edge of the header, like the side of a keycap.
+const HEADER_EDGE: egui::Color32 = egui::Color32::from_rgb(0x00, 0x6b, 0x5c);
+const HEADER_KEY_SIDE: egui::Color32 = egui::Color32::from_rgb(0x00, 0x74, 0x63);
+const HEADER_KEY_TOP: egui::Color32 = egui::Color32::from_rgb(0x00, 0x83, 0x70);
 const HEADER_TEXT: egui::Color32 = egui::Color32::WHITE;
 const HEADER_DIM: egui::Color32 = egui::Color32::from_rgb(0xdc, 0xf2, 0xee);
 
@@ -344,7 +348,13 @@ impl App {
     /// Teal band: name, tabs, and what is going on at the right. The open tab
     /// joins the toolbar below it.
     fn header(&mut self, ui: &mut egui::Ui) {
-        const H: f32 = 42.0;
+        const H: f32 = 48.0;
+        let mut band = ui.max_rect().expand2(Vec2::new(f32::from(MARGIN_X), 0.0));
+        band.max.y = band.min.y + H;
+        let painter = ui.painter().with_clip_rect(band);
+        let back = painter.add(egui::Shape::Noop);
+        let mut tabs_end = band.left() + 120.0;
+        let mut right = band.right() + 12.0;
         let connected = matches!(self.conn, Conn::Connected { .. });
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.allocate_ui_with_layout(
@@ -359,7 +369,7 @@ impl App {
                 if !connected {
                     return;
                 }
-                ui.add_space(20.0);
+                ui.add_space(16.0);
                 for (tab, label) in [
                     (Tab::Keymap, "Keymap"),
                     (Tab::Lighting, "Lighting"),
@@ -372,8 +382,9 @@ impl App {
                 if self.machine.is_some() {
                     self.tab_button(ui, Tab::Emulator, "Emulator", H);
                 }
+                tabs_end = ui.cursor().left();
                 theme::at_right(ui, |ui| {
-                    if header_link(ui, "Disconnect").clicked() {
+                    if header_key(ui, "Disconnect").clicked() {
                         self.music = None;
                         self.worker.send(Cmd::Disconnect);
                     }
@@ -384,10 +395,13 @@ impl App {
                                 .font(medium(13.5))
                                 .color(HEADER_TEXT),
                         );
+                        ui.add_space(10.0);
                     }
+                    right = ui.cursor().right();
                 });
             },
         );
+        painter.set(back, header_keys(band, tabs_end + 24.0, right));
     }
 
     fn tab_button(&mut self, ui: &mut egui::Ui, tab: Tab, label: &str, h: f32) {
@@ -403,17 +417,24 @@ impl App {
         } else {
             theme::SURFACE
         };
-        let shape = rect;
+        // A raised tab that runs into the page below it.
+        let shape = rect.with_min_y(rect.top() + 7.0);
+        let corners = egui::CornerRadius {
+            nw: 8,
+            ne: 8,
+            sw: 0,
+            se: 0,
+        };
         let color = if on {
-            p.rect_filled(shape, 0.0, page);
+            p.rect_filled(shape, corners, page);
             theme::TEXT
         } else if r.hovered() {
-            p.rect_filled(shape, 0.0, HEADER_HOVER);
+            p.rect_filled(shape.with_max_y(rect.bottom() - 3.0), corners, HEADER_HOVER);
             HEADER_TEXT
         } else {
             HEADER_DIM
         };
-        let at = shape.center() - g.size() / 2.0;
+        let at = rect.center() - g.size() / 2.0 + Vec2::new(0.0, 1.0);
         p.galley(at, g, color);
         if r.clicked() {
             self.tab = tab;
@@ -714,18 +735,66 @@ impl App {
     }
 }
 
-/// White text in the header that acts as a button.
-fn header_link(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let r = ui.add(
-        egui::Label::new(RichText::new(text).color(HEADER_TEXT).size(13.5)).sense(Sense::click()),
-    );
-    if r.hovered() {
-        ui.painter().hline(
-            r.rect.x_range(),
-            r.rect.bottom(),
-            Stroke::new(1.0_f32, HEADER_TEXT),
-        );
+/// The rest of the band: rows of keycaps, a tone darker than it, from `left`
+/// to `end`, and the band's lower edge.
+fn header_keys(band: egui::Rect, left: f32, end: f32) -> egui::Shape {
+    const KEY: f32 = 27.0;
+    let step = KEY + HEADER_KEY_GAP;
+    let mut shapes = Vec::new();
+    // From the right, in quarters of a key: Backspace, Enter and Shift, then
+    // plain keys, so that the rows are offset like on a keyboard.
+    for (row, first) in [8.0, 9.0, 11.0].into_iter().enumerate() {
+        let top = band.center().y - 1.5 - KEY / 2.0 + (row as f32 - 1.0) * step;
+        let mut right = end;
+        for w in std::iter::once(first).chain(std::iter::repeat(4.0)) {
+            let x = right - w * step / 4.0;
+            if x < left {
+                break;
+            }
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(x, top),
+                egui::pos2(right - HEADER_KEY_GAP, top + KEY),
+            );
+            shapes.extend(keycap(rect, HEADER_KEY_SIDE, HEADER_KEY_TOP));
+            right = x;
+        }
     }
+    let edge = band.with_min_y(band.bottom() - 3.0);
+    shapes.push(egui::Shape::rect_filled(edge, 0.0, HEADER_EDGE));
+    egui::Shape::Vec(shapes)
+}
+
+const HEADER_KEY_GAP: f32 = 3.0;
+
+fn keycap(rect: egui::Rect, side: egui::Color32, top: egui::Color32) -> [egui::Shape; 2] {
+    let face = egui::Rect::from_min_max(
+        rect.min + Vec2::new(2.5, 1.5),
+        rect.max - Vec2::new(2.5, 5.0),
+    );
+    [
+        egui::Shape::rect_filled(rect, 4.0, side),
+        egui::Shape::rect_filled(face, 3.5, top),
+    ]
+}
+
+/// A button in the header, as a keycap that goes down when pressed.
+fn header_key(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), medium(13.5), HEADER_TEXT);
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 26.0, 32.0), Sense::click());
+    let rect = rect.translate(Vec2::new(0.0, 0.5));
+    let down = if r.is_pointer_button_down_on() {
+        2.0
+    } else {
+        0.0
+    };
+    let top = if r.hovered() { HEADER_BG } else { HEADER_HOVER };
+    let cap = rect.with_min_y(rect.top() + down);
+    ui.painter().extend(keycap(cap, HEADER_EDGE, top));
+    let at = cap.center() - g.size() / 2.0 - Vec2::new(0.0, 2.0);
+    ui.painter().galley(at, g, HEADER_TEXT);
+    ui.add_space(HEADER_KEY_GAP);
     r
 }
 
