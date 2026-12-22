@@ -295,8 +295,10 @@ impl Board {
                 self.lcd.data(v as u8);
             }
         } else {
-            for b in src {
-                self.lcd.data(*b);
+            // Pixels are stored low byte first and shown high byte first.
+            for p in src.chunks_exact(2) {
+                self.lcd.data(p[1]);
+                self.lcd.data(p[0]);
             }
         }
         *self.regs.slot(SCREEN_SPI + 0x14) |= 0x20;
