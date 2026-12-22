@@ -814,6 +814,8 @@ impl eframe::App for App {
                                     return;
                                 }
                                 self.keymap.macros = self.macros.summary();
+                                self.macros.keys =
+                                    self.keymap.macro_keys(&self.layout, self.legends);
                                 let radio = self.radio();
                                 if radio {
                                     self.radio_note(ui);

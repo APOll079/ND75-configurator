@@ -509,6 +509,33 @@ impl KeymapTab {
         }
     }
 
+    /// The keys that play macros, on both layers: (macro number from 0, key
+    /// name, "Fn+" first for the Fn layer). None before the keymap is read.
+    pub fn macro_keys(
+        &self,
+        layout: &LayoutDef,
+        legends: LegendSet,
+    ) -> Option<Vec<(usize, String)>> {
+        let ReadState::Ok(r) = &self.read else {
+            return None;
+        };
+        let mut keys = Vec::new();
+        for (layer, prefix) in [(Layer::Base, ""), (Layer::Fn, "Fn+")] {
+            for k in &layout.keys {
+                // The firmware never reads these Fn-layer entries.
+                if layer == Layer::Fn && is_fn_locked(k.slot) {
+                    continue;
+                }
+                let now = read_slot_bytes(r.raw(layer), k.slot);
+                if now[0] == 6 {
+                    let name = printed_legend(k, legends).label;
+                    keys.push((now[1] as usize, format!("{prefix}{name}")));
+                }
+            }
+        }
+        Some(keys)
+    }
+
     /// Keys on the shown layer bound to a macro whose run mode or count differs
     /// from the Macros tab: (slot, now, new).
     fn stale_macro_keys(&self, layout: &LayoutDef) -> Vec<(usize, [u8; 4], [u8; 4])> {
@@ -1977,6 +2004,23 @@ mod tests {
 
     fn slot_of(l: &LayoutDef, label: &str) -> usize {
         l.keys.iter().find(|k| k.label == label).unwrap().slot
+    }
+
+    #[test]
+    fn macro_keys_lists_both_layers_once_read() {
+        let l = layout(Variant::Iso);
+        let (a, f3) = (slot_of(&l, "A"), slot_of(&l, "F3"));
+        let locked = l.keys.iter().find(|k| is_fn_locked(k.slot)).unwrap().slot;
+        let mut t = KeymapTab::new();
+        assert!(t.macro_keys(&l, LegendSet::Us).is_none());
+        let base = patch_slot(&default_base_layer(), a, [6, 0, 0, 0]);
+        let fn_layer = patch_slot(&default_base_layer(), f3, [6, 1, 2, 0]);
+        let fn_layer = patch_slot(&fn_layer, locked, [6, 0, 0, 0]);
+        t.read = ReadState::Ok(Read::new(Box::new(base), Box::new(fn_layer)));
+        assert_eq!(
+            t.macro_keys(&l, LegendSet::Us).unwrap(),
+            [(0, "A".to_owned()), (1, "Fn+F3".to_owned())]
+        );
     }
 
     #[test]

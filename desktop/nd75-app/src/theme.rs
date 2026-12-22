@@ -443,6 +443,21 @@ pub fn tiles(
     selected: Option<usize>,
     cols: usize,
     lead: f32,
+    draw: impl FnMut(&mut Ui, usize, Rect, bool),
+) -> Option<usize> {
+    tiles_with_tails(ui, id, items, &[], selected, cols, lead, draw)
+}
+
+/// `tiles` with a short muted text at the right end of each tile ("" for none).
+#[allow(clippy::too_many_arguments)]
+fn tiles_with_tails(
+    ui: &mut Ui,
+    id: &str,
+    items: &[&str],
+    tails: &[String],
+    selected: Option<usize>,
+    cols: usize,
+    lead: f32,
     mut draw: impl FnMut(&mut Ui, usize, Rect, bool),
 ) -> Option<usize> {
     const SPACE: f32 = 6.0;
@@ -470,6 +485,18 @@ pub fn tiles(
             draw(ui, i, room, r.hovered());
             text.min.x = rect.left() + lead + 8.0;
         }
+        if let Some(tail) = tails.get(i).filter(|t| !t.is_empty()) {
+            let dim = if on { Color32::WHITE } else { MUTED };
+            let g = ui
+                .painter()
+                .layout_no_wrap(tail.clone(), FontId::proportional(12.5), dim);
+            let at = pos2(
+                text.right() - g.size().x,
+                rect.center().y - g.size().y / 2.0,
+            );
+            text.max.x = at.x - 8.0;
+            ui.painter().galley(at, g, dim);
+        }
         text_in(ui.painter(), text, name, medium(13.5), color);
         if r.clicked() {
             hit = Some(i);
@@ -487,6 +514,19 @@ pub fn list_box(
     cols: usize,
 ) -> Option<usize> {
     tiles(ui, id, items, selected, cols, 0.0, |_, _, _, _| {})
+}
+
+/// `list_box` with a short text at the right end of each tile.
+pub fn list_box_tailed(
+    ui: &mut Ui,
+    id: &str,
+    items: &[&str],
+    tails: &[String],
+    selected: Option<usize>,
+    cols: usize,
+) -> Option<usize> {
+    let none = |_: &mut Ui, _: usize, _: Rect, _: bool| {};
+    tiles_with_tails(ui, id, items, tails, selected, cols, 0.0, none)
 }
 
 /// A white box around a group of controls, as wide as the room there is.

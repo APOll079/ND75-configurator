@@ -112,6 +112,48 @@ fn fits(list: &[Macro], sel: usize, extra: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The keys that play macros as (macro number from 0, key name).
+type MacroKeys = [(usize, String)];
+
+/// The keys that play macro `n`.
+fn keys_of(keys: &MacroKeys, n: usize) -> Vec<&str> {
+    keys.iter()
+        .filter(|(m, _)| *m == n)
+        .map(|(_, k)| k.as_str())
+        .collect()
+}
+
+/// Keys whose macro changes when macro `n` of `len` is deleted: those that
+/// play it or a later one.
+fn delete_affects(keys: &MacroKeys, n: usize, len: usize) -> Vec<&str> {
+    keys.iter()
+        .filter(|(m, _)| (n..len).contains(m))
+        .map(|(_, k)| k.as_str())
+        .collect()
+}
+
+/// The first `max` names, then how many more.
+fn short_list(names: &[&str], max: usize) -> String {
+    let mut s = names[..names.len().min(max)].join(", ");
+    if names.len() > max {
+        s += &format!(" +{}", names.len() - max);
+    }
+    s
+}
+
+/// What another macro key does to a macro in this run mode
+/// (docs/FIRMWARE_DECODE_6.md section 4). Only said when there can be another:
+/// two keys play macros, or, with the keymap unread, there are two macros.
+fn disturb_warning(mode: RunMode, keys: Option<&MacroKeys>, macros: usize) -> Option<&'static str> {
+    let text = match mode {
+        RunMode::StopOnNextPress => "Pressing another macro key stops it.",
+        RunMode::ReleaseToStop => "Releasing another macro key ends it after this round.",
+        RunMode::ClickToPlay => "Releasing another macro key plays one more step.",
+        RunMode::PlayOnce | RunMode::PlayTimes => return None,
+    };
+    (keys.map_or(macros, <[_]>::len) >= 2).then_some(text)
+}
+
 /// A renamed macro: trimmed, never empty.
 fn settle_name(typed: &str) -> Result<String, String> {
     let t = typed.trim();
@@ -169,6 +211,8 @@ pub struct MacrosTab {
     /// Linked over 2.4G: a macro set that doesn't fit the radio's frames
     /// can't be written.
     pub wireless: bool,
+    /// Keys that play macros, from the keymap; None before it is read.
+    pub keys: Option<Vec<(usize, String)>>,
     pub status: Option<Result<(), String>>,
     /// The list as last written, to tell whether the keyboard is behind.
     written: Option<Vec<Vec<MacroStep>>>,
@@ -205,6 +249,7 @@ impl MacrosTab {
             text_note: None,
             sending: false,
             wireless: false,
+            keys: None,
             status: None,
             written: None,
             sent: None,
@@ -533,7 +578,17 @@ impl MacrosTab {
                 .map(|(i, m)| format!("{}  {}", i + 1, m.name))
                 .collect();
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            if let Some(i) = theme::list_box(ui, "macros", &refs, Some(self.selected), 1) {
+            let tails: Vec<String> = (0..self.list.len())
+                .map(
+                    |i| match keys_of(self.keys.as_deref().unwrap_or_default(), i)[..] {
+                        [] => String::new(),
+                        [one] => one.to_owned(),
+                        ref many => format!("{} keys", many.len()),
+                    },
+                )
+                .collect();
+            let hit = theme::list_box_tailed(ui, "macros", &refs, &tails, Some(self.selected), 1);
+            if let Some(i) = hit {
                 if idle {
                     self.selected = i;
                     self.step_sel = None;
@@ -569,10 +624,16 @@ impl MacrosTab {
             }
         });
         if !self.list.is_empty() {
-            theme::small(
-                ui,
-                "Keys use the number. Deleting a macro shifts the ones after it.",
-            );
+            let keys = self.keys.as_deref().unwrap_or_default();
+            let hit = delete_affects(keys, self.selected, self.list.len());
+            if hit.is_empty() {
+                theme::small(
+                    ui,
+                    "Keys use the number. Deleting a macro shifts the ones after it.",
+                );
+            } else {
+                theme::small(ui, &format!("Delete affects {}", short_list(&hit, 3)));
+            }
         }
         if let Some((ok, t)) = &self.io_note {
             theme::note(ui, *ok, t);
@@ -582,6 +643,7 @@ impl MacrosTab {
     /// Name, run mode and typed text of the selected macro.
     fn props_ui(&mut self, ui: &mut Ui, legends: LegendSet) {
         theme::heading(ui, "Properties");
+        let count = self.list.len();
         let Some(m) = self.list.get_mut(self.selected) else {
             return;
         };
@@ -634,7 +696,20 @@ impl MacrosTab {
                     );
                 }
             });
+            if let Some(t) = disturb_warning(m.mode, self.keys.as_deref(), count) {
+                theme::note(ui, false, t);
+            }
             theme::small(ui, "After a change, update the key in Keymap.");
+        });
+        theme::row(ui, "Keys", |ui| {
+            let text = match &self.keys {
+                None => "Keymap not read".to_owned(),
+                Some(keys) => match keys_of(keys, self.selected) {
+                    names if names.is_empty() => "None".to_owned(),
+                    names => names.join(", "),
+                },
+            };
+            ui.horizontal_wrapped(|ui| ui.label(text));
         });
         self.text_ui(ui, legends);
     }
@@ -1253,6 +1328,44 @@ fn key_cap(p: &egui::Painter, room: egui::Rect, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bound() -> Vec<(usize, String)> {
+        [(0, "A"), (2, "B"), (0, "Fn+F3"), (7, "C")]
+            .map(|(n, k)| (n, k.to_owned()))
+            .to_vec()
+    }
+
+    #[test]
+    fn keys_of_a_macro_and_keys_a_delete_affects() {
+        let keys = bound();
+        assert_eq!(keys_of(&keys, 0), ["A", "Fn+F3"]);
+        assert!(keys_of(&keys, 1).is_empty());
+        // Macro 8 doesn't exist, so deleting changes nothing for C.
+        assert_eq!(delete_affects(&keys, 1, 3), ["B"]);
+        assert_eq!(delete_affects(&keys, 0, 3), ["A", "B", "Fn+F3"]);
+        assert_eq!(short_list(&["A", "B", "C"], 2), "A, B +1");
+        assert_eq!(short_list(&["A", "B"], 2), "A, B");
+    }
+
+    #[test]
+    fn warning_needs_an_affected_mode_and_two_macro_keys() {
+        let two = bound();
+        let one = &two[..1];
+        for mode in [
+            RunMode::StopOnNextPress,
+            RunMode::ReleaseToStop,
+            RunMode::ClickToPlay,
+        ] {
+            assert!(disturb_warning(mode, Some(&two), 1).is_some());
+            assert!(disturb_warning(mode, Some(one), 5).is_none());
+            assert!(disturb_warning(mode, None, 2).is_some());
+            assert!(disturb_warning(mode, None, 1).is_none());
+        }
+        for mode in [RunMode::PlayOnce, RunMode::PlayTimes] {
+            assert!(disturb_warning(mode, Some(&two), 5).is_none());
+            assert!(disturb_warning(mode, None, 5).is_none());
+        }
+    }
 
     #[test]
     fn json_round_trip() {
