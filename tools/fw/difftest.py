@@ -23,6 +23,7 @@ import os
 import random
 import struct
 import sys
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -36,17 +37,27 @@ RAM, RAMSZ = 0x20000000, 0x4000
 STK, STKSZ = 0x20010000, 0x4000
 RET = 0x0FFFF000
 IOS = [(0x40000000, 0x100000), (0xE000E000, 0x1000)]
-PAGES = [(0x8000, 0x3000)]          # flash the application rewrites: random per trial
+FILL = [(0x40044000, 12), (0x40046000, 12), (0x40048000, 12), (0x4004A000, 12), (0x4001C000, 12), (0x40058000, 12),
+        (0x4005E000, 3), (0x40054000, 12), (0x40000000, 42), (0x40002000, 42), (0x40004000, 42), (0x40006000, 42), (0x4000A000, 42),
+        (0x40010000, 4), (0x40060000, 14), (0x40062000, 5), (0x4005C000, 40), (0x40026000, 14), (0xE000E100, 1), (0xE000E400, 8), (0xE000E010, 3)]
+PAGES = 0x8000, 0x3000              # flash the application rewrites: random per trial ...
+CODE = 0x8C00, 0x9000                # ... except this code in the middle of it
 CASES = {}
 DIV = {0x140A4, 0x140BC, 0x140D0}   # runtime division: always run, the model uses // and %
 
 
 class Case:
     def __init__(self, addr, model, args=(), setup=None, run=(), ret=None, trials=60, io=None,
-                 stubret=None, ignore=(), steps=2_000_000, note=''):
+                 stubret=None, outs=None, ins=None, ignore=(), steps=2_000_000):
         self.addr, self.model, self.args, self.setup, self.run = addr, model, args, setup, set(run)
         self.ret, self.trials, self.io, self.stubret = ret, trials, io or {}, stubret or {}
-        self.ignore, self.steps, self.note = ignore, steps, note
+        self.outs, self.ins = outs or {}, ins or {}     # callee: (pointer argument, bytes) it fills / reads
+        self.ignore, self.steps = ignore, steps
+
+
+def dice(*key):
+    """the same number on both sides for one trial"""
+    return zlib.crc32(repr(key).encode())
 
 
 def case(addr, **kw):
@@ -114,8 +125,10 @@ class Machine:
         self.io(a, self.io(a) & ~bits)
 
     def call(self, a, *args):
-        self.log.append(('c', a) + tuple(None if x is None else x & 0xFFFFFFFF for x in args))
+        self.log.append(('c', a) + tuple(x if x is None or isinstance(x, bytes) else x & 0xFFFFFFFF for x in args))
         r = stub_value(self.case, a, self.ncall, self.seed, self)
+        if a in self.case.outs:
+            self.out = out_bytes(self.case, a, self.ncall, self.seed)
         self.ncall += 1
         return r
 
@@ -126,6 +139,10 @@ def stub_value(case_, a, n, seed, mem):
     if f is not None:
         r = f(r, mem) if callable(f) else f
     return r & 0xFFFFFFFF
+
+
+def out_bytes(case_, a, n, seed):
+    return random.Random(f'{seed}/{n}/{a}/out').randbytes(case_.outs[a][1])
 
 
 class Emu:
@@ -226,7 +243,12 @@ class Emu:
         sp = u.reg_read(UC_ARM_REG_SP)
         st = struct.unpack('<8I', u.mem_read(sp, 32))
         args = tuple(u.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3)) + st
+        if a in self.case.ins:
+            k, n = self.case.ins[a]
+            args = args[:k] + (bytes(u.mem_read(args[k], n(args) if callable(n) else n)),) + args[k + 1:]
         self.log.append(('c', a) + args)
+        if a in self.case.outs:
+            u.mem_write(args[self.case.outs[a][0]], out_bytes(self.case, a, self.ncall, self.seed))
         r = stub_value(self.case, a, self.ncall, self.seed, self)
         self.ncall += 1
         u.reg_write(UC_ARM_REG_R0, r)
@@ -246,7 +268,8 @@ class Emu:
         u, c = self.u, self.case
         self.log, self.ncall, self.seed, self.seq, self.blocks = [], 0, seed, {}, {}
         u.mem_write(RAM, bytes(ram))
-        u.mem_write(0x8000, bytes(pages))
+        u.mem_write(PAGES[0], bytes(pages[:CODE[0] - PAGES[0]]))
+        u.mem_write(CODE[1], bytes(pages[CODE[1] - PAGES[0]:]))
         for a, n in IOS:
             u.mem_write(a, b'\0' * n) if a != 0x40000000 else None
         for a in self.dirty_io:
@@ -292,7 +315,7 @@ def fmt(e):
         return '-'
     if e[0] == 'w':
         return f'[{e[1]:#x}]{"" if e[2] == 4 else f".{e[2]}"}={e[3]:#x}'
-    return f'{e[1]:#x}(' + ','.join('*' if x is None else f'{x:#x}' for x in e[2:]) + ')'
+    return f'{e[1]:#x}(' + ','.join('*' if x is None else x.hex() if isinstance(x, bytes) else f'{x:#x}' for x in e[2:]) + ')'
 
 
 def run_case(emu, img, c, trials, seed0, verbose=True):
@@ -304,9 +327,12 @@ def run_case(emu, img, c, trials, seed0, verbose=True):
         seed = f'{seed0}/{c.addr:x}/{t}'
         rng = random.Random(seed)
         ram = bytearray(rng.randbytes(RAMSZ)) if t % 3 else bytearray(RAMSZ)
-        pages = bytearray(rng.randbytes(PAGES[0][1])) if t % 3 != 1 else bytearray(b'\xff' * PAGES[0][1])
+        pages = bytearray(rng.randbytes(PAGES[1])) if t % 3 != 1 else bytearray(b'\xff' * PAGES[1])
+        pages[CODE[0] - PAGES[0]:CODE[1] - PAGES[0]] = img[CODE[0]:CODE[1]]
         init = Machine(img, ram, pages, {}, seed, c)
         init.t, init.setting = t, True
+        if t & 1:                                       # registers: all zero or all random
+            init.iomem = {a + 4 * k: rng.getrandbits(32) for a, n in FILL for k in range(n)}
         args = [a(rng) if callable(a) else a for a in c.args]
         if c.setup:
             c.setup(init, rng, *([] if c.setup.__code__.co_argcount < 3 else [args]))   # may edit args in place
