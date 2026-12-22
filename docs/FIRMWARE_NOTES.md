@@ -1036,8 +1036,8 @@ port was checked against an independent script that walks the same counters.
 **Common frame (H).** One update runs all ten animators; each does nothing
 unless the colour flag (+0x250) is set, which the constructor sets to 1 and
 nothing ever clears. The update fires every `+0x214` timer ticks (the existing
-`driver_steps`: divider `15 - speed`, 16 ms tick; the 1..5 to library-speed
-map is still not decoded). Every effect keeps its own counters, which free-run
+`driver_steps`: divider `15 - speed`, 16 ms tick; the driver's slider is 0..15 and
+goes in unchanged, so the app's 1..5 is its own scale). Every effect keeps its own counters, which free-run
 from `SetKeyMap` (it calls the init functions 0x23ED0, 0x24570, 0x24940,
 0x24C30, 0x24F90, 0x241C0), so the phase when a user picks an effect is
 arbitrary; the app starts every effect at the init state. Keys are the
@@ -1066,13 +1066,13 @@ triangle at 0x100AF3A0 (0x18 up to 0xFF and back).
 Notes and limits:
 * **Random effects (Starlight, Fluttering).** The library picks
   `palette[fold((rand() + n) & 0x7F)]` (`n` a counter 1..100; 107 to 127 fold
-  back by 106). `rand` is the C runtime's, seeding unknown, so these cannot be
-  exact: the app uses a fixed hash for the random number. Fluttering: one bit
+  back by 106). The library calls `srand(0xE8)` before every `rand()`, so the
+  number is always 796 and both effects are exact in the app (see
+  `DRIVER_DECODE.md`; the "M random" in the table above is settled). Fluttering: one bit
   per column (mask table 0x100AF6E8) shifts left each update and resets to 1
   after bit 6, so it has 7 positions per column (row 0 to 5 and one off the
-  board); the key under it is recoloured. Before a key's first hit (and before
-  a Starlight key's first zero) the driver shows whatever colour the key had;
-  the app uses the first random colour instead.
+  board); the key under it is recoloured. The app starts both effects late
+  enough that every key already has a colour.
 * **Keys not in the driver tables** (H): Colorful Fountain's rings are for a
   104-key board, so the ISO `<` (0x64) and `#` (0x32) are in no ring and stay
   dark, as in the driver. Codes 0xE4 and 0xE6 are in two rings; the later one

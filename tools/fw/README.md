@@ -88,3 +88,5 @@ the addresses are right.
   writes, per update, `[LED slot, R, G, B, brightness]` for all 81 keys. The
   hashes in `live_fx.rs` come from it. Needs `unicorn` and `pefile`; the two
   input files come from the driver installer.
+- `driver_music_palettes.py DeviceDriver.exe`: runs the driver's music palette
+  code and prints the colours each key row and column reads.

@@ -200,12 +200,12 @@ impl ColourMode {
         Some(match self {
             ColourMode::White => [255, 255, 255],
             ColourMode::Red => [255, 0, 0],
-            ColourMode::Orange => [255, 128, 0],
+            ColourMode::Orange => [255, 64, 0],
             ColourMode::Yellow => [255, 255, 0],
             ColourMode::Green => [0, 255, 0],
             ColourMode::Cyan => [0, 255, 255],
             ColourMode::Blue => [0, 0, 255],
-            ColourMode::Purple => [160, 0, 255],
+            ColourMode::Purple => [64, 0, 255],
             _ => return None,
         })
     }
@@ -590,11 +590,11 @@ mod tests {
             ..Default::default()
         };
         let f = rhythm_frame(&mk(5), &sp, &column(), 0.0);
-        assert_eq!(f[3].1, [255, 128, 0]);
+        assert_eq!(f[3].1, [255, 64, 0]);
         assert_eq!(f[0].1, [0, 0, 255]);
         let dim = rhythm_frame(&mk(1), &sp, &column(), 0.0);
         assert_eq!(dim[0].1, [0, 0, 51]);
-        assert_eq!(dim[3].1, [255, 128, 0]);
+        assert_eq!(dim[3].1, [255, 64, 0]);
     }
 
     #[test]
