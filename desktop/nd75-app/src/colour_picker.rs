@@ -3,8 +3,7 @@
 
 use crate::theme::{self, LINE_STRONG, MUTED, TEXT, TEXT_2};
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke,
-    StrokeKind, Ui,
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Ui,
 };
 
 /// The open colour while editing: hex text and hue/saturation/value (so the
@@ -56,14 +55,13 @@ pub fn picker(ui: &mut Ui, st: &mut PickerState, colour: &mut [u8; 3]) -> (bool,
             st.hex = hex(*colour);
             changed = true;
         }
-        ui.add_space(16.0);
+        ui.add_space(4.0);
         ui.vertical(|ui| {
-            ui.label(RichText::new("Hex").color(MUTED));
             let r = ui.add(
-                egui::TextEdit::singleline(&mut st.hex)
+                theme::field(&mut st.hex)
                     .font(egui::TextStyle::Monospace)
                     .char_limit(7)
-                    .desired_width(90.0),
+                    .desired_width(66.0),
             );
             if r.changed() {
                 if let Some(c) = parse_hex(&st.hex) {
@@ -72,7 +70,6 @@ pub fn picker(ui: &mut Ui, st: &mut PickerState, colour: &mut [u8; 3]) -> (bool,
                     changed = true;
                 }
             }
-            ui.add_space(10.0);
             if theme::secondary(ui, "Done", true).clicked() {
                 done = true;
             }
@@ -81,12 +78,12 @@ pub fn picker(ui: &mut Ui, st: &mut PickerState, colour: &mut [u8; 3]) -> (bool,
     (changed, done)
 }
 
-const PICK_W: f32 = 240.0;
+const PICK_W: f32 = 200.0;
 
 /// Saturation left to right, brightness top to bottom.
 pub fn sv_square(ui: &mut Ui, hsv: &mut egui::ecolor::Hsva) -> bool {
     use egui::epaint::{Mesh, Vertex, WHITE_UV};
-    let (rect, r) = ui.allocate_exact_size(vec2(PICK_W, 150.0), Sense::click_and_drag());
+    let (rect, r) = ui.allocate_exact_size(vec2(PICK_W, 130.0), Sense::click_and_drag());
     let mut changed = false;
     if let Some(p) = r.interact_pointer_pos() {
         hsv.s = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -190,31 +187,36 @@ pub fn hex(c: [u8; 3]) -> String {
 
 /// A bordered button: colour chip, name, hex code.
 pub fn colour_button(ui: &mut Ui, label: &str, c: [u8; 3], open: bool) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(vec2(220.0, 34.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(200.0, theme::CTL_H), Sense::click());
     let p = ui.painter();
     let stroke = if open {
-        Stroke::new(1.5_f32, TEXT)
+        Stroke::new(1.0_f32, TEXT)
     } else if r.hovered() {
         Stroke::new(1.0_f32, MUTED)
     } else {
         Stroke::new(1.0_f32, LINE_STRONG)
     };
-    p.rect_filled(rect, CornerRadius::same(4), theme::SURFACE);
-    p.rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
-    let chip = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(18.0, 18.0));
+    p.rect(
+        rect,
+        theme::RADIUS,
+        theme::SURFACE,
+        stroke,
+        StrokeKind::Inside,
+    );
+    let chip = Rect::from_min_size(rect.min + vec2(7.0, 7.0), vec2(14.0, 14.0));
     p.rect_filled(
         chip,
-        CornerRadius::same(3),
+        CornerRadius::same(2),
         Color32::from_rgb(c[0], c[1], c[2]),
     );
     p.rect_stroke(
         chip,
-        CornerRadius::same(3),
+        CornerRadius::same(2),
         Stroke::new(1.0_f32, Color32::from_black_alpha(40)),
         StrokeKind::Inside,
     );
     p.text(
-        pos2(chip.right() + 10.0, rect.center().y),
+        pos2(chip.right() + 8.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(14.0),
@@ -224,8 +226,8 @@ pub fn colour_button(ui: &mut Ui, label: &str, c: [u8; 3], open: bool) -> egui::
         pos2(rect.right() - 10.0, rect.center().y),
         Align2::RIGHT_CENTER,
         hex(c),
-        FontId::monospace(13.0),
+        FontId::monospace(12.5),
         TEXT_2,
     );
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+    r
 }

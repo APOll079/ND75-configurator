@@ -2,10 +2,10 @@
 
 use crate::macros::Macro;
 use crate::profiles::{self, Profile};
-use crate::theme::{self, MUTED};
+use crate::theme;
 use crate::worker::Cmd;
 use crate::{autostart, autoswitch};
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Ui};
 use nd75_protocol::macros::MacroStep;
 
 pub struct ProfilesPanel {
@@ -68,199 +68,201 @@ impl ProfilesPanel {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, connected: bool, send: &dyn Fn(Cmd)) {
-        ui.add_space(22.0);
-        ui.label(RichText::new("Profiles").font(theme::semibold(18.0)));
-        ui.add_space(8.0);
-        theme::panel(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.name)
-                        .hint_text("Name")
-                        .char_limit(40)
-                        .desired_width(200.0),
-                );
-                let name = self.name.trim().to_owned();
-                let free = connected && self.saving.is_none() && !self.applying;
-                if theme::secondary(ui, "Save current", free && !name.is_empty()).clicked() {
-                    self.saving = Some(name);
-                    self.status = None;
-                    send(Cmd::CaptureProfile);
-                }
-                if theme::link(ui, "Import").clicked() {
-                    self.import();
-                }
-            });
-            let mut apply = None;
-            let mut delete = None;
-            let mut export = None;
-            let mut start_rename = None;
-            let mut finish_rename = None;
-            for p in &self.list {
-                ui.horizontal(|ui| {
-                    if let Some((old, new)) = self.rename.as_mut().filter(|(o, _)| *o == p.name) {
-                        ui.add(
-                            egui::TextEdit::singleline(new)
-                                .char_limit(40)
-                                .desired_width(200.0),
-                        );
-                        if theme::secondary(ui, "OK", !new.trim().is_empty()).clicked() {
-                            finish_rename = Some((old.clone(), new.trim().to_owned()));
-                        }
-                        if theme::link(ui, "Cancel").clicked() {
+        theme::columns(ui, &[560.0, 560.0], 40.0, |ui, i| match i {
+            0 => self.list_ui(ui, connected, send),
+            _ => self.programs_ui(ui),
+        });
+    }
+
+    fn list_ui(&mut self, ui: &mut Ui, connected: bool, send: &dyn Fn(Cmd)) {
+        theme::heading(ui, "Profiles");
+        let free = connected && self.saving.is_none() && !self.applying;
+        ui.horizontal(|ui| {
+            ui.add(
+                theme::field(&mut self.name)
+                    .hint_text("Name")
+                    .char_limit(40)
+                    .desired_width(200.0),
+            );
+            let name = self.name.trim().to_owned();
+            if theme::secondary(ui, "Save current", free && !name.is_empty()).clicked() {
+                self.saving = Some(name);
+                self.status = None;
+                send(Cmd::CaptureProfile);
+            }
+            if theme::secondary(ui, "Import", true).clicked() {
+                self.import();
+            }
+        });
+        let mut apply = None;
+        let mut delete = None;
+        let mut export = None;
+        let mut start_rename = None;
+        let mut finish_rename = None;
+        for p in &self.list {
+            item_row(ui, |ui| {
+                if let Some((old, new)) = self.rename.as_mut().filter(|(o, _)| *o == p.name) {
+                    theme::at_right(ui, |ui| {
+                        if theme::quiet(ui, "Cancel", true).clicked() {
                             start_rename = Some(None);
                         }
-                        return;
-                    }
-                    ui.label(RichText::new(&p.name).color(theme::TEXT));
-                    let free = connected && self.saving.is_none() && !self.applying;
-                    if theme::secondary(ui, "Apply", free).clicked() {
-                        apply = Some(p.clone());
-                    }
-                    if theme::link(ui, "Rename").clicked() {
-                        start_rename = Some(Some((p.name.clone(), p.name.clone())));
-                    }
-                    if theme::link(ui, "Export").clicked() {
-                        export = Some(p.clone());
-                    }
-                    if theme::link(ui, "Delete").clicked() {
+                        if theme::quiet(ui, "Rename", !new.trim().is_empty()).clicked() {
+                            finish_rename = Some((old.clone(), new.trim().to_owned()));
+                        }
+                        ui.add(
+                            theme::field(new)
+                                .char_limit(40)
+                                .desired_width(ui.available_width() - 16.0),
+                        );
+                    });
+                    return;
+                }
+                theme::at_right(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if theme::quiet(ui, "Delete", true).clicked() {
                         delete = Some(p.name.clone());
                     }
-                });
-            }
-            if let Some(r) = start_rename {
-                self.rename = r;
-            }
-            if let Some((old, new)) = finish_rename {
-                self.status = Some(
-                    profiles::rename_in(&profiles::dir(), &old, &new)
-                        .map(|_| format!("Renamed to {new}."))
-                        .inspect(|_| {
-                            self.rename = None;
-                            for r in &mut self.auto.rules {
-                                if r.1 == old {
-                                    r.1 = new.clone();
-                                }
-                            }
-                            self.save_auto();
-                        }),
-                );
-                self.list = profiles::list();
-            }
-            if let Some(p) = apply {
-                self.applying = true;
-                self.status = None;
-                send(Cmd::ApplyProfile(Box::new(p)));
-            }
-            if let Some(p) = export {
-                self.status = self.export(&p);
-            }
-            if let Some(n) = delete {
-                self.status = Some(
-                    profiles::delete_in(&profiles::dir(), &n)
-                        .map(|_| format!("Deleted {n}."))
-                        .map_err(|e| e.to_string()),
-                );
-                self.auto.rules.retain(|r| r.1 != n);
-                self.save_auto();
-                self.list = profiles::list();
-            }
-            if self.applying || self.saving.is_some() {
-                ui.label(RichText::new("Working…").color(MUTED));
-            }
-            match &self.status {
-                Some(Ok(t)) => theme::note(ui, true, t),
-                Some(Err(e)) => theme::note(ui, false, e),
-                None => {}
-            }
-        });
-
-        ui.add_space(22.0);
-        ui.label(RichText::new("Per program").font(theme::semibold(18.0)));
-        ui.add_space(8.0);
-        theme::panel(ui, |ui| {
-            let hypr = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
-            super::settings::row(
-                ui,
-                "Switch by program",
-                if hypr {
-                    "After a program has been in front for 2 s."
-                } else {
-                    "Needs Hyprland."
-                },
-                |ui| {
-                    let before = self.auto.enabled;
-                    theme::segmented(
-                        ui,
-                        "",
-                        &mut self.auto.enabled,
-                        &[(false, "Off"), (true, "On")],
-                    );
-                    if before != self.auto.enabled {
-                        self.save_auto();
+                    if theme::quiet(ui, "Export", true).clicked() {
+                        export = Some(p.clone());
                     }
-                },
-            );
-            if !self.auto.rules.is_empty() || !self.list.is_empty() {
-                ui.add_space(10.0);
-            }
-            let mut remove = None;
-            for (i, (c, p)) in self.auto.rules.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(c).monospace().size(13.0));
-                    ui.label(RichText::new(p).color(theme::TEXT));
-                    if theme::link(ui, "Remove").clicked() {
-                        remove = Some(i);
+                    if theme::quiet(ui, "Rename", true).clicked() {
+                        start_rename = Some(Some((p.name.clone(), p.name.clone())));
                     }
-                });
-            }
-            if let Some(i) = remove {
-                self.auto.rules.remove(i);
-                self.save_auto();
-            }
-            if !self.list.is_empty() {
-                self.rule_profile = self.rule_profile.min(self.list.len() - 1);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.class)
-                            .hint_text("Window class")
-                            .desired_width(160.0),
-                    );
-                    egui::ComboBox::from_id_salt("rule-profile")
-                        .selected_text(&self.list[self.rule_profile].name)
-                        .show_ui(ui, |ui| {
-                            for (i, p) in self.list.iter().enumerate() {
-                                ui.selectable_value(&mut self.rule_profile, i, &p.name);
-                            }
-                        });
-                    let class = self.class.trim().to_owned();
-                    if theme::secondary(ui, "Add", !class.is_empty()).clicked() {
-                        let name = self.list[self.rule_profile].name.clone();
-                        self.auto
-                            .rules
-                            .retain(|r| !r.0.eq_ignore_ascii_case(&class));
-                        self.auto.rules.push((class, name));
-                        self.class.clear();
-                        self.save_auto();
+                    if theme::quiet(ui, "Apply", free).clicked() {
+                        apply = Some(p.clone());
                     }
-                });
-            }
-        });
-
-        if autostart::supported() {
-            ui.add_space(22.0);
-            theme::panel(ui, |ui| {
-                super::settings::row(ui, "Start at login", "Starts minimised.", |ui| {
-                    let before = self.autostart;
-                    theme::segmented(ui, "", &mut self.autostart, &[(false, "Off"), (true, "On")]);
-                    if before != self.autostart {
-                        if let Err(e) = autostart::set(self.autostart) {
-                            self.autostart = before;
-                            self.status = Some(Err(e));
-                        }
-                    }
+                    rest_of_row(ui, &p.name);
                 });
             });
         }
+        if let Some(r) = start_rename {
+            self.rename = r;
+        }
+        if let Some((old, new)) = finish_rename {
+            self.status = Some(
+                profiles::rename_in(&profiles::dir(), &old, &new)
+                    .map(|_| format!("Renamed to {new}."))
+                    .inspect(|_| {
+                        self.rename = None;
+                        for r in &mut self.auto.rules {
+                            if r.1 == old {
+                                r.1 = new.clone();
+                            }
+                        }
+                        self.save_auto();
+                    }),
+            );
+            self.list = profiles::list();
+        }
+        if let Some(p) = apply {
+            self.applying = true;
+            self.status = None;
+            send(Cmd::ApplyProfile(Box::new(p)));
+        }
+        if let Some(p) = export {
+            self.status = self.export(&p);
+        }
+        if let Some(n) = delete {
+            self.status = Some(
+                profiles::delete_in(&profiles::dir(), &n)
+                    .map(|_| format!("Deleted {n}."))
+                    .map_err(|e| e.to_string()),
+            );
+            self.auto.rules.retain(|r| r.1 != n);
+            self.save_auto();
+            self.list = profiles::list();
+        }
+        if self.saving.is_some() {
+            theme::note(ui, true, "Reading the keyboard");
+        } else if self.applying {
+            theme::note(ui, true, "Applying");
+        }
+        match &self.status {
+            Some(Ok(t)) => theme::note(ui, true, t),
+            Some(Err(e)) => theme::note(ui, false, e),
+            None => {}
+        }
+    }
+
+    /// Which profile goes with which program.
+    fn programs_ui(&mut self, ui: &mut Ui) {
+        theme::heading(ui, "Profile per program");
+        let before = self.auto.enabled;
+        theme::check(ui, &mut self.auto.enabled, "Switch automatically");
+        if before != self.auto.enabled {
+            self.save_auto();
+        }
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            theme::small(ui, "Needs Hyprland.");
+        }
+        if !self.list.is_empty() {
+            self.rule_profile = self.rule_profile.min(self.list.len() - 1);
+            ui.horizontal(|ui| {
+                ui.add(
+                    theme::field(&mut self.class)
+                        .hint_text("Window class")
+                        .desired_width(200.0),
+                );
+                egui::ComboBox::from_id_salt("rule-profile")
+                    .selected_text(&self.list[self.rule_profile].name)
+                    .width(140.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for (i, p) in self.list.iter().enumerate() {
+                            ui.selectable_value(&mut self.rule_profile, i, &p.name);
+                        }
+                    });
+                let class = self.class.trim().to_owned();
+                if theme::secondary(ui, "Add", !class.is_empty()).clicked() {
+                    let name = self.list[self.rule_profile].name.clone();
+                    self.auto
+                        .rules
+                        .retain(|r| !r.0.eq_ignore_ascii_case(&class));
+                    self.auto.rules.push((class, name));
+                    self.class.clear();
+                    self.save_auto();
+                }
+            });
+        }
+        let mut remove = None;
+        for (i, (c, p)) in self.auto.rules.iter().enumerate() {
+            item_row(ui, |ui| {
+                theme::at_right(ui, |ui| {
+                    if theme::quiet(ui, "Remove", true).clicked() {
+                        remove = Some(i);
+                    }
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), theme::ROW_H),
+                        egui::Sense::hover(),
+                    );
+                    let (l, r) = rect.split_left_right_at_fraction(0.5);
+                    let font = egui::FontId::proportional(14.0);
+                    theme::text_in(ui.painter(), l.shrink(1.0), c, font.clone(), theme::TEXT);
+                    theme::text_in(ui.painter(), r.shrink(1.0), p, font, theme::TEXT_2);
+                });
+            });
+        }
+        if let Some(i) = remove {
+            self.auto.rules.remove(i);
+            self.save_auto();
+        }
+    }
+
+    /// The "Start at login" row of the App settings.
+    pub fn login_row(&mut self, ui: &mut Ui) {
+        if !autostart::supported() {
+            return;
+        }
+        theme::row(ui, "Login", |ui| {
+            let before = self.autostart;
+            theme::check(ui, &mut self.autostart, "Start minimised at login");
+            if before != self.autostart {
+                if let Err(e) = autostart::set(self.autostart) {
+                    self.autostart = before;
+                    self.status = Some(Err(e));
+                }
+            }
+        });
     }
 
     fn save_auto(&mut self) {
@@ -292,4 +294,31 @@ impl ProfilesPanel {
                 .map_err(|e| e.to_string()),
         )
     }
+}
+
+/// A list row with a rule under it.
+pub(crate) fn item_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let r = ui.horizontal(|ui| {
+        ui.set_min_height(theme::CTL_H);
+        add(ui);
+    });
+    let rect = r.response.rect;
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() + 3.5,
+        egui::Stroke::new(1.0_f32, theme::LINE),
+    );
+}
+
+/// The row's name in the room its buttons leave.
+pub(crate) fn rest_of_row(ui: &mut Ui, text: &str) {
+    let size = egui::vec2(ui.available_width(), theme::ROW_H);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    theme::text_in(
+        ui.painter(),
+        rect,
+        text,
+        egui::FontId::proportional(14.0),
+        theme::TEXT,
+    );
 }

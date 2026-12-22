@@ -1,9 +1,17 @@
-//! Colours, fonts and small widgets shared by every view. Same palette and
-//! type as the web app (warm paper background, IBM Plex, rust accent).
+//! Colours, fonts and the widgets shared by every view.
+//!
+//! Rules the views follow:
+//! - Type: 14 body, 13.5 medium for controls, 14 semibold for section titles,
+//!   12.5 for secondary text. Nothing larger except the dialog title (16).
+//! - Every control is `CTL_H` high; rows are 8 apart, sections 16 and a rule.
+//! - Corners are `RADIUS`. No shadows, no filled boxes around groups.
+//! - Form labels sit in a `LABEL_W` column on the left.
+//! - Teal fill only on the primary button, ticks and sliders; a chosen item
+//!   gets `SELECT`. One primary button per view, at the right of the toolbar.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Response, RichText,
-    Sense, Stroke, TextStyle, Ui, Vec2,
+    self, pos2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect,
+    Response, RichText, Sense, Stroke, StrokeKind, TextStyle, Ui, Vec2,
 };
 use std::sync::Arc;
 
@@ -15,13 +23,25 @@ pub const TEXT: Color32 = Color32::from_rgb(0x17, 0x33, 0x2d);
 pub const TEXT_2: Color32 = Color32::from_rgb(0x34, 0x52, 0x4b);
 pub const MUTED: Color32 = Color32::from_rgb(0x5f, 0x7b, 0x74);
 pub const FAINT: Color32 = Color32::from_rgb(0x98, 0xae, 0xa8);
-/// The header's teal, used for the main button and the chosen item.
+/// The header's teal, used for the main button.
 pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0x8b, 0x77);
-/// Quiet fill for inactive tiles and the track behind a switch.
+/// The accent under the pointer, and pressed.
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x00, 0x76, 0x65);
+const ACCENT_DOWN: Color32 = Color32::from_rgb(0x00, 0x62, 0x54);
+/// Fill of the chosen item in a list, table or segmented control.
+pub const SELECT: Color32 = Color32::from_rgb(0xc3, 0xe0, 0xd8);
+/// A button held down.
 pub const TRACK: Color32 = Color32::from_rgb(0xdb, 0xe7, 0xe3);
-pub const TILE: Color32 = Color32::from_rgb(0xf1, 0xf6, 0xf4);
 pub const HOVER: Color32 = Color32::from_rgb(0xe3, 0xed, 0xea);
 pub const DANGER: Color32 = Color32::from_rgb(0xb4, 0x23, 0x18);
+
+/// Height of every button, field and drop-down.
+pub const CTL_H: f32 = 28.0;
+/// Height of a list or table row.
+pub const ROW_H: f32 = 26.0;
+/// Width of the label column in a form.
+pub const LABEL_W: f32 = 112.0;
+pub const RADIUS: CornerRadius = CornerRadius::same(3);
 
 pub const SEMIBOLD: &str = "semibold";
 pub const MEDIUM: &str = "medium";
@@ -84,206 +104,428 @@ pub fn install(ctx: &egui::Context) {
     ctx.style_mut(|s| {
         s.text_styles = [
             (TextStyle::Small, FontId::proportional(12.5)),
-            (TextStyle::Body, FontId::proportional(15.0)),
+            (TextStyle::Body, FontId::proportional(14.0)),
             (
                 TextStyle::Button,
-                FontId::new(14.5, FontFamily::Name(MEDIUM.into())),
+                FontId::new(13.5, FontFamily::Name(MEDIUM.into())),
             ),
-            (TextStyle::Heading, semibold(26.0)),
-            (TextStyle::Monospace, FontId::monospace(13.5)),
+            (TextStyle::Heading, semibold(16.0)),
+            (TextStyle::Monospace, FontId::monospace(12.5)),
         ]
         .into();
         s.spacing.scroll.floating = false;
-        s.spacing.item_spacing = Vec2::new(10.0, 8.0);
-        s.spacing.button_padding = Vec2::new(14.0, 7.0);
-        s.spacing.interact_size.y = 32.0;
+        s.spacing.scroll.foreground_color = false;
+        s.spacing.scroll.bar_width = 8.0;
+        s.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        s.spacing.button_padding = Vec2::new(10.0, 5.0);
+        s.spacing.interact_size.y = CTL_H;
+        s.spacing.menu_margin = egui::Margin::same(4);
+        s.spacing.combo_width = 80.0;
         s.spacing.slider_width = 220.0;
         s.interaction.selectable_labels = false;
-        // Hover text comes up almost at once.
-        s.interaction.tooltip_delay = 0.05;
-        s.interaction.show_tooltips_only_when_still = false;
+        s.interaction.tooltip_delay = 0.3;
 
         let v = &mut s.visuals;
         *v = egui::Visuals::light();
         v.panel_fill = BG;
         v.window_fill = SURFACE;
         v.extreme_bg_color = SURFACE;
-        v.faint_bg_color = TILE;
+        v.faint_bg_color = BG;
         v.hyperlink_color = ACCENT;
-        v.selection.bg_fill = Color32::from_rgb(0xbf, 0xe3, 0xdb);
-        v.selection.stroke = Stroke::new(1.5_f32, ACCENT);
+        v.selection.bg_fill = SELECT;
+        v.selection.stroke = Stroke::new(1.0_f32, TEXT);
         v.slider_trailing_fill = true;
         v.handle_shape = egui::style::HandleShape::Circle;
-        v.window_stroke = Stroke::new(1.0_f32, LINE);
-        v.window_corner_radius = CornerRadius::same(8);
-        v.window_shadow = egui::Shadow {
-            offset: [0, 8],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_black_alpha(40),
-        };
-        v.popup_shadow = v.window_shadow;
+        v.window_stroke = Stroke::new(1.0_f32, LINE_STRONG);
+        v.window_corner_radius = RADIUS;
+        v.menu_corner_radius = RADIUS;
+        v.window_shadow = egui::Shadow::NONE;
+        v.popup_shadow = egui::Shadow::NONE;
         for (w, fill, stroke) in [
             (&mut v.widgets.noninteractive, BG, LINE),
             (&mut v.widgets.inactive, SURFACE, LINE_STRONG),
             (&mut v.widgets.hovered, HOVER, MUTED),
-            (
-                &mut v.widgets.active,
-                Color32::from_rgb(0xd3, 0xe3, 0xde),
-                TEXT,
-            ),
+            (&mut v.widgets.active, TRACK, MUTED),
             (&mut v.widgets.open, TRACK, MUTED),
         ] {
             w.bg_fill = fill;
             w.weak_bg_fill = fill;
             w.bg_stroke = Stroke::new(1.0_f32, stroke);
             w.fg_stroke = Stroke::new(1.0_f32, TEXT);
-            w.corner_radius = CornerRadius::same(6);
+            w.corner_radius = RADIUS;
             w.expansion = 0.0;
         }
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     });
 }
 
-/// Dark filled button: the one main action in a place.
-pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    let (fill, color) = if enabled {
-        (ACCENT, Color32::WHITE)
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Default,
+    Primary,
+    Quiet,
+    Danger,
+}
+
+fn button(ui: &mut Ui, text: &str, enabled: bool, kind: Kind) -> Response {
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), medium(13.5), Color32::PLACEHOLDER);
+    let pad = if kind == Kind::Quiet { 8.0 } else { 12.0 };
+    let sense = if enabled {
+        Sense::click()
     } else {
-        (LINE, FAINT)
+        Sense::hover()
     };
-    // The shadow goes under the button, so reserve its place first.
-    let slot = ui.painter().add(egui::Shape::Noop);
-    let r = ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(text).color(color))
-            .fill(fill)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(0.0, 32.0)),
+    let size = Vec2::new((g.size().x + pad * 2.0).ceil(), CTL_H);
+    let (rect, r) = ui.allocate_exact_size(size, sense);
+    let live = enabled && ui.is_enabled();
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, live, text));
+    let (hover, down) = (live && r.hovered(), live && r.is_pointer_button_down_on());
+    // Inside a disabled group the painter fades everything already.
+    let (fill, edge, color) = match (kind, enabled) {
+        (Kind::Primary, true) => {
+            let f = if down {
+                ACCENT_DOWN
+            } else if hover {
+                ACCENT_HOVER
+            } else {
+                ACCENT
+            };
+            (f, f, Color32::WHITE)
+        }
+        (Kind::Quiet, false) => (Color32::TRANSPARENT, Color32::TRANSPARENT, FAINT),
+        (_, false) => (BG, LINE, FAINT),
+        (_, true) => {
+            let rest = if kind == Kind::Quiet {
+                Color32::TRANSPARENT
+            } else {
+                SURFACE
+            };
+            let f = if down {
+                TRACK
+            } else if hover {
+                HOVER
+            } else {
+                rest
+            };
+            let edge = if kind == Kind::Quiet { f } else { LINE_STRONG };
+            (f, edge, if kind == Kind::Danger { DANGER } else { TEXT })
+        }
+    };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        RADIUS,
+        fill,
+        Stroke::new(1.0_f32, edge),
+        StrokeKind::Inside,
     );
-    if enabled {
-        let shadow = egui::Shadow {
-            offset: [0, 3],
-            blur: 8,
-            spread: 0,
-            color: Color32::from_rgba_unmultiplied(0x00, 0x8b, 0x77, 60),
-        };
-        ui.painter()
-            .set(slot, shadow.as_shape(r.rect, CornerRadius::same(6)));
+    if r.has_focus() {
+        focus_ring(p, rect);
     }
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+    p.galley(rect.center() - g.size() / 2.0, g, color);
+    r
 }
 
-/// Bordered button on a light fill.
+fn focus_ring(p: &egui::Painter, rect: Rect) {
+    p.rect_stroke(
+        rect.expand(1.0),
+        RADIUS,
+        Stroke::new(1.0_f32, ACCENT_DOWN),
+        StrokeKind::Outside,
+    );
+}
+
+/// Teal button: the one main action of a view or dialog.
+pub fn primary(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    button(ui, text, enabled, Kind::Primary)
+}
+
+/// The default button.
 pub fn secondary(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(text).color(if enabled { TEXT } else { FAINT }))
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, LINE_STRONG))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(0.0, 32.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    button(ui, text, enabled, Kind::Default)
 }
 
-/// A quiet button: no border until hovered.
-pub fn link(ui: &mut Ui, text: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(
-        text.to_owned(),
-        FontId::new(14.5, FontFamily::Name(MEDIUM.into())),
-        TEXT_2,
-    );
-    let size = galley.size() + Vec2::new(20.0, 0.0);
-    let (rect, r) = ui.allocate_exact_size(Vec2::new(size.x, 32.0), Sense::click());
-    if r.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), HOVER);
+/// Text only, for actions inside a row.
+pub fn quiet(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    button(ui, text, enabled, Kind::Quiet)
+}
+
+/// Throws something away.
+pub fn danger(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    button(ui, text, enabled, Kind::Danger)
+}
+
+/// A square tick box with its label.
+pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
+    const BOX: f32 = 15.0;
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(14.0), TEXT);
+    let gap = if text.is_empty() { 0.0 } else { 7.0 };
+    let size = Vec2::new(BOX + gap + g.size().x, CTL_H);
+    let (rect, mut r) = ui.allocate_exact_size(size, Sense::click());
+    if r.clicked() {
+        *on = !*on;
+        r.mark_changed();
     }
-    let pos = rect.center() - galley.size() / 2.0;
-    ui.painter().galley(pos, galley, TEXT_2);
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, text)
+    });
+    let p = ui.painter();
+    let b = Rect::from_center_size(
+        pos2(rect.left() + BOX / 2.0, rect.center().y),
+        Vec2::splat(BOX),
+    );
+    let (fill, edge) = match (*on, r.hovered()) {
+        (true, false) => (ACCENT, ACCENT),
+        (true, true) => (ACCENT_HOVER, ACCENT_HOVER),
+        (false, false) => (SURFACE, MUTED),
+        (false, true) => (HOVER, MUTED),
+    };
+    p.rect(
+        b,
+        CornerRadius::same(2),
+        fill,
+        Stroke::new(1.0_f32, edge),
+        StrokeKind::Inside,
+    );
+    if *on {
+        let c = b.center();
+        p.add(egui::Shape::line(
+            vec![
+                c + Vec2::new(-3.6, 0.2),
+                c + Vec2::new(-1.0, 2.9),
+                c + Vec2::new(3.8, -2.9),
+            ],
+            Stroke::new(1.8_f32, Color32::WHITE),
+        ));
+    }
+    if r.has_focus() {
+        focus_ring(p, b);
+    }
+    p.galley(
+        pos2(b.right() + gap, rect.center().y - g.size().y / 2.0),
+        g,
+        TEXT,
+    );
+    r
 }
 
-/// A row of joined boxes, the chosen one filled ("Layer: [Base|Fn]").
-pub fn segmented<T: PartialEq + Copy>(
-    ui: &mut Ui,
-    label: &str,
-    value: &mut T,
-    options: &[(T, &str)],
-) -> bool {
+/// One bordered strip cut into cells, the chosen one tinted.
+pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    let galleys: Vec<_> = options
+        .iter()
+        .map(|(_, t)| {
+            ui.painter()
+                .layout_no_wrap((*t).to_owned(), medium(13.5), Color32::PLACEHOLDER)
+        })
+        .collect();
+    // Tighter cells where there is little room.
+    let text: f32 = galleys.iter().map(|g| g.size().x.max(8.0)).sum();
+    let pad = ((ui.available_width() - text) / (2.0 * options.len() as f32)).clamp(5.0, 11.0);
+    let widths: Vec<f32> = galleys
+        .iter()
+        .map(|g| (g.size().x.max(8.0) + pad * 2.0).ceil())
+        .collect();
+    let base = ui.next_auto_id();
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(widths.iter().sum(), CTL_H), Sense::hover());
+    let p = ui.painter().clone();
+    p.rect_filled(outer, RADIUS, SURFACE);
     let mut changed = false;
-    ui.horizontal(|ui| {
-        if !label.is_empty() {
-            ui.label(RichText::new(label).color(MUTED));
-            ui.add_space(2.0);
+    let mut x = outer.left();
+    let last = options.len().saturating_sub(1);
+    for (i, ((v, name), g)) in options.iter().zip(galleys).enumerate() {
+        let rect = Rect::from_min_size(pos2(x, outer.top()), Vec2::new(widths[i], CTL_H));
+        x += widths[i];
+        let r = ui.interact(rect, base.with(i), Sense::click());
+        let on = *value == *v;
+        r.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), on, *name)
+        });
+        let side = |edge: bool| if edge { RADIUS.nw } else { 0 };
+        let cr = CornerRadius {
+            nw: side(i == 0),
+            sw: side(i == 0),
+            ne: side(i == last),
+            se: side(i == last),
+        };
+        if on {
+            p.rect_filled(rect, cr, SELECT);
+        } else if r.hovered() {
+            p.rect_filled(rect, cr, HOVER);
         }
-        let font = FontId::new(14.0, FontFamily::Name(MEDIUM.into()));
-        let galleys: Vec<_> = options
-            .iter()
-            .map(|(_, t)| {
-                ui.painter()
-                    .layout_no_wrap((*t).to_owned(), font.clone(), Color32::PLACEHOLDER)
-            })
-            .collect();
-        let h = 30.0;
-        let pad = 4.0;
-        let widths: Vec<f32> = galleys
-            .iter()
-            .map(|g| (g.size().x + 24.0).max(44.0))
-            .collect();
-        let total: f32 = widths.iter().sum();
-        let base_id = ui.next_auto_id();
-        let (outer, _) =
-            ui.allocate_exact_size(Vec2::new(total + pad * 2.0, h + pad * 2.0), Sense::hover());
-        ui.painter()
-            .rect_filled(outer, CornerRadius::same(8), TRACK);
-        let mut x = outer.left() + pad;
-        for (i, ((v, _), g)) in options.iter().zip(galleys).enumerate() {
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(x, outer.top() + pad),
-                Vec2::new(widths[i], h),
+        if i > 0 {
+            p.vline(
+                rect.left(),
+                rect.y_range(),
+                Stroke::new(1.0_f32, LINE_STRONG),
             );
-            x += widths[i];
-            let r = ui
-                .interact(rect, base_id.with(i), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let on = *value == *v;
-            let p = ui.painter();
-            let cr = CornerRadius::same(6);
-            if on {
-                p.rect(
-                    rect,
-                    cr,
-                    SURFACE,
-                    Stroke::new(1.0_f32, LINE),
-                    egui::StrokeKind::Inside,
-                );
-            } else if r.hovered() {
-                p.rect_filled(rect, cr, HOVER);
-            }
-            let color = if on { ACCENT } else { TEXT_2 };
-            p.galley(rect.center() - g.size() / 2.0, g, color);
-            if r.clicked() && !on {
-                *value = *v;
-                changed = true;
-            }
         }
-    });
+        p.galley(
+            rect.center() - g.size() / 2.0,
+            g,
+            if on { TEXT } else { TEXT_2 },
+        );
+        if r.has_focus() {
+            focus_ring(&p, rect.shrink(2.0));
+        }
+        if r.clicked() && !on {
+            *value = *v;
+            changed = true;
+        }
+    }
+    p.rect_stroke(
+        outer,
+        RADIUS,
+        Stroke::new(1.0_f32, LINE_STRONG),
+        StrokeKind::Inside,
+    );
     changed
 }
 
-/// Page title with a one-line explanation, actions on the right.
-pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str, actions: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title).font(semibold(24.0)));
-            if !subtitle.is_empty() {
-                ui.label(RichText::new(subtitle).color(MUTED));
-            }
+/// A list box: `cols` columns filled top to bottom. Returns the clicked item.
+pub fn list_box(
+    ui: &mut Ui,
+    id: &str,
+    items: &[&str],
+    selected: Option<usize>,
+    cols: usize,
+) -> Option<usize> {
+    let rows = items.len().div_ceil(cols).max(1);
+    let size = Vec2::new(ui.available_width(), rows as f32 * ROW_H + 2.0);
+    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter().clone();
+    p.rect(
+        outer,
+        RADIUS,
+        SURFACE,
+        Stroke::new(1.0_f32, LINE_STRONG),
+        StrokeKind::Inside,
+    );
+    let inner = outer.shrink(1.0);
+    let w = inner.width() / cols as f32;
+    let mut hit = None;
+    for (i, name) in items.iter().enumerate() {
+        let rect = Rect::from_min_size(
+            inner.min + Vec2::new((i / rows) as f32 * w, (i % rows) as f32 * ROW_H),
+            Vec2::new(w, ROW_H),
+        );
+        let r = ui.interact(rect, ui.id().with((id, i)), Sense::click());
+        let on = selected == Some(i);
+        r.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, *name)
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
+        if on {
+            p.rect_filled(rect, 0.0, SELECT);
+        } else if r.hovered() {
+            p.rect_filled(rect, 0.0, HOVER);
+        }
+        text_in(
+            &p,
+            rect.shrink2(Vec2::new(8.0, 0.0)),
+            name,
+            FontId::proportional(14.0),
+            TEXT,
+        );
+        if r.clicked() {
+            hit = Some(i);
+        }
+    }
+    for c in 1..cols {
+        p.vline(
+            inner.left() + c as f32 * w,
+            inner.y_range(),
+            Stroke::new(1.0_f32, LINE),
+        );
+    }
+    hit
+}
+
+/// One line of text at the left of `rect`, cut short when it doesn't fit.
+pub fn text_in(p: &egui::Painter, rect: Rect, text: &str, font: FontId, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let g = p.layout_job(job);
+    p.galley(
+        pos2(rect.left(), rect.center().y - g.size().y / 2.0),
+        g,
+        color,
+    );
+}
+
+/// A read-only table: header, then ruled rows. `cols` are (title, share of
+/// the width, monospaced).
+pub fn table(ui: &mut Ui, cols: &[(&str, f32, bool)], rows: &[Vec<String>]) {
+    let total: f32 = cols.iter().map(|c| c.1).sum();
+    let w = ui.available_width();
+    let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+    let line = |ui: &mut Ui, cells: &dyn Fn(usize) -> (String, FontId, Color32), edge: Color32| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+        let mut x = rect.left();
+        for (i, c) in cols.iter().enumerate() {
+            let cw = w * c.1 / total;
+            let cell = Rect::from_min_size(pos2(x, rect.top()), Vec2::new(cw - 8.0, 24.0));
+            let (t, f, col) = cells(i);
+            text_in(ui.painter(), cell, &t, f, col);
+            x += cw;
+        }
+        ui.painter()
+            .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, edge));
+    };
+    line(
+        ui,
+        &|i| (cols[i].0.to_owned(), medium(12.5), MUTED),
+        LINE_STRONG,
+    );
+    for r in rows {
+        line(
+            ui,
+            &|i| {
+                let f = if cols[i].2 {
+                    FontId::monospace(12.5)
+                } else {
+                    FontId::proportional(13.5)
+                };
+                (r.get(i).cloned().unwrap_or_default(), f, TEXT)
+            },
+            LINE,
+        );
+    }
+    ui.spacing_mut().item_spacing.y = gap;
+}
+
+/// A button that opens a menu; `add` holds the items.
+pub fn menu(ui: &mut Ui, text: &str, enabled: bool, add: impl FnOnce(&mut Ui)) {
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.spacing_mut().button_padding.x = 12.0;
+        // Room for the triangle after the text.
+        let r = ui
+            .menu_button(format!("{text}\u{a0}\u{a0}\u{a0}\u{a0}"), |ui| {
+                ui.set_min_width(140.0);
+                add(ui);
+            })
+            .response;
+        let c = pos2(r.rect.right() - 14.0, r.rect.center().y);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                c + Vec2::new(-4.5, -2.5),
+                c + Vec2::new(4.5, -2.5),
+                c + Vec2::new(0.0, 3.0),
+            ],
+            if enabled { TEXT } else { FAINT },
+            Stroke::NONE,
+        ));
     });
+}
+
+/// A text field as high as the buttons.
+pub fn field(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text)
+        .margin(egui::Margin::symmetric(7, 5))
+        .min_size(Vec2::new(0.0, CTL_H))
+        .vertical_align(egui::Align::Center)
 }
 
 /// A thin rule across the available width.
@@ -291,6 +533,43 @@ pub fn rule(ui: &mut Ui) {
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, LINE);
+}
+
+/// The break between two sections: space, rule, space.
+pub fn divider(ui: &mut Ui) {
+    ui.add_space(10.0);
+    rule(ui);
+    ui.add_space(10.0);
+}
+
+/// Title of a section.
+pub fn heading(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).font(semibold(14.0)).color(TEXT));
+    ui.add_space(2.0);
+}
+
+/// Section title followed by a count or state in grey.
+pub fn heading_with(ui: &mut Ui, text: &str, state: &str) {
+    ui.scope(|ui| {
+        // As high as a plain heading.
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(text).font(semibold(14.0)).color(TEXT));
+            ui.label(RichText::new(state).color(MUTED));
+        });
+    });
+    ui.add_space(2.0);
+}
+
+/// Secondary text.
+pub fn small(ui: &mut Ui, text: &str) -> Response {
+    ui.label(RichText::new(text).color(MUTED).size(12.5))
+}
+
+/// Secondary text that belongs to the control above it.
+pub fn hint(ui: &mut Ui, text: &str) {
+    ui.add_space(-4.0);
+    small(ui, text);
 }
 
 /// Text in red or normal, for the result of an action.
@@ -305,77 +584,101 @@ pub fn note(ui: &mut Ui, ok: bool, text: &str) {
     ui.label(RichText::new(text).color(if ok { TEXT_2 } else { DANGER }));
 }
 
-fn soft_shadow() -> egui::Shadow {
-    egui::Shadow {
-        offset: [0, 3],
-        blur: 12,
-        spread: 0,
-        color: Color32::from_rgba_unmultiplied(0x17, 0x33, 0x2d, 12),
-    }
+/// A form label in its fixed column.
+pub fn label_cell(ui: &mut Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL_W, CTL_H), Sense::hover());
+    text_in(ui.painter(), rect, text, FontId::proportional(14.0), TEXT_2);
 }
 
-/// A full-width bordered panel holding a group of controls.
-pub fn panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(CornerRadius::same(8))
-        .shadow(soft_shadow())
-        .inner_margin(egui::Margin::symmetric(22, 18))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+/// A form row: label on the left, controls after it. More than one line of
+/// controls stacks under the first.
+pub fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.horizontal_top(|ui| {
+        label_cell(ui, label);
+        ui.vertical(add).inner
+    })
+    .inner
+}
+
+/// Columns side by side, the last one taking what is left. Stacked with
+/// rules between them when they don't fit.
+pub fn columns(ui: &mut Ui, widths: &[f32], gap: f32, mut add: impl FnMut(&mut Ui, usize)) {
+    let need = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
+    let room = ui.available_width();
+    if room + 0.5 < need {
+        for i in 0..widths.len() {
+            if i > 0 {
+                divider(ui);
+            }
+            ui.push_id(i, |ui| add(ui, i));
+        }
+        return;
+    }
+    let spacing = ui.spacing().item_spacing;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (i, w) in widths.iter().enumerate() {
+            if i > 0 {
+                ui.add_space(gap);
+            }
+            let last = i + 1 == widths.len();
+            let w = if last { w + room - need } else { *w };
+            ui.allocate_ui_with_layout(
+                Vec2::new(w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(w);
+                    ui.spacing_mut().item_spacing = spacing;
+                    ui.push_id(i, |ui| add(ui, i));
+                },
+            );
+        }
+    });
+}
+
+/// A dialog in the middle of the window: title, contents.
+pub fn dialog<R>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let width = width.min(ctx.content_rect().width() - 80.0);
+    egui::Modal::new(egui::Id::new(id))
+        .backdrop_color(Color32::from_black_alpha(70))
+        .frame(
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0_f32, MUTED))
+                .corner_radius(RADIUS)
+                .inner_margin(egui::Margin::same(20)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(RichText::new(title).font(semibold(16.0)));
+            ui.add_space(4.0);
             add(ui)
         })
         .inner
 }
 
-/// Small heading inside a panel.
-pub fn heading(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).font(semibold(15.5)).color(TEXT));
+/// The buttons at the bottom right of a dialog, main action first.
+pub fn dialog_buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(12.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), CTL_H),
+        egui::Layout::right_to_left(egui::Align::Center),
+        add,
+    );
 }
 
-/// Selectable tile (effects list and similar): bordered, filled when chosen.
-pub fn tile(ui: &mut Ui, text: &str, selected: bool, width: f32) -> Response {
-    let (rect, r) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
-    let p = ui.painter();
-    let (fill, stroke, color) = if selected {
-        (ACCENT, ACCENT, Color32::WHITE)
-    } else if r.hovered() {
-        (HOVER, HOVER, TEXT)
-    } else {
-        (TILE, TILE, TEXT_2)
-    };
-    p.rect(
-        rect,
-        CornerRadius::same(6),
-        fill,
-        Stroke::new(1.0_f32, stroke),
-        egui::StrokeKind::Inside,
-    );
-    let g = p.layout_no_wrap(
-        text.to_owned(),
-        FontId::new(14.0, FontFamily::Name(MEDIUM.into())),
-        color,
-    );
-    p.galley(
-        egui::pos2(rect.left() + 12.0, rect.center().y - g.size().y / 2.0),
-        g,
-        color,
-    );
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+/// Buttons at the right end of the current line, main action first.
+pub fn at_right(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
 }
 
-/// A bordered box (used for dialogs and the key details).
-pub fn card_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .corner_radius(CornerRadius::same(8))
-        .shadow(soft_shadow())
-        .inner_margin(egui::Margin::same(18))
-}
-
-/// A labelled slider: thin track, round handle, the value written after it.
+/// A slider with its label in the form column and the value after it.
 pub fn slider(
     ui: &mut Ui,
     label: &str,
@@ -386,50 +689,32 @@ pub fn slider(
     let (lo, hi) = (*range.start(), *range.end());
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(92.0, 22.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_min_size(Vec2::new(92.0, 22.0));
-                ui.label(RichText::new(label).color(MUTED))
-            },
-        );
-        let (rect, r) = ui.allocate_exact_size(Vec2::new(220.0, 22.0), Sense::click_and_drag());
+        label_cell(ui, label);
+        let (rect, r) = ui.allocate_exact_size(Vec2::new(200.0, CTL_H), Sense::click_and_drag());
+        let (x0, x1) = (rect.left() + 4.0, rect.right() - 4.0);
         if let Some(p) = r.interact_pointer_pos() {
-            let t = ((p.x - rect.left() - 7.0) / (rect.width() - 14.0)).clamp(0.0, 1.0);
-            let v = lo + t * (hi - lo);
+            let v = lo + ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0) * (hi - lo);
             if v != *value {
                 *value = v;
                 changed = true;
             }
         }
         let t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
-        let x = rect.left() + 7.0 + t * (rect.width() - 14.0);
+        let x = x0 + t * (x1 - x0);
         let y = rect.center().y;
         let p = ui.painter();
-        p.line_segment(
-            [
-                egui::pos2(rect.left() + 7.0, y),
-                egui::pos2(rect.right() - 7.0, y),
-            ],
-            Stroke::new(3.0_f32, LINE_STRONG),
-        );
-        p.line_segment(
-            [egui::pos2(rect.left() + 7.0, y), egui::pos2(x, y)],
-            Stroke::new(3.0_f32, ACCENT),
-        );
-        p.circle(
-            egui::pos2(x, y),
-            7.0,
+        p.hline(x0..=x1, y, Stroke::new(2.0_f32, LINE_STRONG));
+        p.hline(x0..=x, y, Stroke::new(2.0_f32, ACCENT));
+        p.rect_filled(
+            Rect::from_center_size(pos2(x, y), Vec2::new(8.0, 16.0)),
+            CornerRadius::same(2),
             if r.hovered() || r.dragged() {
-                ACCENT
+                ACCENT_HOVER
             } else {
-                SURFACE
+                ACCENT
             },
-            Stroke::new(2.0_f32, ACCENT),
         );
         ui.label(RichText::new(text(*value)).color(TEXT_2));
-        r.on_hover_cursor(egui::CursorIcon::PointingHand);
     });
     changed
 }

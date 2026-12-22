@@ -110,7 +110,7 @@ impl Kind {
             Kind::Website => Some("Address"),
             Kind::File => Some("Path"),
             Kind::Text => Some("Text"),
-            Kind::MultiKey => Some("Keys, like ctrl+shift+t"),
+            Kind::MultiKey => Some("Keys"),
             _ => None,
         }
     }

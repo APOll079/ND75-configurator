@@ -13,12 +13,13 @@ mod weather;
 mod widgets;
 
 use crate::colour_picker::{self, colour_button, hex, PickerState};
+use crate::profiles_ui::{item_row, rest_of_row};
 use crate::theme::{self, LINE_STRONG, MUTED, TEXT, TEXT_2};
 use crate::worker::Cmd;
 use chrono::{DateTime, Local};
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, ColorImage, Context, CornerRadius, FontId, Layout,
-    Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    self, pos2, vec2, Align2, Color32, ColorImage, Context, FontId, Rect, RichText, Sense, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Ui,
 };
 pub use live::{fetch_remote, is_remote, job_frames, Frames, Live, Remote};
 use live::{ANIM_DELAY, ANIM_FRAMES};
@@ -40,14 +41,14 @@ use widgets::{Scroll, TextOpts, TextSize, WeatherPage, WeatherView};
 const PREVIEW_SCALE: f32 = 1.6;
 const PREVIEW_SUPERSAMPLE: u32 = 4;
 const BEZEL: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x19);
-const BEZEL_PAD: f32 = 12.0;
+const BEZEL_PAD: f32 = 8.0;
 
 /// Whole physical pixels per screen pixel, so each one covers a whole
 /// number of display pixels and stays sharp.
 /// Grey note under a long picture: what the upload costs.
 fn upload_cost(frames: usize) -> String {
     let mb = (frames * nd75_protocol::tft::FRAME_BYTES) as f32 / 1_000_000.0;
-    format!("{frames} frames, about {mb:.1} MB. Many frames upload slowly and wear the flash more.")
+    format!("{frames} frames, about {mb:.1} MB. Slow to send, and wears the flash.")
 }
 
 fn preview_zoom(ppp: f32) -> f32 {
@@ -347,8 +348,7 @@ impl Job {
 }
 
 /// Shown on the Screen tab over 2.4G.
-pub const WIRELESS_NOTE: &str =
-    "Pictures need the cable; they can't be sent over 2.4G. The clock still works: set it in Settings.";
+pub const WIRELESS_NOTE: &str = "Nothing here can be sent over 2.4G. Use the cable.";
 
 pub struct ScreenTab {
     /// Linked over 2.4G: pictures can't be sent, the clock can still be set.
@@ -933,123 +933,97 @@ impl ScreenTab {
     }
 
     fn presets_section(&mut self, ui: &mut Ui, ctx: &Context) {
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "Presets");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.preset_name)
-                        .hint_text("Name")
-                        .char_limit(24)
-                        .desired_width(ui.available_width() - 90.0),
-                );
-                let ok = !self.preset_name.trim().is_empty();
-                if theme::secondary(ui, "Save", ok).clicked() {
-                    let saved = self.saved();
-                    self.presets.put(&self.preset_name, saved);
-                    self.preset_name.clear();
-                }
-            });
-            let mut apply = None;
-            let mut delete = None;
-            for p in &self.presets.items {
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&p.name).color(TEXT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::link(ui, "Delete").clicked() {
-                            delete = Some(p.name.clone());
-                        }
-                        if theme::link(ui, "Apply").clicked() {
-                            apply = Some(p.saved.clone());
-                        }
-                    });
-                });
-            }
-            if let Some(name) = delete {
-                self.presets.remove(&name);
-            }
-            if let Some(saved) = apply {
-                self.apply_saved(ctx, &saved, false);
+        theme::heading(ui, "Presets");
+        ui.horizontal(|ui| {
+            ui.add(
+                theme::field(&mut self.preset_name)
+                    .hint_text("Name")
+                    .char_limit(24)
+                    .desired_width(160.0),
+            );
+            let ok = !self.preset_name.trim().is_empty();
+            if theme::secondary(ui, "Save", ok).clicked() {
+                let saved = self.saved();
+                self.presets.put(&self.preset_name, saved);
+                self.preset_name.clear();
             }
         });
-        ui.add_space(14.0);
+        let mut apply = None;
+        let mut delete = None;
+        for p in &self.presets.items {
+            item_row(ui, |ui| {
+                theme::at_right(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if theme::quiet(ui, "Delete", true).clicked() {
+                        delete = Some(p.name.clone());
+                    }
+                    if theme::quiet(ui, "Apply", true).clicked() {
+                        apply = Some(p.saved.clone());
+                    }
+                    rest_of_row(ui, &p.name);
+                });
+            });
+        }
+        if let Some(name) = delete {
+            self.presets.remove(&name);
+        }
+        if let Some(saved) = apply {
+            self.apply_saved(ctx, &saved, false);
+        }
     }
 
     fn history_section(&mut self, ui: &mut Ui, ctx: &Context) {
         if self.history.items.is_empty() {
             return;
         }
-        ui.add_space(14.0);
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "History");
-            ui.add_space(4.0);
-            let mut remove = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
-                for item in &self.history.items {
-                    if !self.thumbs.contains_key(&item.id) {
-                        if let Ok(img) = image::open(self.history.thumb_file(item.id)) {
-                            let img = img.to_rgba8();
-                            let size = [img.width() as usize, img.height() as usize];
-                            let ci = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                            let t = ctx.load_texture(
-                                format!("history-{}", item.id),
-                                ci,
-                                TextureOptions::LINEAR,
-                            );
-                            self.thumbs.insert(item.id, t);
-                        }
-                    }
-                    ui.vertical(|ui| {
-                        ui.set_width(96.0);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let (rect, _) = ui.allocate_exact_size(vec2(96.0, 170.0), Sense::hover());
-                        let img = Rect::from_min_size(rect.min, vec2(96.0, 170.0));
-                        ui.painter()
-                            .rect_filled(img, CornerRadius::same(3), Color32::BLACK);
-                        if let Some(t) = self.thumbs.get(&item.id) {
-                            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                            ui.painter().image(t.id(), img, uv, Color32::WHITE);
-                        }
-                        ui.painter().rect_stroke(
-                            img,
-                            CornerRadius::same(3),
-                            Stroke::new(1.0_f32, LINE_STRONG),
-                            StrokeKind::Inside,
-                        );
-                        let at = DateTime::from_timestamp(item.at, 0)
-                            .map(|t| t.with_timezone(&Local).format("%d %b %H:%M").to_string())
-                            .unwrap_or_default();
-                        let title: String = item.title.chars().take(14).collect();
-                        ui.label(RichText::new(title).color(TEXT).size(12.5));
-                        ui.label(RichText::new(at).color(MUTED).size(12.0));
-                        let text = |t: &str| {
-                            egui::Label::new(RichText::new(t).color(TEXT_2)).sense(Sense::click())
-                        };
-                        ui.add_space(4.0);
-                        let again = ui.add(text("Send again"));
-                        let gone = ui.add(text("Remove"));
-                        if again
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.resend = Some(item.id);
-                        }
-                        if gone
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            remove = Some(item.id);
-                        }
-                    });
+        theme::divider(ui);
+        theme::heading(ui, "History");
+        let mut remove = None;
+        for item in &self.history.items {
+            if !self.thumbs.contains_key(&item.id) {
+                if let Ok(img) = image::open(self.history.thumb_file(item.id)) {
+                    let img = img.to_rgba8();
+                    let size = [img.width() as usize, img.height() as usize];
+                    let ci = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                    let t = ctx.load_texture(
+                        format!("history-{}", item.id),
+                        ci,
+                        TextureOptions::LINEAR,
+                    );
+                    self.thumbs.insert(item.id, t);
                 }
-            });
-            if let Some(id) = remove {
-                self.history.remove(id);
-                self.thumbs.remove(&id);
             }
-        });
+            item_row(ui, |ui| {
+                let (img, _) = ui.allocate_exact_size(vec2(27.0, 48.0), Sense::hover());
+                ui.painter().rect_filled(img, 0.0, Color32::BLACK);
+                if let Some(t) = self.thumbs.get(&item.id) {
+                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    ui.painter().image(t.id(), img, uv, Color32::WHITE);
+                }
+                theme::at_right(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if theme::quiet(ui, "Remove", true).clicked() {
+                        remove = Some(item.id);
+                    }
+                    if theme::quiet(ui, "Send again", true).clicked() {
+                        self.resend = Some(item.id);
+                    }
+                    let at = DateTime::from_timestamp(item.at, 0)
+                        .map(|t| t.with_timezone(&Local).format("%d %b %H:%M").to_string())
+                        .unwrap_or_default();
+                    let size = vec2(ui.available_width(), 40.0);
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let (a, b) = rect.split_top_bottom_at_fraction(0.5);
+                    let p = ui.painter();
+                    theme::text_in(p, a, &item.title, FontId::proportional(14.0), TEXT);
+                    theme::text_in(p, b, &at, FontId::proportional(12.5), MUTED);
+                });
+            });
+        }
+        if let Some(id) = remove {
+            self.history.remove(id);
+            self.thumbs.remove(&id);
+        }
     }
 
     // ---- sending -------------------------------------------------------
@@ -1159,18 +1133,41 @@ impl ScreenTab {
 
     // ---- UI ------------------------------------------------------------
 
+    /// What to show, and sending it.
+    pub fn toolbar(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
+        let ctx = ui.ctx().clone();
+        ui.scope(|ui| {
+            // Leave room for the button.
+            ui.set_max_width(ui.available_width() - 160.0);
+            let mut mode = self.mode;
+            if theme::segmented(ui, &mut mode, &MODES.map(|m| (m, m.name()))) {
+                self.choose_mode(&ctx, mode);
+            }
+        });
+        let can = match self.mode {
+            Mode::Picture => self.picture.is_some(),
+            Mode::Draw | Mode::Text => true,
+            Mode::Weather => !self.location.trim().is_empty(),
+            Mode::Calendar => !self.x.calendar.trim().is_empty(),
+            Mode::Mail => !self.x.mail.trim().is_empty(),
+        };
+        theme::at_right(ui, |ui| {
+            if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
+                self.show_on_keyboard(&ctx, send);
+            }
+        });
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
         let ctx = ui.ctx().clone();
         self.handle_drops(&ctx);
         self.advance_animation(&ctx);
         self.update_preview(&ctx);
 
-        theme::page_header(ui, "Screen", "", |_| {});
         if self.wireless {
-            ui.add_space(6.0);
-            ui.label(RichText::new(WIRELESS_NOTE).color(MUTED));
+            theme::small(ui, WIRELESS_NOTE);
         }
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
         let top = ui.cursor().min.y;
         let left_x = ui.cursor().min.x;
@@ -1184,7 +1181,7 @@ impl ScreenTab {
         if let Some(id) = self.resend.take() {
             self.resend_item(&ctx, id, send);
         }
-        self.paint_preview(ui, left_x, top, &ctx, send);
+        self.paint_preview(ui, left_x, top, &ctx);
     }
 
     fn handle_drops(&mut self, ctx: &Context) {
@@ -1281,25 +1278,11 @@ impl ScreenTab {
 
     /// The keyboard's screen in a dark bezel with the Show on keyboard button
     /// under it. Both follow the page while the controls beside them scroll.
-    fn paint_preview(
-        &mut self,
-        ui: &mut Ui,
-        x: f32,
-        col_top: f32,
-        ctx: &Context,
-        send: &dyn Fn(Cmd),
-    ) {
+    fn paint_preview(&mut self, ui: &mut Ui, x: f32, col_top: f32, ctx: &Context) {
         let ppp = ctx.pixels_per_point();
         let screen = preview_size(ppp);
         let bezel = screen + Vec2Ext::pad(BEZEL_PAD);
-        let caption_w = bezel.x;
-        let caption = ui.painter().layout(
-            "Preview".into(),
-            FontId::proportional(14.5),
-            MUTED,
-            caption_w,
-        );
-        let total_h = bezel.y + 8.0 + caption.size().y + 18.0 + self.send_height;
+        let total_h = bezel.y + 10.0 + self.send_height;
         let room = (self.right_height - total_h).max(0.0);
         let view_top = ui.clip_rect().min.y + 6.0;
         let y = (view_top - col_top).clamp(0.0, room) + col_top;
@@ -1309,7 +1292,7 @@ impl ScreenTab {
         let at = outer.min + vec2(BEZEL_PAD, BEZEL_PAD);
         let inner = Rect::from_min_size(pos2(snap(at.x), snap(at.y)), screen);
         let p = ui.painter();
-        p.rect_filled(outer, CornerRadius::same(8), BEZEL);
+        p.rect_filled(outer, theme::RADIUS, BEZEL);
         p.rect_filled(inner, 0.0, Color32::BLACK);
         if let Some(t) = &self.tex {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -1317,9 +1300,9 @@ impl ScreenTab {
         }
         if self.mode == Mode::Picture && self.picture.is_none() {
             let msg = if self.picture_rx.is_some() {
-                "Reading the picture…"
+                "Reading"
             } else {
-                "Choose an image or GIF"
+                "No image"
             };
             p.text(
                 inner.center(),
@@ -1329,94 +1312,87 @@ impl ScreenTab {
                 Color32::from_white_alpha(130),
             );
         }
-        let caption_h = caption.size().y;
-        p.galley(pos2(x, outer.bottom() + 8.0), caption, MUTED);
-
-        let send_top = outer.bottom() + 8.0 + caption_h + 18.0;
-        let area = Rect::from_min_size(pos2(x, send_top), vec2(caption_w, 10_000.0));
+        let area = Rect::from_min_size(pos2(x, outer.bottom() + 10.0), vec2(bezel.x, 10_000.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        child.set_width(caption_w);
-        self.send_section(&mut child, ctx, send);
+        child.set_width(bezel.x);
+        self.send_section(&mut child);
         let used = child.min_rect();
         self.send_height = used.height();
         ui.expand_to_include_rect(used);
     }
 
     fn controls(&mut self, ui: &mut Ui, ctx: &Context) {
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "What to show");
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for m in MODES {
-                    if theme::tile(ui, m.name(), self.mode == m, 130.0).clicked() {
-                        self.choose_mode(ctx, m);
-                    }
+        if self.mode == Mode::Draw {
+            if self.draw.section(ui, ctx) {
+                self.dirty = true;
+            }
+            theme::divider(ui);
+            ui.set_max_width(ui.available_width().min(480.0));
+            self.presets_section(ui, ctx);
+            self.history_section(ui, ctx);
+            return;
+        }
+        theme::columns(ui, &[470.0, 300.0], 36.0, |ui, i| match i {
+            0 => {
+                match self.mode {
+                    Mode::Text => self.text_section(ui),
+                    Mode::Weather => self.weather_section(ui, ctx),
+                    Mode::Picture => self.picture_section(ui, ctx),
+                    Mode::Calendar => self.path_section(ui, "Next event", ".ics file", true),
+                    Mode::Mail => self.path_section(ui, "Unread mail", "Maildir folder", false),
+                    Mode::Draw => {}
                 }
-            });
-        });
-        ui.add_space(14.0);
-        self.presets_section(ui, ctx);
-
-        match self.mode {
-            Mode::Text => self.text_section(ui),
-            Mode::Weather => self.weather_section(ui, ctx),
-            Mode::Picture => self.picture_section(ui, ctx),
-            Mode::Draw => {
-                if self.draw.section(ui, ctx) {
-                    self.dirty = true;
+                if self.mode != Mode::Picture {
+                    theme::divider(ui);
+                    self.colours_section(ui);
                 }
             }
-            Mode::Calendar => self.path_section(ui, "Calendar", "Path to an .ics file", true),
-            Mode::Mail => self.path_section(ui, "Mail", "Path to a Maildir, e.g. ~/Mail", false),
-        }
-        if !matches!(self.mode, Mode::Picture | Mode::Draw) {
-            self.colours_section(ui);
-        }
-        self.history_section(ui, ctx);
-        ui.add_space(20.0);
+            _ => {
+                self.presets_section(ui, ctx);
+                self.history_section(ui, ctx);
+            }
+        });
     }
 
     fn path_section(&mut self, ui: &mut Ui, title: &str, hint: &str, calendar: bool) {
-        theme::panel(ui, |ui| {
-            theme::heading(ui, title);
-            ui.add_space(4.0);
-            let field = if calendar {
-                &mut self.x.calendar
-            } else {
-                &mut self.x.mail
-            };
-            let r = ui.add(
-                egui::TextEdit::singleline(field)
+        theme::heading(ui, title);
+        let field = if calendar {
+            &mut self.x.calendar
+        } else {
+            &mut self.x.mail
+        };
+        let r = theme::row(ui, "Path", |ui| {
+            ui.add(
+                theme::field(field)
                     .hint_text(hint)
-                    .desired_width(360.0),
-            );
-            if r.changed() {
-                self.dirty = true;
-            }
+                    .desired_width(ui.available_width().min(320.0)),
+            )
         });
-        ui.add_space(14.0);
+        if r.changed() {
+            self.dirty = true;
+        }
     }
 
     fn text_section(&mut self, ui: &mut Ui) {
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "Message");
-            ui.add_space(4.0);
-            let r = ui.add(
+        theme::heading(ui, "Text");
+        let r = theme::row(ui, "Message", |ui| {
+            ui.add(
                 egui::TextEdit::multiline(&mut self.text)
+                    .margin(egui::Margin::symmetric(7, 5))
                     .desired_rows(3)
-                    .desired_width(300.0),
-            );
-            if r.changed() {
-                self.text = self.text.chars().take(widgets::MAX_TEXT_CHARS).collect();
-                self.scroll_frame = 0;
-                self.dirty = true;
-            }
-            ui.add_space(6.0);
-            let before = self.text_opts;
-            let o = &mut self.text_opts;
+                    .desired_width(ui.available_width().min(300.0)),
+            )
+        });
+        if r.changed() {
+            self.text = self.text.chars().take(widgets::MAX_TEXT_CHARS).collect();
+            self.scroll_frame = 0;
+            self.dirty = true;
+        }
+        let before = self.text_opts;
+        let o = &mut self.text_opts;
+        theme::row(ui, "Size", |ui| {
             theme::segmented(
                 ui,
-                "Size",
                 &mut o.size,
                 &[
                     (TextSize::Auto, "Auto"),
@@ -1425,67 +1401,62 @@ impl ScreenTab {
                     (TextSize::Large, "L"),
                     (TextSize::Huge, "XL"),
                 ],
-            );
-            ui.add_space(6.0);
+            )
+        });
+        theme::row(ui, "Scroll", |ui| {
             theme::segmented(
                 ui,
-                "Scroll",
                 &mut o.scroll,
                 &[
                     (Scroll::Off, "Off"),
                     (Scroll::Sideways, "Sideways"),
                     (Scroll::Up, "Up"),
                 ],
-            );
-            if o.scroll != Scroll::Sideways {
-                ui.add_space(6.0);
+            )
+        });
+        if o.scroll != Scroll::Sideways {
+            theme::row(ui, "Align", |ui| {
                 theme::segmented(
                     ui,
-                    "Align",
                     &mut o.h,
                     &[
                         (HAlign::Left, "Left"),
                         (HAlign::Center, "Center"),
                         (HAlign::Right, "Right"),
                     ],
-                );
-            }
-            if o.scroll != Scroll::Up {
-                ui.add_space(6.0);
+                )
+            });
+        }
+        if o.scroll != Scroll::Up {
+            theme::row(ui, "Position", |ui| {
                 theme::segmented(
                     ui,
-                    "Place",
                     &mut o.v,
                     &[
                         (VAlign::Top, "Top"),
                         (VAlign::Middle, "Middle"),
                         (VAlign::Bottom, "Bottom"),
                     ],
-                );
-            }
-            if self.text_opts != before {
-                self.scroll_frame = 0;
-                self.dirty = true;
-            }
-            if self.scroll_plan().is_some_and(|p| p.cut) {
-                ui.add_space(6.0);
-                theme::note(ui, false, "Too long to scroll, the end is left out.");
-            }
-        });
-        ui.add_space(14.0);
+                )
+            });
+        }
+        if self.text_opts != before {
+            self.scroll_frame = 0;
+            self.dirty = true;
+        }
+        if self.scroll_plan().is_some_and(|p| p.cut) {
+            theme::note(ui, false, "Too long to scroll, the end is left out.");
+        }
     }
 
     fn weather_section(&mut self, ui: &mut Ui, ctx: &Context) {
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "Weather");
-            ui.label(RichText::new("From Open-Meteo. Type the nearest town or city.").color(MUTED));
-            ui.add_space(4.0);
+        theme::heading(ui, "Weather");
+        theme::row(ui, "Place", |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Place:").color(MUTED));
                 let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.location)
-                        .hint_text("e.g. Berlin")
-                        .desired_width(240.0),
+                    theme::field(&mut self.location)
+                        .hint_text("Town or city")
+                        .desired_width((ui.available_width() - 88.0).min(200.0)),
                 );
                 if r.lost_focus() && !self.location.trim().is_empty() {
                     let changed = self
@@ -1500,84 +1471,45 @@ impl ScreenTab {
                     self.start_weather(ctx, false);
                 }
             });
-            let before = self.unit;
+            match &self.weather {
+                WeatherState::Loading => theme::note(ui, true, "Looking up"),
+                WeatherState::Err(e) => theme::note(ui, false, e),
+                WeatherState::Ok(d) => theme::note(ui, true, &d.place),
+                WeatherState::Idle => {}
+            }
+        });
+        let before = self.unit;
+        theme::row(ui, "Unit", |ui| {
+            theme::segmented(ui, &mut self.unit, &[(Unit::C, "°C"), (Unit::F, "°F")])
+        });
+        if self.unit != before {
+            self.start_weather(ctx, false);
+        }
+        let paged = theme::row(ui, "Page", |ui| {
             theme::segmented(
                 ui,
-                "Unit",
-                &mut self.unit,
-                &[(Unit::C, "°C"), (Unit::F, "°F")],
-            );
-            if self.unit != before {
-                self.start_weather(ctx, false);
-            }
-            ui.add_space(6.0);
-            if theme::segmented(
-                ui,
-                "Page",
                 &mut self.page,
                 &[
                     (WeatherPage::Now, "Now"),
                     (WeatherPage::Forecast, "Forecast"),
                 ],
-            ) {
-                self.dirty = true;
-            }
-            match &self.weather {
-                WeatherState::Loading => {
-                    theme::note(ui, true, "Looking up the weather…");
-                }
-                WeatherState::Err(e) => theme::note(ui, false, e),
-                WeatherState::Ok(d) => {
-                    theme::note(ui, true, &format!("Showing {}.", d.place));
-                }
-                WeatherState::Idle => {}
-            }
+            )
         });
-        ui.add_space(14.0);
+        if paged {
+            self.dirty = true;
+        }
+        theme::small(ui, "Data from Open-Meteo");
     }
 
     fn picture_section(&mut self, ui: &mut Ui, ctx: &Context) {
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "Image or GIF");
-            ui.label(
-                RichText::new(format!(
-                    "Cropped to fill the screen. GIFs play up to {} frames.",
-                    picture::MAX_FRAMES
-                ))
-                .color(MUTED),
-            );
-            ui.add_space(4.0);
-            let loading = self.picture_rx.is_some();
+        theme::heading(ui, "Image or GIF");
+        let loading = self.picture_rx.is_some();
+        theme::row(ui, "File", |ui| {
             ui.horizontal(|ui| {
-                let label = if self.picture.is_some() {
-                    "Choose another file…"
-                } else {
-                    "Choose a file…"
-                };
-                if theme::secondary(ui, label, !loading && self.file_rx.is_none()).clicked() {
-                    self.pick_file(ctx);
-                }
-                if let Some(p) = &self.picture {
-                    let frames = if p.len() > 1 {
-                        format!(", {} frames", p.len())
-                    } else {
-                        String::new()
-                    };
-                    ui.label(RichText::new(format!("{}{frames}", p.name)).color(TEXT_2));
-                }
-            });
-            if let Some(p) = &self.picture {
-                if p.len() > 60 {
-                    ui.label(RichText::new(upload_cost(p.len())).color(MUTED));
-                }
-            }
-            self.edit_controls(ui);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Or paste a path:").color(MUTED));
                 let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.path_input)
-                        .hint_text("then press Enter, or drop a file on the window")
-                        .desired_width(320.0),
+                    theme::field(&mut self.path_input)
+                        .hint_text("Path, or drop a file here")
+                        .desired_width((ui.available_width() - 88.0).min(240.0)),
                 );
                 if r.lost_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -1586,35 +1518,46 @@ impl ScreenTab {
                     let path = PathBuf::from(self.path_input.trim());
                     self.load_picture(ctx, path);
                 }
+                if theme::secondary(ui, "Browse", !loading && self.file_rx.is_none()).clicked() {
+                    self.pick_file(ctx);
+                }
             });
+            match &self.picture {
+                Some(p) => {
+                    let frames = if p.len() > 1 {
+                        format!(", {} frames", p.len())
+                    } else {
+                        String::new()
+                    };
+                    ui.label(RichText::new(format!("{}{frames}", p.name)).color(TEXT_2));
+                    if p.len() > 60 {
+                        theme::small(ui, &upload_cost(p.len()));
+                    }
+                }
+                None => {
+                    theme::small(ui, &format!("GIFs up to {} frames", picture::MAX_FRAMES));
+                }
+            }
         });
+        self.edit_controls(ui);
     }
 
     /// Zoom, position, turn and tone for the loaded picture.
     fn edit_controls(&mut self, ui: &mut Ui) {
         let Some(p) = &mut self.picture else { return };
         let mut e = p.edit;
-        ui.add_space(8.0);
         let pct = |v: f32| format!("{v:+.0}");
-        theme::slider(ui, "Zoom", &mut e.zoom, 1.0..=4.0, &|v| format!("{v:.1}×"));
-        theme::slider(ui, "Left, right", &mut e.pan_x, -1.0..=1.0, &|_| {
+        theme::slider(ui, "Zoom", &mut e.zoom, 1.0..=4.0, &|v| format!("{v:.1}x"));
+        theme::slider(ui, "Horizontal", &mut e.pan_x, -1.0..=1.0, &|_| {
             String::new()
         });
-        theme::slider(ui, "Up, down", &mut e.pan_y, -1.0..=1.0, &|_| String::new());
+        theme::slider(ui, "Vertical", &mut e.pan_y, -1.0..=1.0, &|_| String::new());
         let (mut b, mut c) = (e.brightness as f32, e.contrast as f32);
         theme::slider(ui, "Brightness", &mut b, -100.0..=100.0, &pct);
         theme::slider(ui, "Contrast", &mut c, -100.0..=100.0, &pct);
         (e.brightness, e.contrast) = (b.round() as i32, c.round() as i32);
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2(92.0, 22.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_min_size(vec2(92.0, 22.0));
-                    ui.label(RichText::new("Rotate").color(MUTED))
-                },
-            );
+            theme::label_cell(ui, "Rotate");
             if theme::secondary(ui, "Left", true).clicked() {
                 e.turns = (e.turns + 3) % 4;
             }
@@ -1629,7 +1572,6 @@ impl ScreenTab {
             p.set_edit(e);
             self.dirty = true;
         }
-        ui.add_space(6.0);
     }
 
     /// Modes whose animated theme can go to the keyboard as frames.
@@ -1638,67 +1580,11 @@ impl ScreenTab {
     }
 
     fn colours_section(&mut self, ui: &mut Ui) {
-        theme::panel(ui, |ui| {
-            ui.horizontal(|ui| {
-                theme::heading(ui, "Colours");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .checkbox(&mut self.inverted, "Invert (swap background and text)")
-                        .changed()
-                    {
-                        self.dirty = true;
-                    }
-                });
-            });
-            if self.mode_can_animate() && self.animated() {
-                ui.add_space(6.0);
-                ui.checkbox(&mut self.animate_send, "Send the animation to the keyboard");
-            }
-            ui.add_space(6.0);
-            ui.label(RichText::new("Your own").color(MUTED));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                let own = Theme {
-                    id: "custom",
-                    name: "Custom",
-                    group: Group::Classic,
-                    colors: self.custom,
-                    animate: None,
-                };
-                if self.swatch(ui, &own, self.use_custom) && !self.use_custom {
-                    // Start from the colours picked so far.
-                    self.custom = colors_at(self.theme(), false, self.phase);
-                    self.use_custom = true;
-                    self.dirty = true;
-                }
-                if self.use_custom {
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        for (i, label) in ["Background", "Text", "Accent"].into_iter().enumerate() {
-                            let c = *self.custom_slot(i);
-                            let open = self.picking == Some(i);
-                            if colour_button(ui, label, c, open).clicked() {
-                                self.picking = if open { None } else { Some(i) };
-                                if let Some(i) = self.picking {
-                                    let c = *self.custom_slot(i);
-                                    self.hex = hex(c);
-                                    self.hsv = egui::ecolor::Hsva::from_srgb(c);
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-            if let (true, Some(i)) = (self.use_custom, self.picking) {
-                ui.add_space(10.0);
-                self.picker(ui, i);
-            }
-            for group in Group::ALL {
-                ui.add_space(6.0);
-                ui.label(RichText::new(group.name()).color(MUTED));
+        theme::heading(ui, "Colours");
+        for group in Group::ALL {
+            theme::row(ui, group.name(), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                     for (i, t) in THEMES.iter().enumerate().filter(|(_, t)| t.group == group) {
                         if self.swatch(ui, t, !self.use_custom && i == self.theme) {
                             self.theme = i;
@@ -1708,6 +1594,47 @@ impl ScreenTab {
                         }
                     }
                 });
+            });
+        }
+        let own = Theme {
+            id: "custom",
+            name: "Custom",
+            group: Group::Classic,
+            colors: self.custom,
+            animate: None,
+        };
+        theme::row(ui, "Custom", |ui| {
+            if self.swatch(ui, &own, self.use_custom) && !self.use_custom {
+                // Start from the colours picked so far.
+                self.custom = colors_at(self.theme(), false, self.phase);
+                self.use_custom = true;
+                self.dirty = true;
+            }
+            if !self.use_custom {
+                return;
+            }
+            for (i, label) in ["Background", "Text", "Accent"].into_iter().enumerate() {
+                let c = *self.custom_slot(i);
+                let open = self.picking == Some(i);
+                if colour_button(ui, label, c, open).clicked() {
+                    self.picking = if open { None } else { Some(i) };
+                    if let Some(i) = self.picking {
+                        let c = *self.custom_slot(i);
+                        self.hex = hex(c);
+                        self.hsv = egui::ecolor::Hsva::from_srgb(c);
+                    }
+                }
+                if self.picking == Some(i) {
+                    self.picker(ui, i);
+                }
+            }
+        });
+        theme::row(ui, "Options", |ui| {
+            if theme::check(ui, &mut self.inverted, "Swap background and text").changed() {
+                self.dirty = true;
+            }
+            if self.mode_can_animate() && self.animated() {
+                theme::check(ui, &mut self.animate_send, "Send as animation");
             }
         });
     }
@@ -1741,7 +1668,7 @@ impl ScreenTab {
 
     /// One colour choice: "12:34" in the theme's colours, with its name.
     fn swatch(&self, ui: &mut Ui, t: &Theme, selected: bool) -> bool {
-        let (rect, r) = ui.allocate_exact_size(vec2(112.0, 78.0), Sense::click());
+        let (rect, r) = ui.allocate_exact_size(vec2(64.0, 56.0), Sense::click());
         let col = t.animate.map_or(t.colors, |f| f(self.phase));
         let col = if self.inverted {
             themes::invert(col)
@@ -1749,65 +1676,46 @@ impl ScreenTab {
             col
         };
         let c32 = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
-        let tile = Rect::from_min_size(rect.min, vec2(rect.width(), 54.0));
+        let tile = Rect::from_min_size(rect.min, vec2(rect.width(), 36.0));
         let p = ui.painter();
-        p.rect_filled(tile, CornerRadius::same(4), c32(col.bg));
+        p.rect_filled(tile, 0.0, c32(col.bg));
         p.text(
-            tile.center() - vec2(0.0, 6.0),
+            tile.center() - vec2(0.0, 3.0),
             Align2::CENTER_CENTER,
             "12:34",
-            FontId::monospace(18.0),
+            FontId::monospace(14.0),
             c32(col.fg),
         );
         p.rect_filled(
-            Rect::from_center_size(tile.center() + vec2(0.0, 14.0), vec2(30.0, 3.0)),
+            Rect::from_center_size(tile.center() + vec2(0.0, 10.0), vec2(24.0, 2.0)),
             0.0,
             c32(col.accent),
         );
         let (w, c) = if selected {
-            (2.5_f32, TEXT)
+            (2.0_f32, TEXT)
         } else if r.hovered() {
-            (1.0_f32, MUTED)
+            (1.0_f32, TEXT)
         } else {
             (1.0_f32, LINE_STRONG)
         };
-        p.rect_stroke(
-            tile,
-            CornerRadius::same(4),
-            Stroke::new(w, c),
-            StrokeKind::Inside,
-        );
-        p.text(
-            pos2(rect.left() + 1.0, tile.bottom() + 6.0),
-            Align2::LEFT_TOP,
+        p.rect_stroke(tile, 0.0, Stroke::new(w, c), StrokeKind::Outside);
+        let name = Rect::from_min_max(pos2(rect.left(), tile.bottom() + 2.0), rect.max);
+        theme::text_in(
+            p,
+            name,
             t.name,
-            if selected {
-                theme::medium(13.0)
-            } else {
-                FontId::proportional(13.0)
-            },
+            FontId::proportional(12.0),
             if selected { TEXT } else { TEXT_2 },
         );
         if self.animated() || t.animate.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
-        r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+        r.clicked()
     }
 
-    fn send_section(&mut self, ui: &mut Ui, ctx: &Context, send: &dyn Fn(Cmd)) {
-        let can = match self.mode {
-            Mode::Picture => self.picture.is_some(),
-            Mode::Draw => true,
-            Mode::Weather => !self.location.trim().is_empty(),
-            Mode::Calendar => !self.x.calendar.trim().is_empty(),
-            Mode::Mail => !self.x.mail.trim().is_empty(),
-            Mode::Text => true,
-        };
-        if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
-            self.show_on_keyboard(ctx, send);
-        }
+    /// Under the preview: updating by itself, and how sending went.
+    fn send_section(&mut self, ui: &mut Ui) {
         if let Some(every) = self.mode.job_mode().map(JobMode::interval) {
-            ui.add_space(6.0);
             let job = self.current_job();
             let running = job.is_some() && job == self.keeping;
             if !running
@@ -1820,41 +1728,27 @@ impl ScreenTab {
                 }
             }
             if running {
-                let secs = every.as_secs();
-                let every = match secs {
+                let every = match every.as_secs() {
+                    1 => "second".to_owned(),
                     60 => "minute".to_owned(),
                     s if s < 60 => format!("{s} seconds"),
                     s => format!("{} minutes", s / 60),
                 };
-                let every = if secs == 1 {
-                    "second".to_owned()
-                } else {
-                    every
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "Updates every {every}, also with the window closed."
-                    ))
-                    .color(MUTED),
-                );
+                theme::small(ui, &format!("Updates every {every}, also when closed."));
             }
         }
-        if self.keeping.is_some() {
-            ui.add_space(6.0);
-            if theme::secondary(ui, "Stop updating", true).clicked() {
-                self.keeping = None;
-            }
+        if self.keeping.is_some() && theme::secondary(ui, "Stop updating", true).clicked() {
+            self.keeping = None;
         }
-        ui.add_space(8.0);
         if let Some((sent, total)) = self.sending {
             let pct = (sent * 100)
                 .checked_div(total)
                 .map_or(String::new(), |p| format!(" {p}%"));
-            theme::note(ui, true, &format!("Sending…{pct}"));
+            theme::note(ui, true, &format!("Sending{pct}"));
         } else if self.push_after_weather {
-            theme::note(ui, true, "Getting the weather…");
+            theme::note(ui, true, "Getting the weather");
         } else if self.picture_rx.is_some() {
-            theme::note(ui, true, "Reading the picture…");
+            theme::note(ui, true, "Reading the picture");
         } else {
             match &self.status {
                 Status::Error(e) => theme::note(ui, false, e),
