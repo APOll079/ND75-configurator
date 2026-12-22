@@ -178,7 +178,8 @@ impl Emu {
             .flash
             .get(0x15120 + slot)
             .map_or(255, |l| usize::from(*l));
-        if led >= 108 || self.asleep() {
+        // 108 means no light; the tables hold 147.
+        if led == 108 || led >= 147 || self.asleep() {
             return [0; 3];
         }
         [0x179C, 0x18C2, 0x19E8].map(|a| self.board.ram16(a + 2 * led).min(255) as u8)

@@ -47,6 +47,8 @@ pub enum Cmd {
     Connect {
         fake: bool,
     },
+    /// Use an emulated keyboard.
+    ConnectEmulator(nd75_emu::Emulator),
     /// Link through the 2.4G dongle: writes go over the radio, reads come
     /// from the saved copy the USB sessions keep.
     ConnectRadio,
@@ -359,14 +361,17 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
             }
         }
         if let Some(cmd) = cmd {
-            let connecting = matches!(cmd, Cmd::Connect { .. } | Cmd::ConnectRadio);
+            let connecting = matches!(
+                cmd,
+                Cmd::Connect { .. } | Cmd::ConnectRadio | Cmd::ConnectEmulator(_)
+            );
             match &cmd {
                 Cmd::Connect { fake } => {
                     lost = false;
                     watch_due = (!fake).then(|| Instant::now() + WATCH_EVERY);
                 }
-                // The USB presence watch doesn't apply to the dongle.
-                Cmd::ConnectRadio | Cmd::Disconnect => {
+                // The USB presence watch doesn't apply to these.
+                Cmd::ConnectRadio | Cmd::ConnectEmulator(_) | Cmd::Disconnect => {
                     lost = false;
                     watch_due = None;
                 }
@@ -477,19 +482,16 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 *dev = None;
                 keep.forget_sent();
                 match open(fake) {
-                    Ok(mut d) => match d.firmware_version() {
-                        Ok(info) => {
-                            *dev = Some(d);
-                            emit(Event::Connected {
-                                firmware: info.version,
-                                fake,
-                                radio: false,
-                            });
-                        }
-                        Err(e) => emit(Event::ConnectFailed(e.to_string())),
-                    },
+                    Ok(d) => connected(d, fake, dev, emit),
                     Err(e) => emit(Event::ConnectFailed(e)),
                 }
+            }
+            // No saved copy for 2.4G here: that one is of the real keyboard.
+            Cmd::ConnectEmulator(e) => {
+                *dev = None;
+                keep.forget_sent();
+                let (control, screen) = e.open();
+                connected(Nd75Device::new(control, Some(screen)), false, dev, emit);
             }
             Cmd::ConnectRadio => {
                 *dev = None;
@@ -826,6 +828,21 @@ impl Keeper {
             result,
         });
         self.due = Some(Instant::now() + job.next_wait(ok));
+    }
+}
+
+/// Keeps a device that answers.
+fn connected(mut d: Nd75Device, fake: bool, dev: &mut Option<Nd75Device>, emit: &dyn Fn(Event)) {
+    match d.firmware_version() {
+        Ok(info) => {
+            *dev = Some(d);
+            emit(Event::Connected {
+                firmware: info.version,
+                fake,
+                radio: false,
+            });
+        }
+        Err(e) => emit(Event::ConnectFailed(e.to_string())),
     }
 }
 

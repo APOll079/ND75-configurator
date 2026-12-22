@@ -15,6 +15,7 @@ mod background;
 mod colour_picker;
 mod config_file;
 mod effect_icon;
+mod emulator;
 mod fw_preview;
 mod global_keys;
 mod key_tester;
@@ -58,6 +59,8 @@ enum Tab {
     Macros,
     Screen,
     Settings,
+    /// Only while an emulated keyboard is connected.
+    Emulator,
 }
 
 enum Conn {
@@ -76,6 +79,7 @@ enum Conn {
 enum Link {
     Usb,
     Dongle,
+    Emulator,
 }
 
 enum Install {
@@ -99,6 +103,8 @@ struct App {
     settings: settings::SettingsTab,
     profiles: profiles_ui::ProfilesPanel,
     font: user_font::UserFont,
+    firmware: emulator::Firmware,
+    machine: Option<emulator::Machine>,
     screen: screen::ScreenTab,
     want_fake: bool,
     link: Link,
@@ -200,6 +206,8 @@ impl App {
             settings: settings::SettingsTab::new(),
             profiles: profiles_ui::ProfilesPanel::new(),
             font: user_font::UserFont::new(&cc.egui_ctx, get(user_font::STORAGE_KEY)),
+            firmware: emulator::Firmware::new(get(emulator::STORAGE_KEY)),
+            machine: None,
             screen,
             want_fake,
             link: Link::Usb,
@@ -235,6 +243,9 @@ impl App {
                         radio,
                     };
                     self.battery = None;
+                    if self.machine.is_some() {
+                        self.tab = Tab::Emulator;
+                    }
                     self.keymap = keymap::KeymapTab::new();
                     self.screen.forget_kept();
                     self.screen.wireless = radio;
@@ -248,7 +259,10 @@ impl App {
                         self.lighting.on_connect();
                     }
                 }
-                Event::ConnectFailed(m) => self.conn = Conn::Failed(m),
+                Event::ConnectFailed(m) => {
+                    self.stop_emulator();
+                    self.conn = Conn::Failed(m);
+                }
                 Event::Battery(b) => self.battery = b,
                 Event::Dongle(p) => self.dongle = p,
                 Event::Debounce { wrote, result } => self.settings.on_debounce(wrote, result),
@@ -268,6 +282,7 @@ impl App {
                 Event::Disconnected => {
                     self.battery = None;
                     self.music = None;
+                    self.stop_emulator();
                     self.conn = Conn::Disconnected;
                     self.screen.forget_kept();
                     self.lighting.live.stop();
@@ -319,6 +334,13 @@ impl App {
         }
     }
 
+    fn stop_emulator(&mut self) {
+        self.machine = None;
+        if self.tab == Tab::Emulator {
+            self.tab = Tab::Keymap;
+        }
+    }
+
     /// Teal band: name, tabs, and what is going on at the right. The open tab
     /// joins the toolbar below it.
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -347,6 +369,9 @@ impl App {
                 ] {
                     self.tab_button(ui, tab, label, H);
                 }
+                if self.machine.is_some() {
+                    self.tab_button(ui, Tab::Emulator, "Emulator", H);
+                }
                 theme::at_right(ui, |ui| {
                     if header_link(ui, "Disconnect").clicked() {
                         self.music = None;
@@ -373,7 +398,7 @@ impl App {
         let (rect, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 28.0, h), Sense::click());
         let p = ui.painter();
         // The page below: white where the tab has a toolbar.
-        let page = if matches!(tab, Tab::Settings | Tab::Screen) {
+        let page = if matches!(tab, Tab::Settings | Tab::Screen | Tab::Emulator) {
             theme::BG
         } else {
             theme::SURFACE
@@ -405,6 +430,8 @@ impl App {
             if let Conn::Connected { firmware, fake, .. } = &self.conn {
                 cells.push(if *fake {
                     "Pretend keyboard".to_owned()
+                } else if self.machine.is_some() {
+                    "Emulator".to_owned()
                 } else if radio {
                     "2.4G dongle".to_owned()
                 } else {
@@ -451,7 +478,7 @@ impl App {
             Tab::Keymap => self.keymap.toolbar(ui, &self.layout, &send),
             Tab::Lighting => self.lighting.toolbar(ui, &send),
             Tab::Macros => self.macros.toolbar(ui, &send),
-            Tab::Screen | Tab::Settings => {}
+            Tab::Screen | Tab::Settings | Tab::Emulator => {}
         });
     }
 
@@ -542,6 +569,7 @@ impl App {
                         ui.add_space(theme::GAP);
                         theme::panel(ui, Self::modes_table);
                     }
+                    _ if self.link == Link::Emulator => {}
                     _ => theme::panel(ui, |ui| self.connect_help(ui)),
                 });
             },
@@ -553,13 +581,17 @@ impl App {
         theme::segmented(
             ui,
             &mut self.link,
-            &[(Link::Usb, "USB cable"), (Link::Dongle, "2.4G dongle")],
+            &[
+                (Link::Usb, "USB cable"),
+                (Link::Dongle, "2.4G dongle"),
+                (Link::Emulator, "Emulator"),
+            ],
         );
         ui.add_space(4.0);
-        let steps = if self.link == Link::Dongle {
-            ["Plug in the dongle.", "Press Fn+R on the keyboard."]
-        } else {
-            ["Plug in the cable.", "Press Fn+T on the keyboard."]
+        let steps: &[&str] = match self.link {
+            Link::Dongle => &["Plug in the dongle.", "Press Fn+R on the keyboard."],
+            Link::Usb => &["Plug in the cable.", "Press Fn+T on the keyboard."],
+            Link::Emulator => &[],
         };
         for (i, s) in steps.iter().enumerate() {
             ui.label(format!("{}. {s}", i + 1));
@@ -567,16 +599,33 @@ impl App {
         if self.link == Link::Dongle {
             theme::small(ui, "Screen images and live lighting need the cable.");
         }
+        if self.link == Link::Emulator {
+            ui.label("Runs the keyboard's firmware on this PC.");
+            self.firmware.row(ui);
+        }
         ui.add_space(4.0);
+        let ready = self.link != Link::Emulator || self.firmware.chosen();
         let busy = matches!(self.conn, Conn::Connecting);
-        if theme::primary(ui, if busy { "Connecting" } else { "Connect" }, !busy).clicked() {
+        if theme::primary(
+            ui,
+            if busy { "Connecting" } else { "Connect" },
+            !busy && ready,
+        )
+        .clicked()
+        {
             self.conn = Conn::Connecting;
-            if self.link == Link::Dongle {
-                self.worker.send(Cmd::ConnectRadio);
-            } else {
-                self.worker.send(Cmd::Connect {
+            match self.link {
+                Link::Dongle => self.worker.send(Cmd::ConnectRadio),
+                Link::Usb => self.worker.send(Cmd::Connect {
                     fake: self.want_fake,
-                });
+                }),
+                Link::Emulator => match self.firmware.start() {
+                    Ok(m) => {
+                        self.worker.send(Cmd::ConnectEmulator(m.emu.clone()));
+                        self.machine = Some(m);
+                    }
+                    Err(e) => self.conn = Conn::Failed(e),
+                },
             }
         }
         if let Conn::Failed(m) = &self.conn {
@@ -592,7 +641,7 @@ impl App {
             }
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(2));
-            if self.seen.dongle_only() && self.link != Link::Dongle {
+            if self.seen.dongle_only() && self.link == Link::Usb {
                 ui.label(RichText::new(receiver::DONGLE_NOTE).color(TEXT_2));
             }
         }
@@ -737,6 +786,11 @@ impl eframe::App for App {
             self.screen.tick(ctx, &|c| worker.send(c));
             self.keymap.pump(&|c| worker.send(c));
         }
+        if self.tab != Tab::Emulator {
+            if let Some(m) = &mut self.machine {
+                m.release();
+            }
+        }
 
         egui::TopBottomPanel::top("header")
             .frame(
@@ -754,7 +808,7 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(MARGIN_X, 4)),
                 )
                 .show(ctx, |ui| self.status_bar(ui));
-            if !matches!(self.tab, Tab::Settings | Tab::Screen) {
+            if !matches!(self.tab, Tab::Settings | Tab::Screen | Tab::Emulator) {
                 egui::TopBottomPanel::top("toolbar")
                     .frame(
                         egui::Frame::new()
@@ -858,6 +912,11 @@ impl eframe::App for App {
                                     }
                                     Tab::Macros => self.macros.ui(ui, self.legends, &send),
                                     Tab::Screen => self.screen.ui(ui, &send),
+                                    Tab::Emulator => {
+                                        if let Some(m) = &mut self.machine {
+                                            m.ui(ui, &self.layout, self.legends);
+                                        }
+                                    }
                                     Tab::Settings => {
                                         let before = self.variant;
                                         settings::page(ui, |ui| {
@@ -894,7 +953,7 @@ impl eframe::App for App {
         if let Some(t) = &self.tray {
             t.shutdown();
         }
-        if self.want_fake {
+        if self.want_fake || self.machine.is_some() {
             return;
         }
         if let Some(job) = self.screen.background_job() {
@@ -920,6 +979,7 @@ impl eframe::App for App {
         storage.set_string(K_LEGENDS, self.legends.key().into());
         storage.set_string(K_CASE, self.case.key().into());
         storage.set_string(user_font::STORAGE_KEY, self.font.saved());
+        storage.set_string(emulator::STORAGE_KEY, self.firmware.saved());
         storage.set_string(K_CLOSE, self.close.key().into());
         storage.set_string(macros::STORAGE_KEY, self.macros.to_json());
         storage.set_string(lighting::STORAGE_KEY, self.lighting.to_json());
@@ -932,6 +992,7 @@ impl eframe::App for App {
                 Tab::Macros => "macros",
                 Tab::Screen => "screen",
                 Tab::Settings => "settings",
+                Tab::Emulator => "",
             }
             .into(),
         );

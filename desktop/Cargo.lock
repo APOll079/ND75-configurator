@@ -1742,6 +1742,7 @@ dependencies = [
  "ksni",
  "libc",
  "nd75-data",
+ "nd75-emu",
  "nd75-protocol",
  "rfd",
  "serde_json",
