@@ -949,7 +949,7 @@ STEPS = [0xDA5E, 0xC85A, 0xC776, 0xC1C0, 0xBEFC, 0xBE48, 0xC3FA, 0xC522, 0xC2A6,
          0xB798, 0xB768, 0xB760, 0xB6FC, 0xB60E]
 
 
-@case(0xDB9C, setup=lambda m, r: [m.b.__setitem__(a, r.choice([0, 1])) for a in (0x160, 0x162, 0x147)] and m.b.__setitem__(0x145, r.choice(list(range(31)) * 3 + [31])), trials=300)
+@case(0xDB9C, setup=lambda m, r: [m.b.__setitem__(a, r.choice([0, 1])) for a in (0x160, 0x162, 0x147)] and m.b.__setitem__(0x145, r.choice(list(range(31)) * 3 + [31])), trials=1500)
 def key_light_task(m):
     """composes only when something moved; the "moved" flag is an uninitialised register otherwise"""
     moved = 0x51510000                              # r4 is never set to 0 before use

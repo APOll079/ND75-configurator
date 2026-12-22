@@ -312,7 +312,7 @@ def menu(m, place):
     picture(m, MENU[(place - 1) // 4], MCUR[(place - 1) % 4])
 
 
-@case(0x1207E, run=[0xF092], setup=ui_setup, trials=250)
+@case(0x1207E, run=[0xF092], setup=ui_setup, trials=1500)
 def redraw_screen(m):
     s, k = m.b[0x1D9], m.b[0x1DB]
     if s == 1 or (s == 2 and k == 0):

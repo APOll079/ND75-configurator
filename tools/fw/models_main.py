@@ -32,7 +32,7 @@ def radio_setup(m, r):
 
 @case(0x194, setup=radio_setup, trials=600)
 def radio_main(m):
-    """every 200 ms without the cable: sleep counter, goodbye messages, deep sleep"""
+    """every 100 ms without the cable: sleep counter, goodbye messages, deep sleep"""
     b = m.b
     if b[5] == 0:
         return
@@ -59,7 +59,7 @@ def radio_main(m):
     m.io(SCB, 2), m.io(SCB, 0)
     for f in (0xEEC, 0x8E54, 0x1368E, 0x393C, 0x6F58, 0x7C90, 0x4380):
         m.call(f)
-    m.h[0x10A] = 0x118                              # 280 of 300: battery is read 4 s after waking
+    m.h[0x10A] = 0x118                              # 280 of 300: battery is read 2 s after waking
     if b[0xDE] == 2 and b[0xEB]:
         vendor(m, 0xFF, 1)
 
@@ -125,25 +125,25 @@ def timers_setup(m, r):
 @case(0x42A, run=[0x2176], setup=timers_setup, stubret={}, trials=4000)
 def timers(m):
     b, h, call = m.b, m.h, m.call
-    if b[4]:                                        # 1 ms
+    if b[4]:                                        # 0.5 ms
         b[4] = 0
         call(0x2090)
-    if b[3]:                                        # 2 ms
+    if b[3]:                                        # 1 ms
         b[3] = 0
         for f in (0x13A84, 0x4316, 0x2092, 0x6560):
             call(f)
-        if b[0xF2] and b[0xF3]:                     # no answer from the module: twice, 12 ms apart
+        if b[0xF2] and b[0xF3]:                     # no answer from the module: twice, 6 ms apart
             b[0xF3] -= 1
             if b[0xF3] == 0:
                 b[0xF3], b[0xE5] = 6, 1
                 b[0xF2] -= 1
     if not b[2]:
         return
-    b[2] = 0                                        # 4 ms
+    b[2] = 0                                        # 2 ms
     if b[0x1D9] == 14:
         call(0x61E4)                                # picture upload: the LED timer is off, scan here
     v = b[0x6C]
-    if v:                                           # code 0x9A: Win down, Space down 36 ms later, Space up, Win up
+    if v:                                           # code 0x9A: Win down, Space down 18 ms later, up after 480 ms, Win up
         b[0x6C] -= 1
         if v in (255, 246, 6, 1):
             b[0x49], b[0x46] = int(v > 100), 0x2C if v in (246, 6) else 0xE3
@@ -161,7 +161,7 @@ def timers(m):
         call(0x5532), call(0x550E)                  # counters of the unused nRF24 driver
     call(0x12044)
     b[6] += 1
-    if b[6] > 49:                                   # 200 ms
+    if b[6] > 49:                                   # 100 ms
         b[6], b[5] = 0, 1
         slow(m)
     call(0x2016), call(0x2018)
@@ -173,7 +173,7 @@ def slow(m):
         call(0x10764, 14)
     if b[0x99] == 0 and b[0x9B] == 0:
         h[0x10A] += 1
-        if h[0x10A] > 299:                          # battery once a minute, not while keys are held
+        if h[0x10A] > 299:                          # battery every 30 s, not while keys are held
             h[0x10A], b[0xEA] = 0, 1
             call(0x135EE), call(0x4A38, None)
     if b[0xB4]:
@@ -196,7 +196,7 @@ def slow(m):
 
 
 def held(m, c):
-    """6 s after a mode key went down, if [0x46] still holds it, so no other key event came in between"""
+    """3 s after a mode key went down, if [0x46] still holds it, so no other key event came in between"""
     b, call = m.b, m.call
     if c == 0xD2:
         b[0xE0] = b[0x17C] = b[0x163] = 0

@@ -642,7 +642,7 @@ def uart_init(m):
 
 @case(0x13BBA, setup=lambda m, r: m.b.__setitem__(0x25F, r.choice([0, 1, 2])))
 def frame_gap(m):
-    """2 ms without a byte ends a received frame"""
+    """1 ms without a byte ends a received frame"""
     if m.b[0x25F]:
         m.b[0x25F] -= 1
         if m.b[0x25F] == 0:

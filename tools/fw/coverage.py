@@ -10,7 +10,8 @@ Two independent counts:
   table   the curated table functions.tsv next to this script: one row per
           function (addr, size, name, conf, basis, evidence). H there means:
             basis E  a Python model was compared with the emulated code
-                     (difftest.py) and every compared effect matched, or
+                     (difftest.py) and every compared effect matched, with at
+                     least 90% of its instruction bytes run (difftest_results.tsv), or
             basis R  every instruction was read and every effect is accounted
                      for in the note / doc section named in the evidence column.
           Anything less is M-H, M or L.
@@ -128,6 +129,14 @@ def main():
     bad = [r for r in tab if size.get(r[0]) != r[1]] + [s for s in size if s not in {r[0] for r in tab}]
     if bad:
         sys.exit(f'table does not match the image: {bad[:5]}')
+    done = {}
+    for line in open(os.path.join(HERE, 'difftest_results.tsv'), encoding='utf-8'):
+        if not line.startswith('#'):
+            c = line.split('\t')
+            done[int(c[0], 16)] = int(c[3]) == 0 and int(c[4]) >= 0.9 * int(c[5])
+    weak = [hex(r[0]) for r in tab if r[4] == 'E' and not done.get(r[0])]
+    if weak:
+        sys.exit(f'basis E without a passing comparison: {weak}')
     report([(r[3], r[1]) for r in tab], total, ['H', 'M-H', 'M', 'L'])
     hs = [(r[4], r[1]) for r in tab if r[3] == 'H']
     print(' H by basis:')

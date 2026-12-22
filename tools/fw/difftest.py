@@ -326,7 +326,7 @@ def fmt(e):
     return f'{e[1]:#x}(' + ','.join('*' if x is None else x.hex() if isinstance(x, bytes) else f'{x:#x}' for x in e[2:]) + ')'
 
 
-def run_case(emu, img, c, trials, seed0, verbose=True):
+def run_case(emu, img, c, trials, seed0, verbose=True, stop=False):
     emu.build(c)
     emu.dirty_io = set()
     done, fails = {}, 0
@@ -370,6 +370,8 @@ def run_case(emu, img, c, trials, seed0, verbose=True):
                     why = f'return model {(r or 0) & mask:#x} code {r0 & mask:#x}'
         if why:
             fails += 1
+            if stop:
+                break
             if verbose and fails <= int(os.environ.get('SHOW', 2)):
                 print(f'   {c.addr:#x} trial {t} args {[hex(a) for a in args]}: {why}')
         else:
@@ -388,6 +390,37 @@ def measure(emu, addr, blocks):
     return hit, tot, [a for a in sorted(ins) if a not in ran]
 
 
+def mutate(img, ext, only, n, seed):
+    """does the comparison notice a changed instruction? One random bit flipped in n random instructions per function."""
+    rng, seen, missed = random.Random(seed), 0, []
+    base = Emu(img, ext)
+    for addr in sorted(CASES):
+        if only and addr not in only:
+            continue
+        ran = {}
+        for c in CASES[addr]:
+            ran.update(run_case(base, img, c, 0, '1', False)[2])
+        ins, steps = base.code_of(addr)[0], {}
+        ran = [a for a in ins if any(b <= a < b + s for b, s in ran.items())]
+        for a in rng.sample(ran, min(n, len(ran))):
+            bit = rng.randrange(8 * ins[a])
+            bad = bytearray(img)
+            bad[a + bit // 8] ^= 1 << bit % 8
+            emu, hit = Emu(bytes(bad), ext), False
+            for c in CASES[addr]:
+                keep, c.steps = c.steps, min(c.steps, 300000)
+                try:
+                    hit = hit or bool(run_case(emu, img, c, 0, '1', False, True)[1])
+                except Exception:                   # the changed code cannot even be set up
+                    hit = True
+                c.steps = keep
+            seen += hit
+            if not hit:
+                missed.append((addr, a, bit))
+                print(f'{addr:#07x}: bit {bit} of {a:#x} flipped, not noticed', flush=True)
+    print(f'{seen} of {seen + len(missed)} changed instructions noticed')
+
+
 def main():
     import glob
     import importlib
@@ -404,6 +437,8 @@ def main():
             ext = ext + [(a, min(e for s, e in ext if s < a < e))]
             size[a] = 0
     emu = Emu(img, ext)
+    if '--mutate' in sys.argv:
+        return mutate(img, ext, only, int(opt('--mutate')), opt('--seed', '1'))
     rows, bad = [], 0
     for addr in sorted(CASES):
         if only and addr not in only:

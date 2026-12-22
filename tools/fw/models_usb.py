@@ -710,7 +710,8 @@ def get_report(m):
 
 # ------------------------------------------------------------ timers, sleep, resets
 @case(0x900, setup=lambda m, r: (pick(m, r, 1, 0, 1, 2), pick(m, r, 0, 0, 2, 3)))
-def tick_1ms(m):
+def tick(m):
+    """SysTick, every 0.5 ms"""
     b = m.b
     b[0x11B] = b[4] = 1
     for f in (0xDD44, 0xDFF4, 0xEFF8, 0x6300, 0x4B38, 0x13BBA):
@@ -828,3 +829,56 @@ def patch_page(m, page, src, off, n):
     d = bytearray(m.f8(page + k) for k in range(0x400))
     d[off:off + n] = bytes(m.rd(src + k) for k in range(n))
     program(m, page, d)
+
+
+# the bootloader branch of these two is left alone on purpose: the trials never reach it
+@case(0x18A6, setup=lambda m, r: (pick(m, r, 0x12FE, 0, 1, 2, 2, 4), m.h.__setitem__(0x12DE, r.choice([0, 8, 64]))), trials=200)
+def control_in_done(m):
+    m.io(IC, 0x400000)
+    if m.b[0x12FE] == 2:
+        m.b[0x12FE] = 4
+    if m.w[F] >> 6 & 1:                             # the new address counts after the status stage
+        m.w[F] &= ~0x40
+        m.io(U + 0xC, m.b[0x12E4])
+        m.call(STALL, 0)
+        m.w[F] &= ~0x10000
+    elif m.h[0x12DE] == 0 or m.w[F] >> 16 & 1:
+        m.call(STALL, 0)
+    else:
+        m.call(0x14D6)
+        m.w[F] &= ~0x10000
+
+
+@case(0x194C, setup=lambda m, r: (pick(m, r, 0x12FE, 1, 1, 0, 2), pick(m, r, 0xB0, 2, 2, 0), pick(m, r, 0xB2, 1, 1, 0), m.h.__setitem__(0xBC, r.choice([0, 1, 9]))), trials=400,
+      io={SR: lambda k, s: dice(s)})
+def control_out_done(m):
+    """data stage of SET_REPORT: a configuration packet or the host's lock lights"""
+    b = m.b
+    m.io(IC, 0x200000)
+    if b[0x12FE] == 1:
+        for k in range(16):
+            m.call(PMR, 4 * k)
+            m.w[0x1300 + 4 * k] = m.w[0x34]
+        b[0x12FE] = 2
+        b[0x3C] |= 1
+        if b[0xB0] == 2 and b[0xB2]:                # live colours are drawn right here: 16 times position, R, G, B
+            b[0x3C] &= 0xFE
+            for k in range(16):
+                p, *c = (b[0x1300 + 4 * k + j] for j in range(4))
+                led = m.f8(0x15120 + p)
+                for t, v in zip((0x179C, 0x18C2, 0x19E8), c):
+                    m.h[t + 2 * led] = v
+            m.h[0xBC] -= 1
+            if m.h[0xBC] == 0:
+                b[0xB0] = 3
+    elif m.w[H] >> 9 & 1:
+        m.w[H] &= ~0x200
+        m.call(PMR, 0)
+        b[0x12EC] = m.w[0x34]
+        m.w[H] |= 0x2000
+    if m.w[F] >> 15 & 1:
+        if not m.io(SR) >> 24 & 1:
+            m.ioset(CTL, 1 << 27)
+    else:
+        m.call(ACK, 0, 0)
+    m.w[F] &= ~0x8000
