@@ -74,10 +74,10 @@ class View:
         self.m, self.size = m, size
 
     def __getitem__(self, o):
-        return self.m.rd(RAM + o if o < 0x10000 else o, self.size)
+        return self.m.rd(RAM + o if o < 0x8000 else o, self.size)
 
     def __setitem__(self, o, v):
-        self.m.wr(RAM + o if o < 0x10000 else o, self.size, v)
+        self.m.wr(RAM + o if o < 0x8000 else o, self.size, v)
 
 
 class Machine:
