@@ -3,7 +3,7 @@
 //! saves the picked index per layer. Here the choice is a PulseAudio or
 //! PipeWire source name; none means the default output.
 
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Ui};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
@@ -100,10 +100,11 @@ impl Picker {
         let mut pick: Option<Option<String>> = None;
         let mut refresh = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Audio source").color(crate::theme::MUTED));
+            crate::theme::label_cell(ui, "Audio source");
             egui::ComboBox::from_id_salt(id)
                 .selected_text(shown)
-                .width(280.0)
+                .width(260.0)
+                .truncate()
                 .show_ui(ui, |ui| {
                     if ui
                         .selectable_label(cur.is_none(), "Default output")
@@ -127,7 +128,7 @@ impl Picker {
                         }
                     }
                 });
-            if crate::theme::link(ui, "Refresh").clicked() {
+            if crate::theme::secondary(ui, "Refresh", true).clicked() {
                 refresh = true;
             }
         });

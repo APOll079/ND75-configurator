@@ -200,8 +200,8 @@ enum Confirm {
 impl Confirm {
     fn question(self) -> &'static str {
         match self {
-            Confirm::DeleteFrame => "Delete current frame?",
-            Confirm::ClearFrame => "Delete current LCD data?",
+            Confirm::DeleteFrame => "Delete this frame?",
+            Confirm::ClearFrame => "Clear this frame?",
         }
     }
 }
@@ -540,87 +540,100 @@ impl Editor {
 
     pub fn section(&mut self, ui: &mut Ui, ctx: &Context) -> bool {
         self.poll(ctx);
-        theme::panel(ui, |ui| {
+        let w = W as f32 * ZOOM;
+        if ui.available_width() >= w + 28.0 + 400.0 {
+            theme::columns(ui, &[w, 400.0], 28.0, |ui, i| match i {
+                0 => {
+                    self.canvas(ui, ctx);
+                    self.history_row(ui);
+                }
+                _ => {
+                    theme::heading(ui, "Draw");
+                    self.tools(ui);
+                    theme::divider(ui);
+                    self.frames_ui(ui, ctx);
+                }
+            });
+        } else {
             theme::heading(ui, "Draw");
-            ui.add_space(4.0);
             self.tools(ui);
-            ui.add_space(8.0);
             self.canvas(ui, ctx);
-            ui.add_space(8.0);
             self.history_row(ui);
-        });
-        ui.add_space(14.0);
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "Frames");
-            ui.add_space(4.0);
-            self.strip(ui, ctx);
-            ui.add_space(6.0);
-            self.frame_buttons(ui);
-            ui.add_space(8.0);
-            self.delay_row(ui);
-            ui.add_space(8.0);
-            self.file_row(ui);
-        });
+            theme::divider(ui);
+            self.frames_ui(ui, ctx);
+        }
         std::mem::take(&mut self.preview_dirty)
     }
 
+    fn frames_ui(&mut self, ui: &mut Ui, ctx: &Context) {
+        let at = format!("{} of {}, up to {MAX_FRAMES}", self.cur + 1, self.len());
+        theme::heading_with(ui, "Frames", &at);
+        self.strip(ui, ctx);
+        self.frame_buttons(ui);
+        ui.add_space(4.0);
+        self.delay_row(ui);
+        theme::divider(ui);
+        self.file_row(ui);
+    }
+
     fn tools(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
+        theme::row(ui, "Tool", |ui| {
             theme::segmented(
                 ui,
-                "",
                 &mut self.tool,
                 &[
                     (Tool::Brush, "Brush"),
                     (Tool::Eraser, "Eraser"),
                     (Tool::Text, "Text"),
                 ],
-            );
-            if self.tool != Tool::Text {
+            )
+        });
+        if self.tool == Tool::Text {
+            theme::row(ui, "Text", |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.text)
+                        .margin(egui::Margin::symmetric(7, 5))
+                        .hint_text("Then click the canvas")
+                        .desired_rows(1)
+                        .desired_width(ui.available_width().min(200.0)),
+                );
+            });
+            theme::slider(ui, "Font size", &mut self.text_size, 8.0..=64.0, &|v| {
+                format!("{} px", v.round())
+            });
+            self.text_size = self.text_size.round();
+        } else {
+            theme::row(ui, "Size", |ui| {
                 theme::segmented(
                     ui,
-                    "",
                     &mut self.size,
                     &[
                         (Size::Fine, "Fine"),
                         (Size::Medium, "Medium"),
                         (Size::Thick, "Thick"),
                     ],
-                );
-            }
-            ui.checkbox(&mut self.grid, "Grid");
-        });
-        if self.tool != Tool::Eraser {
-            ui.add_space(6.0);
-            let open = self.picking.is_some();
-            if colour_button(ui, "Colour", self.colour, open).clicked() {
-                self.picking = if open {
-                    None
-                } else {
-                    Some(PickerState::new(self.colour))
-                };
-            }
-            if let Some(st) = &mut self.picking {
-                ui.add_space(6.0);
-                let (_, done) = colour_picker::picker(ui, st, &mut self.colour);
-                if done {
-                    self.picking = None;
-                }
-            }
-        }
-        if self.tool == Tool::Text {
-            ui.add_space(6.0);
-            ui.add(
-                egui::TextEdit::multiline(&mut self.text)
-                    .hint_text("Text, then click the canvas")
-                    .desired_rows(1)
-                    .desired_width(260.0),
-            );
-            theme::slider(ui, "Font size", &mut self.text_size, 8.0..=64.0, &|v| {
-                format!("{} px", v.round())
+                )
             });
-            self.text_size = self.text_size.round();
         }
+        if self.tool != Tool::Eraser {
+            theme::row(ui, "Colour", |ui| {
+                let open = self.picking.is_some();
+                if colour_button(ui, "Custom", self.colour, open).clicked() {
+                    self.picking = if open {
+                        None
+                    } else {
+                        Some(PickerState::new(self.colour))
+                    };
+                }
+                if let Some(st) = &mut self.picking {
+                    let (_, done) = colour_picker::picker(ui, st, &mut self.colour);
+                    if done {
+                        self.picking = None;
+                    }
+                }
+            });
+        }
+        theme::row(ui, "View", |ui| theme::check(ui, &mut self.grid, "Grid"));
     }
 
     fn canvas(&mut self, ui: &mut Ui, ctx: &Context) {
@@ -691,7 +704,7 @@ impl Editor {
             if theme::secondary(ui, "Redo", !self.redo.is_empty()).clicked() {
                 self.redo();
             }
-            if theme::secondary(ui, "Clear frame", true).clicked() {
+            if theme::danger(ui, "Clear frame", true).clicked() {
                 self.confirm = Some(Confirm::ClearFrame);
             }
         });
@@ -702,10 +715,9 @@ impl Editor {
         if self.confirm != Some(which) {
             return;
         }
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(which.question()).color(TEXT));
-            if theme::primary(ui, "Yes", true).clicked() {
+            if theme::danger(ui, "Yes", true).clicked() {
                 self.confirm = None;
                 match which {
                     Confirm::DeleteFrame => self.delete_frame(),
@@ -768,7 +780,7 @@ impl Editor {
                             egui::FontId::proportional(12.0),
                             if on { TEXT } else { MUTED },
                         );
-                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        if r.clicked() {
                             pick = Some(i);
                         }
                     }
@@ -788,7 +800,7 @@ impl Editor {
             if theme::secondary(ui, "Copy previous", n < MAX_FRAMES).clicked() {
                 self.copy_frame();
             }
-            if theme::secondary(ui, "Delete frame", true).clicked() {
+            if theme::danger(ui, "Delete frame", true).clicked() {
                 self.confirm = Some(Confirm::DeleteFrame);
             }
             if theme::secondary(ui, "Move left", self.cur > 0).clicked() {
@@ -799,17 +811,8 @@ impl Editor {
             }
         });
         self.confirm_row(ui, Confirm::DeleteFrame);
-        ui.label(
-            RichText::new(format!(
-                "Frame {} of {}, up to {}.",
-                self.cur + 1,
-                n,
-                MAX_FRAMES
-            ))
-            .color(MUTED),
-        );
         if n > 60 {
-            ui.label(RichText::new(super::upload_cost(n)).color(MUTED));
+            theme::small(ui, &super::upload_cost(n));
         }
     }
 
@@ -824,11 +827,7 @@ impl Editor {
         // The firmware stores 2 ms ticks and plays nothing faster than MIN_TICKS.
         let floor = MIN_TICKS as u32 * TICK_MS;
         if (MIN_MS as u32) < floor {
-            ui.label(
-                RichText::new(format!("Under {floor} ms plays as {floor}."))
-                    .color(MUTED)
-                    .size(12.0),
-            );
+            theme::small(ui, &format!("Under {floor} ms plays as {floor} ms."));
         }
         let ms = self.delay_ms.round() as u16;
         ui.horizontal(|ui| {
@@ -844,7 +843,7 @@ impl Editor {
     fn file_row(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let ok = !self.busy_files();
-            if theme::secondary(ui, "Import GIF…", ok).clicked() {
+            if theme::secondary(ui, "Import GIF", ok).clicked() {
                 let (tx, rx) = channel();
                 self.import_pick = Some(rx);
                 let ctx = ui.ctx().clone();
@@ -856,7 +855,7 @@ impl Editor {
                     ctx.request_repaint();
                 });
             }
-            if theme::secondary(ui, "Export GIF…", ok).clicked() {
+            if theme::secondary(ui, "Export GIF", ok).clicked() {
                 let (tx, rx) = channel();
                 self.export_pick = Some(rx);
                 let ctx = ui.ctx().clone();

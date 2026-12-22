@@ -4,7 +4,7 @@
 use crate::actions;
 use crate::keyboard::Keyboard;
 use crate::run_editor::{Do, RunEdit};
-use crate::theme::{self, medium, semibold, MUTED, TEXT_2};
+use crate::theme::{self, semibold, MUTED, TEXT_2};
 use crate::worker::{Change, Cmd, Source, Written};
 use eframe::egui::{self, Align2, RichText, ScrollArea, Ui, Vec2};
 use nd75_data::catalog::{
@@ -393,22 +393,25 @@ impl KeymapTab {
                     .unwrap_or_default();
                 self.write = if !mismatch.is_empty() {
                     WriteStatus::Error(format!(
-                        "Written, but slot(s) {} read back differently. Showing what the keyboard has.",
-                        mismatch.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")
+                        "Slot {} read back differently. Showing what the keyboard has.",
+                        mismatch
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ))
                 } else {
                     WriteStatus::Ok(match &p {
                         Pending::Change { layer, to, .. } => format!(
-                            "{} layer: {name} is now {}. Checked by reading it back.",
+                            "{} layer: {name} is now {}.",
                             layer_name(*layer),
                             binding_label(to, legends)
                         ),
-                        Pending::Undo { layer, .. } => format!(
-                            "{} layer restored to how it was before the last change. Checked by reading it back.",
-                            layer_name(*layer)
-                        ),
+                        Pending::Undo { layer, .. } => {
+                            format!("{} layer restored.", layer_name(*layer))
+                        }
                         Pending::Swap { layer, patches } => format!(
-                            "{} layer: {} and {} swapped. Checked by reading it back.",
+                            "{} layer: {} and {} swapped.",
                             layer_name(*layer),
                             self.key_name(layout, legends, patches[0].0),
                             self.key_name(layout, legends, patches[1].0)
@@ -419,14 +422,12 @@ impl KeymapTab {
                             if patches.len() == 1 { "" } else { "s" }
                         ),
                         Pending::Rebind { layer, patches } => format!(
-                            "{} layer: {} macro key{} updated. Checked by reading it back.",
+                            "{} layer: {} macro key{} updated.",
                             layer_name(*layer),
                             patches.len(),
                             if patches.len() == 1 { "" } else { "s" }
                         ),
-                        Pending::Load { file, .. } => format!(
-                            "Loaded {file}. Checked by reading it back."
-                        ),
+                        Pending::Load { file, .. } => format!("Loaded {file}."),
                     })
                 };
                 self.pending = None;
@@ -619,66 +620,57 @@ impl KeymapTab {
         let title = if d.official {
             "Import official profile"
         } else {
-            "Open config"
+            "Load config"
         };
-        egui::Window::new(title)
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([520.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(RichText::new(title).font(semibold(18.0)));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut d.path)
-                            .hint_text("Path to a .json file")
-                            .desired_width(340.0),
-                    );
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (theme::primary(ui, "Open", !d.path.trim().is_empty()).clicked() || enter)
-                        && !d.path.trim().is_empty()
-                    {
-                        open = Some(std::path::PathBuf::from(d.path.trim().trim_matches('"')));
-                    }
-                    if theme::secondary(ui, "Browse", true).clicked() {
-                        browse = true;
+        theme::dialog(ctx, "open-config", title, 480.0, |ui| {
+            ui.horizontal(|ui| {
+                let r = ui.add(
+                    theme::field(&mut d.path)
+                        .hint_text("Path to a .json file")
+                        .desired_width(ui.available_width() - 164.0),
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (theme::primary(ui, "Open", !d.path.trim().is_empty()).clicked() || enter)
+                    && !d.path.trim().is_empty()
+                {
+                    open = Some(std::path::PathBuf::from(d.path.trim().trim_matches('"')));
+                }
+                if theme::secondary(ui, "Browse", true).clicked() {
+                    browse = true;
+                }
+            });
+            ui.add_space(6.0);
+            theme::heading(ui, "Saved configs");
+            if d.files.is_empty() {
+                ui.label(RichText::new("None").color(MUTED));
+            } else {
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    let names: Vec<&str> = d.files.iter().map(|(_, n)| n.as_str()).collect();
+                    if let Some(i) = theme::list_box(ui, "saved-configs", &names, None, 1) {
+                        open = Some(d.files[i].0.clone());
                     }
                 });
-                ui.add_space(8.0);
-                if !d.official {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.name)
-                                .hint_text("Save the keyboard's keymap as…")
-                                .desired_width(340.0),
-                        );
-                        if theme::secondary(ui, "Save preset", !d.name.trim().is_empty()).clicked()
-                        {
-                            save_as = Some(d.name.trim().to_string());
-                        }
-                    });
-                    ui.add_space(8.0);
-                }
-                ui.label(RichText::new("Saved configs").color(MUTED).size(13.5));
-                if d.files.is_empty() {
-                    ui.label(RichText::new("None yet.").color(MUTED));
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        for (p, name) in &d.files {
-                            if theme::link(ui, name).clicked() {
-                                open = Some(p.clone());
-                            }
-                        }
-                    });
-                ui.add_space(8.0);
+            }
+            if !d.official {
+                ui.add_space(6.0);
+                theme::heading(ui, "Save current keymap");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        theme::field(&mut d.name)
+                            .hint_text("Name")
+                            .desired_width(ui.available_width() - 122.0),
+                    );
+                    if theme::secondary(ui, "Save preset", !d.name.trim().is_empty()).clicked() {
+                        save_as = Some(d.name.trim().to_string());
+                    }
+                });
+            }
+            theme::dialog_buttons(ui, |ui| {
                 if theme::secondary(ui, "Cancel", true).clicked() {
                     close = true;
                 }
             });
+        });
         if let Some(name) = save_as {
             if let ReadState::Ok(r) = &self.read {
                 self.config_note = Some(
@@ -785,13 +777,58 @@ impl KeymapTab {
         }
     }
 
+    /// Layer and tester at the left; reading, configs and reset at the right.
+    pub fn toolbar(&mut self, ui: &mut Ui, layout: &LayoutDef, send: &dyn Fn(Cmd)) {
+        theme::segmented(
+            ui,
+            &mut self.layer,
+            &[(Layer::Base, "Base"), (Layer::Fn, "Fn")],
+        );
+        ui.add_space(8.0);
+        if theme::check(ui, &mut self.testing, "Key tester").changed() {
+            self.down.clear();
+            self.seen.clear();
+            self.pulses.clear();
+            self.watcher =
+                (self.testing && !fake_mode()).then(nd75_protocol::input::Watcher::start);
+        }
+        let idle = !self.busy();
+        theme::at_right(ui, |ui| {
+            let at = match &self.read {
+                ReadState::Ok(r) => Some(r.at.clone()),
+                _ => None,
+            };
+            let Some(at) = at else {
+                if theme::primary(ui, "Read from keyboard", idle).clicked() {
+                    self.start_read(send);
+                }
+                return;
+            };
+            if theme::secondary(ui, "Reset base layer", idle).clicked() {
+                self.start_reset(layout);
+            }
+            theme::menu(ui, "Config", true, |ui| {
+                if ui.button("Save").clicked() {
+                    self.save_config();
+                    ui.close();
+                }
+                let can = idle && self.file_rx.is_none();
+                for (text, official) in [("Load", false), ("Import official profile", true)] {
+                    if ui.add_enabled(can, egui::Button::new(text)).clicked() {
+                        self.open_dialog = Some(OpenDialog::new(official));
+                        ui.close();
+                    }
+                }
+            });
+            if theme::secondary(ui, "Read again", idle).clicked() {
+                self.start_read(send);
+            }
+            theme::small(ui, &format!("Read at {at}"));
+        });
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, layout: &LayoutDef, legends: LegendSet, send: &dyn Fn(Cmd)) {
         let ok = matches!(self.read, ReadState::Ok(_));
-        let mut do_read = false;
-        let mut do_save = false;
-        let mut do_reset = false;
-        let mut do_load = false;
-        let mut do_official = false;
         if let Some(rx) = &self.file_rx {
             if let Ok(path) = rx.try_recv() {
                 self.file_rx = None;
@@ -815,85 +852,13 @@ impl KeymapTab {
             }
         }
         self.pump(send);
-        theme::page_header(ui, "Keymap", "", |ui| {
-            if ok && theme::secondary(ui, "Reset base layer", !self.busy()).clicked() {
-                do_reset = true;
-            }
-            if ok
-                && theme::secondary(ui, "Load config", !self.busy() && self.file_rx.is_none())
-                    .clicked()
-            {
-                do_load = true;
-            }
-            if ok
-                && theme::secondary(
-                    ui,
-                    "Import official profile",
-                    !self.busy() && self.file_rx.is_none(),
-                )
-                .clicked()
-            {
-                do_official = true;
-            }
-            if ok && theme::secondary(ui, "Save config", true).clicked() {
-                do_save = true;
-            }
-            let label = if ok {
-                "Read again"
-            } else {
-                "Read from keyboard"
-            };
-            if theme::secondary(ui, label, !self.busy()).clicked() {
-                do_read = true;
-            }
-        });
-        if do_read {
-            self.start_read(send);
-        }
-        if do_save {
-            self.save_config();
-        }
-        if do_reset {
-            self.start_reset(layout);
-        }
-        if do_load || do_official {
-            self.open_dialog = Some(OpenDialog::new(do_official));
-        }
         self.open_dialog_ui(ui.ctx(), layout);
-        ui.add_space(14.0);
-
-        ui.horizontal(|ui| {
-            let mut fn_on = self.layer == Layer::Fn;
-            if theme::segmented(ui, "Layer", &mut fn_on, &[(false, "Base"), (true, "Fn")]) {
-                self.layer = if fn_on { Layer::Fn } else { Layer::Base };
-            }
-            let mut tester = self.testing;
-            if theme::segmented(
-                ui,
-                "Key tester",
-                &mut tester,
-                &[(false, "Off"), (true, "On")],
-            ) {
-                self.testing = tester;
-                self.down.clear();
-                self.seen.clear();
-                self.pulses.clear();
-                self.watcher = (tester && !fake_mode()).then(nd75_protocol::input::Watcher::start);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let t = match &self.read {
-                    ReadState::Ok(r) => format!("Read from the keyboard at {}", r.at),
-                    ReadState::Reading => "Reading…".into(),
-                    ReadState::Error(_) => String::new(),
-                    ReadState::Idle => "Not read from the keyboard yet".into(),
-                };
-                ui.label(RichText::new(t).color(MUTED));
-            });
-        });
-        ui.add_space(6.0);
         // Messages go above the board, where they're seen without scrolling.
         if let ReadState::Error(e) = &self.read {
             theme::note(ui, false, &format!("Couldn't read the keymap: {e}"));
+        }
+        if matches!(self.read, ReadState::Reading) {
+            theme::note(ui, true, "Reading");
         }
         if let Some((ok, t)) = &self.config_note {
             theme::note(ui, *ok, t);
@@ -904,7 +869,7 @@ impl KeymapTab {
                 ui,
                 false,
                 &format!(
-                    "{missing} key{} on the {} layer play a macro that isn't there. Rebind {} or write more macros.",
+                    "{missing} key{} on the {} layer play a missing macro. Rebind {}.",
                     if missing == 1 { "" } else { "s" },
                     layer_name(self.layer).to_lowercase(),
                     if missing == 1 { "it" } else { "them" },
@@ -916,12 +881,12 @@ impl KeymapTab {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} key{} on the {} layer play a macro with an older run mode.",
+                        "{} key{} on the {} layer use an old run mode.",
                         stale.len(),
                         if stale.len() == 1 { "" } else { "s" },
                         layer_name(self.layer).to_lowercase()
                     ))
-                    .color(MUTED),
+                    .color(TEXT_2),
                 );
                 if theme::secondary(ui, "Update keys", true).clicked() {
                     self.picker = None;
@@ -1028,7 +993,7 @@ impl KeymapTab {
             if !matches!(self.read, ReadState::Reading) {
                 if let Some(k) = layout.keys.iter().find(|k| k.slot == slot) {
                     let k = k.clone();
-                    ui.add_space(18.0);
+                    ui.add_space(8.0);
                     self.details(ui, &k, legends);
                 }
             }
@@ -1155,79 +1120,60 @@ impl KeymapTab {
         let mut open_run = false;
         let mut reset_key = false;
         let mut run_do = Do::Nothing;
-        theme::card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width().min(760.0));
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width().min(620.0));
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{}{}",
-                        printed.label,
-                        printed
-                            .sublabel
-                            .as_deref()
-                            .map(|s| format!(" {s}"))
-                            .unwrap_or_default()
-                    ))
-                    .font(semibold(17.0)),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "slot {} (page {}, position {})",
+                let name = match &printed.sublabel {
+                    Some(s) => format!("{} {s}", printed.label),
+                    None => printed.label.clone(),
+                };
+                ui.label(RichText::new(name).font(semibold(14.0)));
+                theme::small(
+                    ui,
+                    &format!(
+                        "Slot {}, page {}, position {}",
                         k.slot, k.page, k.page_number
-                    ))
-                    .color(MUTED)
-                    .size(13.5),
+                    ),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::link(ui, "Close").clicked() {
+                theme::at_right(ui, |ui| {
+                    if theme::quiet(ui, "Close", true).clicked() {
                         close = true;
                     }
                 });
             });
-            ui.add_space(6.0);
-            egui::Grid::new("key-details")
-                .num_columns(2)
-                .spacing([24.0, 6.0])
-                .show(ui, |ui| {
-                    for (name, layer, built) in [
-                        ("Base layer", Layer::Base, None),
-                        ("Fn layer", Layer::Fn, fn_default(k.slot).map(|d| d.name)),
-                    ] {
-                        ui.label(RichText::new(name).color(MUTED));
-                        match read.map(|r| (r.map(layer).get(k.slot).copied(), r.raw(layer))) {
-                            None => {
-                                ui.label(RichText::new("not read").color(theme::FAINT));
-                            }
-                            Some((b, raw)) => {
-                                let bytes = hex(read_slot_bytes(raw, k.slot));
-                                ui.horizontal(|ui| {
-                                    match b {
-                                        Some(b) if !is_unbound(&b) => {
-                                            ui.label(binding_label(&b, legends));
-                                        }
-                                        _ => {
-                                            let t = built
-                                                .map(|n| format!("{n} (built in)"))
-                                                .unwrap_or_else(|| "default".into());
-                                            ui.label(RichText::new(t).color(TEXT_2));
-                                        }
-                                    }
-                                    ui.label(RichText::new(bytes).monospace().color(theme::FAINT));
-                                });
-                            }
-                        }
-                        ui.end_row();
+            let rows: Vec<Vec<String>> = [
+                (Layer::Base, None),
+                (Layer::Fn, fn_default(k.slot).map(|d| d.name)),
+            ]
+            .into_iter()
+            .map(|(layer, built)| {
+                let mut row = vec![layer_name(layer).to_owned()];
+                match read {
+                    None => row.push("Not read".into()),
+                    Some(r) => {
+                        row.push(match r.map(layer).get(k.slot) {
+                            Some(b) if !is_unbound(b) => binding_label(b, legends),
+                            _ => built
+                                .map_or_else(|| "Default".into(), |n| format!("{n} (built in)")),
+                        });
+                        row.push(hex(read_slot_bytes(r.raw(layer), k.slot)));
                     }
-                });
-            ui.add_space(10.0);
+                }
+                row
+            })
+            .collect();
+            theme::table(
+                ui,
+                &[
+                    ("Layer", 0.6, false),
+                    ("Sends", 2.0, false),
+                    ("Bytes", 1.0, true),
+                ],
+                &rows,
+            );
+            ui.add_space(4.0);
             let disabled: Option<String> = if self.layer == Layer::Fn && is_fn_locked(k.slot) {
-                Some(match fn_default(k.slot) {
-                    Some(d) => format!(
-                        "Fn + this key is {}, built into the keyboard and can't be changed. The base layer can.",
-                        d.name
-                    ),
-                    None => "Built into the keyboard and can't be changed. The base layer can.".into(),
-                })
+                Some("Built into the keyboard. Only the base layer can change.".into())
             } else if read.is_none() {
                 Some("Read from the keyboard first.".into())
             } else {
@@ -1241,23 +1187,20 @@ impl KeymapTab {
                     )
                 })
             };
+            let editing = self.run.as_ref().is_some_and(|r| r.slot == k.slot);
             match disabled {
                 Some(t) => {
                     ui.label(RichText::new(t).color(MUTED));
                 }
+                None if editing => {}
                 None => {
-                    let label =
-                        format!("Change on {} layer", layer_name(self.layer).to_lowercase());
-                    let off_stock = self.layer == Layer::Base
-                        && read.is_some_and(|r| {
-                            let now = read_slot_bytes(&r.raw_base, k.slot);
-                            now != [0; 4] && now != default_bytes(&k.default_base)
-                        });
                     ui.horizontal(|ui| {
-                        if theme::primary(ui, &label, true).clicked() {
+                        if theme::secondary(ui, "Change", true).clicked() {
                             change = true;
                         }
-                        if off_stock && theme::secondary(ui, "Reset to stock", true).clicked() {
+                        if off_stock(read, self.layer, k)
+                            && theme::secondary(ui, "Reset to stock", true).clicked()
+                        {
                             reset_key = true;
                         }
                         if theme::secondary(ui, "Run on this PC", true).clicked() {
@@ -1453,8 +1396,14 @@ impl KeymapTab {
         let screen = ctx.content_rect();
         let width = 600.0_f32.min(screen.width() - 40.0);
 
+        let stock = match &self.read {
+            ReadState::Ok(r) => off_stock(Some(r), self.layer, k),
+            _ => false,
+        };
         let mut picked: Option<KeyBinding> = None;
         let mut close = false;
+        let mut reset_key = false;
+        let mut open_run = false;
         let id = egui::Id::new("key-picker");
         let modal = egui::Modal::new(id)
             .area(
@@ -1466,50 +1415,55 @@ impl KeymapTab {
                 egui::Frame::new()
                     .fill(theme::SURFACE)
                     .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
-                    .inner_margin(egui::Margin::symmetric(24, 20)),
+                    .inner_margin(egui::Margin::symmetric(20, 14)),
             )
             .backdrop_color(egui::Color32::from_black_alpha(60))
             .show(ctx, |ui| {
-                ui.set_width(width - 48.0);
-                ui.set_height(screen.height() - 40.0);
+                ui.set_width(width - 40.0);
+                ui.set_height(screen.height() - 28.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Change {}", printed.label)).font(semibold(22.0)),
+                        RichText::new(format!(
+                            "{}, {} layer",
+                            printed.label,
+                            layer_name(self.layer)
+                        ))
+                        .font(semibold(16.0)),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::link(ui, "Close").clicked() {
+                    theme::at_right(ui, |ui| {
+                        if theme::secondary(ui, "Close", true).clicked() {
                             close = true;
+                        }
+                        if theme::secondary(ui, "Run on this PC", true).clicked() {
+                            open_run = true;
+                        }
+                        if stock && theme::secondary(ui, "Reset to stock", true).clicked() {
+                            reset_key = true;
                         }
                     });
                 });
-                let now = match current {
-                    Some(b) if !is_unbound(&b) => format!("sends {}", binding_label(&b, legends)),
-                    _ => "does its default".into(),
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "{} layer, slot {}. Right now it {now}.",
-                        layer_name(self.layer),
-                        k.slot
-                    ))
-                    .color(TEXT_2),
-                );
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Hold with").color(MUTED));
-                    for (name, bit) in COMBO_MODIFIERS {
-                        let mut on = pk.mods & bit != 0;
-                        if ui.checkbox(&mut on, name).changed() {
-                            pk.mods ^= bit;
-                        }
-                    }
-                });
                 ui.add_space(4.0);
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut pk.search)
-                        .hint_text("Search: esc, vol, play, F13")
-                        .desired_width(f32::INFINITY),
-                );
+                let now = match current {
+                    Some(b) if !is_unbound(&b) => binding_label(&b, legends),
+                    _ => "Default".into(),
+                };
+                theme::row(ui, "Now", |ui| {
+                    ui.horizontal(|ui| ui.label(now));
+                });
+                theme::row(ui, "Hold with", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        for (name, bit) in COMBO_MODIFIERS {
+                            let mut on = pk.mods & bit != 0;
+                            if theme::check(ui, &mut on, name).changed() {
+                                pk.mods ^= bit;
+                            }
+                        }
+                    });
+                });
+                let r = theme::row(ui, "Search", |ui| {
+                    ui.add(theme::field(&mut pk.search).desired_width(f32::INFINITY))
+                });
                 // Ask until it sticks: the first frame of a modal can lose it.
                 if pk.focus {
                     if r.has_focus() {
@@ -1520,49 +1474,7 @@ impl KeymapTab {
                     }
                 }
                 ui.add_space(4.0);
-                egui::CollapsingHeader::new(
-                    RichText::new("Three taps (experimental)").color(MUTED),
-                )
-                .id_salt("tap-seq")
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Taps up to three keys in a row. Untested on hardware; undo if it misbehaves.",
-                        )
-                        .color(theme::FAINT)
-                        .size(13.0),
-                    );
-                    ui.horizontal(|ui| {
-                        for (i, tap) in pk.taps.iter_mut().enumerate() {
-                            let shown = tap_keys
-                                .iter()
-                                .find(|(_, u)| u == tap)
-                                .map_or("none", |(l, _)| l.as_str());
-                            egui::ComboBox::from_id_salt(("tap", i))
-                                .selected_text(shown)
-                                .width(110.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(tap, 0, "none");
-                                    for (l, u) in &tap_keys {
-                                        ui.selectable_value(tap, *u, l);
-                                    }
-                                });
-                        }
-                        let any = pk.taps.iter().any(|u| *u != 0);
-                        if ui
-                            .add_enabled(any, egui::Button::new("Use these taps"))
-                            .clicked()
-                        {
-                            picked = Some(KeyBinding {
-                                page: KeyPage::TapSequence,
-                                usage_low: pk.taps[0],
-                                usage_high: pk.taps[1],
-                                modifiers: pk.taps[2],
-                            });
-                        }
-                    });
-                });
-                ui.add_space(8.0);
+                theme::rule(ui);
                 let mods = pk.mods;
                 let shown: Vec<(&CatalogGroup, Vec<&CatalogEntry>)> = groups
                     .into_iter()
@@ -1590,36 +1502,63 @@ impl KeymapTab {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for (g, entries) in shown {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(g.name).font(medium(14.0)).color(MUTED));
-                            if let Some(n) = g.note {
-                                ui.label(RichText::new(n).color(theme::FAINT).size(13.0));
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                for e in entries {
-                                    let label = format!("{mod_prefix}{}", e.label);
-                                    let b = with_modifiers(e, mods);
-                                    let is_now = current == Some(b);
-                                    let btn = egui::Button::new(RichText::new(label).size(14.0))
-                                        .min_size(Vec2::new(44.0, 30.0))
-                                        .fill(if is_now {
-                                            egui::Color32::from_rgb(0xf6, 0xd8, 0xc6)
-                                        } else {
-                                            egui::Color32::TRANSPARENT
+                            theme::row(ui, g.name, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                                    for e in entries {
+                                        let b = with_modifiers(e, mods);
+                                        let mut btn =
+                                            egui::Button::new(format!("{mod_prefix}{}", e.label))
+                                                .min_size(Vec2::new(36.0, theme::CTL_H));
+                                        if current == Some(b) {
+                                            btn = btn.fill(theme::SELECT);
+                                        }
+                                        let mut r = ui.add(btn);
+                                        if let Some(n) = &e.note {
+                                            r = r.on_hover_text(n);
+                                        }
+                                        if r.clicked() {
+                                            picked = Some(b);
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(2.0);
+                            theme::rule(ui);
+                        }
+                        if mods == 0 && pk.search.is_empty() {
+                            theme::row(ui, "Three taps", |ui| {
+                                ui.horizontal(|ui| {
+                                    for (i, tap) in pk.taps.iter_mut().enumerate() {
+                                        let shown = tap_keys
+                                            .iter()
+                                            .find(|(_, u)| u == tap)
+                                            .map_or("None", |(l, _)| l.as_str());
+                                        egui::ComboBox::from_id_salt(("tap", i))
+                                            .selected_text(shown)
+                                            .width(100.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(tap, 0, "None");
+                                                for (l, u) in &tap_keys {
+                                                    ui.selectable_value(tap, *u, l);
+                                                }
+                                            });
+                                    }
+                                    let any = pk.taps.iter().any(|u| *u != 0);
+                                    if theme::secondary(ui, "Use", any).clicked() {
+                                        picked = Some(KeyBinding {
+                                            page: KeyPage::TapSequence,
+                                            usage_low: pk.taps[0],
+                                            usage_high: pk.taps[1],
+                                            modifiers: pk.taps[2],
                                         });
-                                    let mut r = ui.add(btn);
-                                    if let Some(n) = &e.note {
-                                        r = r.on_hover_text(n);
                                     }
-                                    if r.clicked() {
-                                        picked = Some(b);
-                                    }
-                                }
+                                });
+                                theme::small(ui, "Experimental, untested on hardware.");
                             });
                         }
                         if total == 0 {
-                            ui.label(RichText::new("Nothing matches.").color(MUTED));
+                            ui.label(RichText::new("No matches").color(MUTED));
                         }
                     });
             });
@@ -1638,6 +1577,16 @@ impl KeymapTab {
         if close {
             self.picker = None;
             self.selected = None;
+        } else if reset_key {
+            let k = k.clone();
+            self.start_reset_key(&k);
+            self.selected = None;
+        } else if open_run {
+            // The editor sits under the board, with the key's details.
+            let slot = k.slot;
+            let existing = self.bound_action(slot);
+            self.picker = None;
+            self.run = Some(RunEdit::new(slot, existing.as_ref()));
         }
     }
 
@@ -1693,185 +1642,153 @@ impl KeymapTab {
         let mut confirm = false;
         let mut cancel = false;
         let mut save = false;
-        egui::Modal::new(egui::Id::new("confirm-change"))
-            .frame(theme::card_frame().inner_margin(egui::Margin::same(26)))
-            .show(ctx, |ui| {
-                ui.set_width(520.0);
-                let title = match &p {
-                    Pending::Change { .. } => "Change this key?",
-                    Pending::Undo { .. } => "Undo the last change?",
-                    Pending::Reset { patches } if patches.len() == 1 => "Reset this key?",
-                    Pending::Reset { .. } => "Reset the base layer?",
-                    Pending::Swap { .. } => "Swap these keys?",
-                    Pending::Rebind { .. } => "Update the macro keys?",
-                    Pending::Load { official: true, .. } => "Import this profile?",
-                    Pending::Load { .. } => "Load this config?",
-                };
-                ui.label(RichText::new(title).font(semibold(20.0)));
-                if let Some(k) = key {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} on the {} layer (slot {}, page {}, position {})",
-                            printed_legend(k, legends).label,
-                            layer_name(p.layer()).to_lowercase(),
-                            k.slot,
-                            k.page,
-                            k.page_number
-                        ))
-                        .color(TEXT_2),
-                    );
-                }
-                ui.add_space(12.0);
-                if let Pending::Load { file, layer, changed, next, skipped, .. } = &p {
-                    ui.label(RichText::new(file).color(TEXT_2));
-                    ui.add_space(6.0);
+        let title = match &p {
+            Pending::Change { .. } => "Change this key?",
+            Pending::Undo { .. } => "Undo the last change?",
+            Pending::Reset { patches } if patches.len() == 1 => "Reset this key?",
+            Pending::Reset { .. } => "Reset the base layer?",
+            Pending::Swap { .. } => "Swap these keys?",
+            Pending::Rebind { .. } => "Update the macro keys?",
+            Pending::Load { official: true, .. } => "Import this profile?",
+            Pending::Load { .. } => "Load this config?",
+        };
+        theme::dialog(ctx, "confirm-change", title, 460.0, |ui| {
+            let layer = layer_name(p.layer());
+            const DIFF: [(&str, f32, bool); 3] = [
+                ("Key", 0.8, false),
+                ("Now", 1.0, false),
+                ("New", 1.0, false),
+            ];
+            const BYTES: [(&str, f32, bool); 3] =
+                [("Key", 1.0, false), ("Now", 1.0, true), ("New", 1.0, true)];
+            match &p {
+                Pending::Load {
+                    file,
+                    changed,
+                    next,
+                    skipped,
+                    ..
+                } => {
                     let keys = |n: usize| format!("{n} key{}", if n == 1 { "" } else { "s" });
-                    let mut lines = vec![format!("{} layer: {} change.", layer_name(*layer), keys(*changed))];
-                    if let Some((_, n)) = next {
-                        lines.push(format!("Fn layer: {} change, written right after.", keys(*n)));
-                    }
-                    if busy && next.is_none() && *layer == Layer::Fn {
-                        lines.push("Base layer written.".into());
-                    }
-                    for l in lines {
-                        ui.label(l);
-                    }
+                    ui.label(RichText::new(file).color(TEXT_2));
+                    ui.label(match next {
+                        Some((_, n)) => {
+                            format!("{layer} layer: {}. Fn layer: {}.", keys(*changed), keys(*n))
+                        }
+                        None => format!("{layer} layer: {}.", keys(*changed)),
+                    });
                     if !load_rows.is_empty() {
-                        ui.add_space(6.0);
-                        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                            egui::Grid::new("load-diff").num_columns(3).spacing([20.0, 5.0]).show(ui, |ui| {
-                                ui.label(RichText::new("Key").color(MUTED));
-                                ui.label(RichText::new("Now").color(MUTED));
-                                ui.label(RichText::new("New").color(MUTED));
-                                ui.end_row();
-                                for (k, a, b) in &load_rows {
-                                    ui.label(k);
-                                    ui.label(a);
-                                    ui.label(b);
-                                    ui.end_row();
-                                }
-                            });
-                        });
+                        let rows: Vec<Vec<String>> = load_rows
+                            .iter()
+                            .map(|(k, a, b)| vec![k.clone(), a.clone(), b.clone()])
+                            .collect();
+                        ScrollArea::vertical()
+                            .id_salt("load-diff")
+                            .max_height(200.0)
+                            .show(ui, |ui| theme::table(ui, &DIFF, &rows));
                     }
                     if !skipped.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Left as they are:").color(MUTED));
-                        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                            for t in skipped {
-                                ui.label(RichText::new(t).size(13.5));
-                            }
-                        });
+                        ui.add_space(4.0);
+                        theme::heading(ui, "Left as they are");
+                        ScrollArea::vertical()
+                            .id_salt("load-skipped")
+                            .max_height(110.0)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                for t in skipped {
+                                    ui.label(RichText::new(t).size(13.0));
+                                }
+                            });
                     }
                     ui.add_space(4.0);
-                    ui.label(RichText::new("No undo. Save the current config first.").color(MUTED).size(13.5));
-                } else if let Some(patches) = match &p {
-                    Pending::Reset { patches }
-                    | Pending::Swap { patches, .. }
-                    | Pending::Rebind { patches, .. } => Some(patches),
-                    _ => None,
-                } {
-                    let text = if matches!(p, Pending::Rebind { .. }) {
-                        format!(
-                            "These keys play their macro with the run mode set in the Macros tab. {} layer.",
-                            layer_name(p.layer())
-                        )
-                    } else if matches!(p, Pending::Swap { .. }) {
-                        format!(
-                            "These two keys trade places on the {} layer.",
-                            layer_name(p.layer()).to_lowercase()
-                        )
-                    } else {
-                        format!(
-                            "{} key{} on the base layer {} back to stock. The Fn layer isn't touched.",
-                            patches.len(),
-                            if patches.len() == 1 { "" } else { "s" },
-                            if patches.len() == 1 { "goes" } else { "go" }
-                        )
-                    };
-                    ui.label(RichText::new(text).color(TEXT_2));
-                    ui.add_space(8.0);
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                        egui::Grid::new("reset-grid").num_columns(3).spacing([20.0, 5.0]).show(ui, |ui| {
-                            ui.label(RichText::new("Key").color(MUTED));
-                            ui.label(RichText::new("Now").color(MUTED));
-                            ui.label(RichText::new("New").color(MUTED));
-                            ui.end_row();
-                            for (slot, old, new) in patches {
-                                let name = layout
-                                    .keys
-                                    .iter()
-                                    .find(|k| k.slot == *slot)
-                                    .map(|k| printed_legend(k, legends).label)
-                                    .unwrap_or_else(|| format!("slot {slot}"));
-                                ui.label(name);
-                                ui.label(RichText::new(hex(*old)).monospace());
-                                ui.label(RichText::new(hex(*new)).monospace());
-                                ui.end_row();
-                            }
-                        });
-                    });
-                } else {
-                    egui::Grid::new("confirm-grid").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
-                        if let Some(from) = from {
-                            ui.label(RichText::new("Now").color(MUTED));
-                            ui.label(RichText::new(hex(from)).monospace());
-                            ui.end_row();
+                    ui.label("This can't be undone. Save the current config first.");
+                }
+                Pending::Reset { patches }
+                | Pending::Swap { patches, .. }
+                | Pending::Rebind { patches, .. } => {
+                    ui.label(RichText::new(format!("{layer} layer")).color(TEXT_2));
+                    let rows: Vec<Vec<String>> = patches
+                        .iter()
+                        .map(|(slot, old, new)| {
+                            vec![self.key_name(layout, legends, *slot), hex(*old), hex(*new)]
+                        })
+                        .collect();
+                    ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| theme::table(ui, &BYTES, &rows));
+                }
+                Pending::Change { .. } | Pending::Undo { .. } => {
+                    if let Some(k) = key {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}, {layer} layer, slot {}",
+                                printed_legend(k, legends).label,
+                                k.slot
+                            ))
+                            .color(TEXT_2),
+                        );
+                    }
+                    let mut rows = Vec::new();
+                    if let Some(from) = from {
+                        let b = nd75_protocol::keymap::decode_binding(from);
+                        let sends = if is_unbound(&b) {
+                            "Default".into()
+                        } else {
+                            binding_label(&b, legends)
+                        };
+                        rows.push(vec!["Now".to_owned(), sends, hex(from)]);
+                    }
+                    match &p {
+                        Pending::Change { to, .. } => rows.push(vec![
+                            "New".to_owned(),
+                            binding_label(to, legends),
+                            hex(encode_binding(to)),
+                        ]),
+                        _ => {
+                            ui.label(format!(
+                                "The {layer} layer goes back to how it was before your last change."
+                            ));
+                            rows.clear();
                         }
-                        ui.label(RichText::new("New").color(MUTED));
-                        match &p {
-                            Pending::Change { to, .. } => {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(hex(encode_binding(to))).monospace());
-                                    ui.add_space(8.0);
-                                    ui.label(RichText::new(binding_label(to, legends)).font(medium(15.0)));
-                                });
-                            }
-                            _ => {
-                                ui.label("the whole layer as it was before your last change");
-                            }
-                        }
-                        ui.end_row();
+                    }
+                    if !rows.is_empty() {
+                        theme::table(
+                            ui,
+                            &[
+                                ("", 0.5, false),
+                                ("Sends", 1.6, false),
+                                ("Bytes", 1.0, true),
+                            ],
+                            &rows,
+                        );
+                    }
+                }
+            }
+            match &self.write {
+                WriteStatus::Busy(step) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(*step).color(MUTED));
                     });
                 }
-                ui.add_space(12.0);
-                let how = match p {
-                    Pending::Change { .. } => "Only these 4 bytes change.",
-                    _ => "",
-                };
-                if !how.is_empty() {
-                    ui.label(RichText::new(how).color(MUTED).size(13.5));
+                WriteStatus::Error(e) => theme::note(ui, false, e),
+                _ => {}
+            }
+            if let Some((ok, t)) = &self.config_note {
+                theme::note(ui, *ok, t);
+            }
+            theme::dialog_buttons(ui, |ui| {
+                if theme::primary(ui, "Write to keyboard", !busy).clicked() {
+                    confirm = true;
                 }
-                match &self.write {
-                    WriteStatus::Busy(step) => {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new(format!("{step}…")).color(MUTED));
-                        });
-                    }
-                    WriteStatus::Error(e) => {
-                        ui.add_space(6.0);
-                        theme::note(ui, false, e);
-                    }
-                    _ => {}
+                if theme::secondary(ui, "Save config first", !busy).clicked() {
+                    save = true;
                 }
-                if let Some((ok, t)) = &self.config_note {
-                    ui.add_space(4.0);
-                    theme::note(ui, *ok, t);
+                if theme::secondary(ui, "Cancel", !busy).clicked() {
+                    cancel = true;
                 }
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    if theme::primary(ui, "Write to keyboard", !busy).clicked() {
-                        confirm = true;
-                    }
-                    if theme::secondary(ui, "Save config first", !busy).clicked() {
-                        save = true;
-                    }
-                    if !busy && theme::link(ui, "Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
             });
+        });
         if save {
             self.save_config();
         }
@@ -1910,6 +1827,15 @@ impl KeymapTab {
             });
         }
     }
+}
+
+/// A base-layer key that sends something other than its stock binding.
+fn off_stock(read: Option<&Read>, layer: Layer, k: &PhysicalKey) -> bool {
+    layer == Layer::Base
+        && read.is_some_and(|r| {
+            let now = read_slot_bytes(&r.raw_base, k.slot);
+            now != [0; 4] && now != default_bytes(&k.default_base)
+        })
 }
 
 /// The bytes the official tool stores for a key's default: modifiers as a

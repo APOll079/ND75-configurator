@@ -1,10 +1,10 @@
 //! Settings tab. Port of `SettingsView.tsx` (without screen language).
 
 use crate::keyboard::CaseColor;
-use crate::theme::{self, medium, MUTED};
+use crate::theme;
 use crate::worker::Cmd;
 use chrono::{Datelike, Timelike};
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, Ui};
 use nd75_data::layout::Variant;
 use nd75_data::legends::LegendSet;
 use nd75_protocol::config::{time_sync_payload, ClockTime};
@@ -21,8 +21,8 @@ pub const DEBOUNCE_OPTIONS: [(u8, &str); 5] = [
     (4, "13-14 ms"),
     (5, "17-18 ms"),
 ];
-pub const SLEEP_NOTE: &str = "About 1, 5 or 30 minutes. Wireless only.";
-pub const DEBOUNCE_NOTE: &str = "Approximate. Lower is faster.";
+pub const SLEEP_NOTE: &str = "Approximate. Wireless only.";
+pub const DEBOUNCE_NOTE: &str = "Approximate.";
 
 /// What the window's close button does when a tray icon is available.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -133,6 +133,7 @@ impl SettingsTab {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
         ui: &mut Ui,
@@ -141,24 +142,23 @@ impl SettingsTab {
         case: &mut CaseColor,
         close: Option<&mut CloseAction>,
         send: &dyn Fn(Cmd),
+        login: &mut dyn FnMut(&mut Ui),
     ) {
-        theme::page_header(ui, "Settings", "", |_| {});
-        ui.add_space(10.0);
-
-        self.device_panel(ui, send);
-        ui.add_space(22.0);
-        Self::appearance_panel(ui, variant, legends, case, close);
+        let mut close = close;
+        theme::columns(ui, &[560.0, 560.0], 40.0, |ui, i| match i {
+            0 => self.device(ui, send),
+            _ => {
+                Self::appearance(ui, variant, legends, case, close.as_deref_mut());
+                login(ui);
+            }
+        });
     }
 
-    fn device_panel(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
-        let config = |what: &'static str, payload, results: &mut HashMap<_, _>| {
-            results.remove(what);
-            send(Cmd::Config { what, payload });
-        };
-
-        theme::panel(ui, |ui| {
-            row(ui, "Sync clock", "", |ui| {
-                if theme::primary(ui, "Sync", true).clicked() {
+    fn device(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
+        theme::heading(ui, "Keyboard");
+        theme::row(ui, "Clock", |ui| {
+            ui.horizontal(|ui| {
+                if theme::secondary(ui, "Sync", true).clicked() {
                     let n = chrono::Local::now();
                     let t = ClockTime {
                         year: n.year() as u16,
@@ -169,130 +169,120 @@ impl SettingsTab {
                         second: n.second() as u8,
                         weekday: n.weekday().num_days_from_sunday() as u8,
                     };
-                    config("clock", time_sync_payload(&t), &mut self.results);
+                    self.results.remove("clock");
+                    send(Cmd::Config {
+                        what: "clock",
+                        payload: time_sync_payload(&t),
+                    });
                 }
-                self.result(ui, "clock", "Synced.");
+                self.result(ui, "clock", "Synced");
             });
-
-            row(ui, "Sleep", SLEEP_NOTE, |ui| {
-                theme::segmented(ui, "", &mut self.sleep, &SLEEP_OPTIONS);
+        });
+        theme::row(ui, "Sleep", |ui| {
+            ui.horizontal(|ui| {
+                theme::segmented(ui, &mut self.sleep, &SLEEP_OPTIONS);
                 if theme::secondary(ui, "Apply", true).clicked() {
                     self.results.remove("sleep");
                     send(Cmd::SetSleep(self.sleep));
                 }
-                self.result(ui, "sleep", "Applied.");
+                self.result(ui, "sleep", "Applied");
             });
-
-            for (i, flag) in Flag::ALL.into_iter().enumerate() {
-                let (title, body) = match flag {
-                    Flag::WinLock => (
-                        "Windows key lock",
-                        "Windows mode only. Lost at power-off; Fn+Win on the keyboard keeps it.",
-                    ),
-                    Flag::FnLatch => ("Fn key", ""),
-                    Flag::BlockAltTab => ("Block Alt+Tab", "Resets when the keyboard loses power."),
-                    Flag::BlockAltF4 => ("Block Alt+F4", "Resets when the keyboard loses power."),
-                };
-                row(ui, title, body, |ui| {
-                    let mut on = self.flags[i];
-                    let opts: &[(bool, &str)] = if flag == Flag::FnLatch {
-                        &[(false, "Momentary"), (true, "Toggle")]
-                    } else {
-                        &[(false, "Off"), (true, "On")]
-                    };
-                    if theme::segmented(ui, "", &mut on, opts) {
-                        self.results.remove("flags");
-                        self.last_flag = Some(i);
-                        send(Cmd::SetFlag(flag, on));
-                    }
-                    self.flags[i] = on;
-                    if self.last_flag == Some(i) {
-                        self.result(ui, "flags", "Applied.");
-                    }
-                });
-            }
-
-            row(ui, "Key debounce", DEBOUNCE_NOTE, |ui| {
-                theme::segmented(ui, "", &mut self.debounce, &DEBOUNCE_OPTIONS);
+            theme::hint(ui, SLEEP_NOTE);
+        });
+        theme::row(ui, "Debounce", |ui| {
+            ui.horizontal(|ui| {
+                theme::segmented(ui, &mut self.debounce, &DEBOUNCE_OPTIONS);
                 if theme::secondary(ui, "Apply", true).clicked() {
                     self.results.remove("debounce");
                     send(Cmd::SetDebounce(self.debounce));
                 }
-                self.result(ui, "debounce", "Applied.");
             });
+            self.result(ui, "debounce", "Applied");
+            theme::hint(ui, DEBOUNCE_NOTE);
+        });
+        theme::row(ui, "Fn key", |ui| {
+            ui.horizontal(|ui| self.flag(ui, Flag::FnLatch, send));
+        });
+        theme::row(ui, "Block", |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for f in [Flag::WinLock, Flag::BlockAltTab, Flag::BlockAltF4] {
+                ui.horizontal(|ui| self.flag(ui, f, send));
+            }
+            theme::small(
+                ui,
+                "Cleared at power-off, except a Windows key lock set with Fn+Win.",
+            );
+            theme::small(ui, "The Windows key lock works in Windows mode only.");
         });
     }
 
-    fn appearance_panel(
+    /// One settings-page flag, written as soon as it is changed.
+    fn flag(&mut self, ui: &mut Ui, flag: Flag, send: &dyn Fn(Cmd)) {
+        let Some(i) = Flag::ALL.iter().position(|f| *f == flag) else {
+            return;
+        };
+        let mut on = self.flags[i];
+        let changed = match flag {
+            Flag::FnLatch => {
+                theme::segmented(ui, &mut on, &[(false, "Momentary"), (true, "Toggle")])
+            }
+            Flag::WinLock => theme::check(ui, &mut on, "Windows key").changed(),
+            Flag::BlockAltTab => theme::check(ui, &mut on, "Alt+Tab").changed(),
+            Flag::BlockAltF4 => theme::check(ui, &mut on, "Alt+F4").changed(),
+        };
+        if changed {
+            self.results.remove("flags");
+            self.last_flag = Some(i);
+            send(Cmd::SetFlag(flag, on));
+        }
+        self.flags[i] = on;
+        if self.last_flag == Some(i) {
+            self.result(ui, "flags", "Applied");
+        }
+    }
+
+    fn appearance(
         ui: &mut Ui,
         variant: &mut Variant,
         legends: &mut LegendSet,
         case: &mut CaseColor,
         close: Option<&mut CloseAction>,
     ) {
-        ui.label(RichText::new("Appearance").font(theme::semibold(18.0)));
-        ui.add_space(8.0);
-        theme::panel(ui, |ui| {
-            row(ui, "Layout", "", |ui| {
+        theme::heading(ui, "App");
+        theme::row(ui, "Layout", |ui| {
+            theme::segmented(
+                ui,
+                variant,
+                &[(Variant::Iso, "ISO"), (Variant::Ansi, "ANSI")],
+            )
+        });
+        theme::row(ui, "Key labels", |ui| {
+            egui::ComboBox::from_id_salt("key-labels")
+                .selected_text(legends.name())
+                .width(140.0)
+                .height(260.0)
+                .show_ui(ui, |ui| {
+                    for l in LegendSet::ALL {
+                        ui.selectable_value(legends, l, l.name());
+                    }
+                });
+        });
+        theme::row(ui, "Case colour", |ui| {
+            theme::segmented(ui, case, &CaseColor::ALL)
+        });
+        if let Some(close) = close {
+            theme::row(ui, "Close button", |ui| {
                 theme::segmented(
                     ui,
-                    "",
-                    variant,
-                    &[(Variant::Iso, "ISO"), (Variant::Ansi, "ANSI")],
-                );
+                    close,
+                    &[
+                        (CloseAction::Tray, "Minimize to tray"),
+                        (CloseAction::Exit, "Exit"),
+                    ],
+                )
             });
-            row(ui, "Key labels", "", |ui| {
-                let opts: Vec<_> = LegendSet::ALL.iter().map(|l| (*l, l.name())).collect();
-                theme::segmented(ui, "", legends, &opts);
-            });
-            row(ui, "Case colour", "", |ui| {
-                theme::segmented(ui, "", case, &CaseColor::ALL);
-            });
-            if let Some(close) = close {
-                row(ui, "Close button", "", |ui| {
-                    theme::segmented(
-                        ui,
-                        "",
-                        close,
-                        &[
-                            (CloseAction::Tray, "Minimize to tray"),
-                            (CloseAction::Exit, "Exit"),
-                        ],
-                    );
-                });
-            }
-        });
-    }
-}
-
-/// Title and explanation on the left, controls on the right.
-pub(crate) fn row(ui: &mut Ui, title: &str, body: &str, controls: impl FnOnce(&mut Ui)) {
-    // A line between rows; none above the first row of a panel.
-    if ui.cursor().top() - ui.min_rect().top() > 1.0 {
-        ui.add_space(14.0);
-        theme::rule(ui);
-        ui.add_space(14.0);
-    }
-    // Too narrow for side by side (the widest control row is about 550 px,
-    // in the right half): controls go under the title.
-    if ui.available_width() < 1100.0 {
-        ui.label(RichText::new(title).font(medium(16.0)));
-        if !body.is_empty() {
-            ui.label(RichText::new(body).color(MUTED).size(14.0));
         }
-        ui.add_space(8.0);
-        ui.with_layout(egui::Layout::top_down(egui::Align::Min), controls);
-        return;
     }
-    ui.columns(2, |c| {
-        c[0].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.label(RichText::new(title).font(medium(16.0)));
-            if !body.is_empty() {
-                ui.label(RichText::new(body).color(MUTED).size(14.0));
-            }
-        });
-        c[1].with_layout(egui::Layout::top_down(egui::Align::Min), controls);
-    });
 }
 
 #[cfg(test)]

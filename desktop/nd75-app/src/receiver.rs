@@ -29,7 +29,7 @@ impl Seen {
     }
 }
 
-pub const DONGLE_NOTE: &str = "Found the 2.4G dongle. Pick 2.4G dongle above to use its lighting.";
+pub const DONGLE_NOTE: &str = "2.4G dongle found. Choose it above.";
 
 fn hex(s: &str) -> Option<u16> {
     u16::from_str_radix(s.trim(), 16).ok()

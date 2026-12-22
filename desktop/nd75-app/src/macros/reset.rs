@@ -4,9 +4,9 @@
 //! There is no USB factory-reset command; the hardware route is Fn+Esc.
 use crate::lighting::PerKeyMap;
 use crate::profiles::Profile;
-use crate::theme::{self, semibold, MUTED, TEXT_2};
+use crate::theme;
 use crate::worker::Cmd;
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::Ui;
 use nd75_protocol::keymap::{complete_blank_layer, Layer9};
 use nd75_protocol::packet::empty_packet;
 use nd75_protocol::rgb::DEFAULT_RGB_STATE;
@@ -50,54 +50,40 @@ impl ResetBox {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
+        theme::heading(ui, "Reset");
         ui.horizontal(|ui| {
-            if theme::secondary(ui, "Reset keyboard", !self.busy).clicked() {
+            if theme::danger(ui, "Reset keyboard", !self.busy).clicked() {
                 self.confirm = true;
                 self.status = None;
             }
             if self.busy {
                 ui.spinner();
-                ui.label(RichText::new("Resetting…").color(MUTED));
+                ui.label("Resetting");
+            }
+            match &self.status {
+                Some(Ok(())) => theme::note(ui, true, "Keyboard reset."),
+                Some(Err(e)) => theme::note(ui, false, &format!("Couldn't reset: {e}")),
+                None => {}
             }
         });
-        match &self.status {
-            Some(Ok(())) => theme::note(ui, true, "Keyboard reset."),
-            Some(Err(e)) => theme::note(ui, false, &format!("Couldn't reset: {e}")),
-            None => {}
-        }
         if !self.confirm {
             return;
         }
         let mut go = false;
         let mut cancel = false;
-        egui::Modal::new(egui::Id::new("confirm-reset"))
-            .frame(theme::card_frame().inner_margin(egui::Margin::same(26)))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(480.0);
-                ui.label(RichText::new("Reset all keyboard settings?").font(semibold(20.0)));
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(
-                        "Keymap, lighting, macros and settings go back to defaults. The keymap is backed up first.",
-                    )
-                    .color(TEXT_2),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("No USB command resets the board. Hold Fn+Esc on it for that.")
-                        .color(MUTED)
-                        .size(13.5),
-                );
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if theme::primary(ui, "Reset", true).clicked() {
-                        go = true;
-                    }
-                    if theme::link(ui, "Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
+        theme::dialog(ui.ctx(), "confirm-reset", "Reset keyboard?", 420.0, |ui| {
+            ui.label("Keymap, lighting, macros and settings go back to defaults.");
+            ui.label("Only the keymap is backed up first.");
+            theme::small(ui, "Holding Fn+Esc resets on the keyboard itself.");
+            theme::dialog_buttons(ui, |ui| {
+                if theme::danger(ui, "Reset", true).clicked() {
+                    go = true;
+                }
+                if theme::secondary(ui, "Cancel", true).clicked() {
+                    cancel = true;
+                }
             });
+        });
         if cancel {
             self.confirm = false;
         }

@@ -1,7 +1,7 @@
 //! Macros tab: record key presses, edit them, write them to the keyboard.
 //! Works like the official configurator's Macro tab. The list is kept here
 //! (saved with the app's settings); names aren't stored on the keyboard.
-use crate::theme::{self, medium, semibold, MUTED, TEXT_2};
+use crate::theme::{self, medium, MUTED, TEXT_2};
 use crate::worker::Cmd;
 use eframe::egui::{self, Key, Modifiers, RichText, Ui};
 use nd75_data::labels::binding_label;
@@ -297,6 +297,51 @@ impl MacrosTab {
         self.pending = None;
     }
 
+    /// Reading and writing the whole set.
+    pub fn toolbar(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
+        let behind = self
+            .written
+            .as_ref()
+            .is_some_and(|w| *w != steps_of(&self.list));
+        let state = if self.reading {
+            Some("Reading".to_owned())
+        } else if self.sending {
+            Some("Writing".to_owned())
+        } else if behind {
+            Some("Not written".to_owned())
+        } else if matches!(self.status, Some(Ok(()))) {
+            Some("Saved to the keyboard.".to_owned())
+        } else if matches!(self.read_note, Some(Ok(()))) {
+            Some(match self.list.len() {
+                0 => "No macros on the keyboard.".to_owned(),
+                1 => "Read 1 macro.".to_owned(),
+                n => format!("Read {n} macros."),
+            })
+        } else {
+            None
+        };
+        theme::at_right(ui, |ui| {
+            let can = !self.sending && self.recording.is_none();
+            if theme::primary(ui, "Write to keyboard", can).clicked() {
+                self.status = None;
+                self.confirm = true;
+            }
+            if theme::secondary(ui, "Read from keyboard", can && !self.reading).clicked() {
+                self.reading = true;
+                self.read_note = None;
+                send(Cmd::ReadMacros);
+            }
+            if let Some(t) = state {
+                ui.label(RichText::new(t).color(MUTED));
+            }
+        });
+    }
+
+    /// The reset box, shown in Settings.
+    pub fn reset_ui(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
+        self.reset.ui(ui, send);
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, legends: LegendSet, send: &dyn Fn(Cmd)) {
         self.record_input(ui.ctx());
         if let Some(above) = self.insert.take() {
@@ -307,89 +352,37 @@ impl MacrosTab {
             ui.ctx().request_repaint();
         }
 
-        let mut open_confirm = false;
-        theme::page_header(ui, "Macros", "", |ui| {
-            let can = !self.sending && self.recording.is_none();
-            if theme::primary(ui, "Write to keyboard", can).clicked() {
-                open_confirm = true;
-            }
-            if theme::secondary(ui, "Read from keyboard", can && !self.reading).clicked() {
-                self.reading = true;
-                self.read_note = None;
-                send(Cmd::ReadMacros);
-            }
-        });
-        if open_confirm {
-            self.status = None;
-            self.confirm = true;
-        }
         if self.too_big_for_radio() {
             theme::note(ui, false, nd75_protocol::device::MSG_RADIO_MACROS);
         }
-        let behind = self.written.as_ref().is_some_and(|w| {
-            *w != self
-                .list
-                .iter()
-                .map(|m| m.steps.clone())
-                .collect::<Vec<_>>()
-        });
-        match &self.status {
-            Some(Ok(())) if !behind => theme::note(ui, true, "Saved to the keyboard."),
-            Some(Ok(())) => theme::note(ui, true, "Not written yet."),
-            Some(Err(e)) => theme::note(ui, false, &format!("Couldn't write: {e}")),
-            None => {}
+        if let Some(Err(e)) = &self.status {
+            theme::note(ui, false, &format!("Couldn't write: {e}"));
         }
-        match &self.read_note {
-            Some(Ok(())) => theme::note(
-                ui,
-                true,
-                &match self.list.len() {
-                    0 => "No macros on the keyboard.".to_string(),
-                    1 => "Read 1 macro from the keyboard.".to_string(),
-                    n => format!("Read {n} macros from the keyboard."),
-                },
-            ),
-            Some(Err(e)) => theme::note(ui, false, &format!("Couldn't read: {e}")),
-            None => {}
+        if let Some(Err(e)) = &self.read_note {
+            theme::note(ui, false, &format!("Couldn't read: {e}"));
         }
-        if self.reading {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Reading macros…").color(MUTED));
-            });
-        }
-        if self.sending {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Writing macros…").color(MUTED));
-            });
-        }
-        ui.add_space(14.0);
+        ui.add_space(8.0);
 
-        ui.horizontal_top(|ui| {
-            let left = 260.0;
-            ui.allocate_ui_with_layout(
-                egui::vec2(left, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(left);
-                    theme::panel(ui, |ui| self.list_ui(ui));
-                },
-            );
-            ui.add_space(12.0);
-            ui.vertical(|ui| {
-                theme::panel(ui, |ui| self.text_ui(ui, legends));
-                ui.add_space(12.0);
-                theme::panel(ui, |ui| self.data_ui(ui, legends));
-                if self.selected < self.list.len() {
-                    ui.add_space(12.0);
-                    theme::panel(ui, |ui| self.mode_ui(ui));
+        let has = self.selected < self.list.len();
+        if ui.available_width() >= 1040.0 {
+            theme::columns(ui, &[220.0, 460.0, 300.0], 36.0, |ui, i| match i {
+                0 => self.list_ui(ui),
+                1 => self.data_ui(ui, legends),
+                _ if has => self.props_ui(ui, legends),
+                _ => {}
+            });
+        } else {
+            theme::columns(ui, &[200.0, 460.0], 24.0, |ui, i| match i {
+                0 => self.list_ui(ui),
+                _ => {
+                    if has {
+                        self.props_ui(ui, legends);
+                        theme::divider(ui);
+                    }
+                    self.data_ui(ui, legends);
                 }
             });
-        });
-
-        ui.add_space(14.0);
-        theme::panel(ui, |ui| self.reset.ui(ui, send));
+        }
 
         self.confirm_ui(ui.ctx(), send);
         self.replace_ui(ui.ctx());
@@ -505,28 +498,19 @@ impl MacrosTab {
         let (n_read, n_here) = (read.len(), self.list.len());
         let mut yes = false;
         let mut no = false;
-        egui::Modal::new(egui::Id::new("replace-macros"))
-            .frame(theme::card_frame().inner_margin(egui::Margin::same(26)))
-            .show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.label(RichText::new("Replace the list?").font(semibold(20.0)));
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!(
-                        "The keyboard has {n_read}, the list here has {n_here}. The ones here that aren't on the keyboard will be lost."
-                    ))
-                    .color(TEXT_2),
-                );
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if theme::primary(ui, "Replace", true).clicked() {
-                        yes = true;
-                    }
-                    if theme::link(ui, "Cancel").clicked() {
-                        no = true;
-                    }
-                });
+        theme::dialog(ctx, "replace-macros", "Replace the list?", 420.0, |ui| {
+            ui.label(format!(
+                "{n_read} on the keyboard, {n_here} here. Macros that are only here will be lost."
+            ));
+            theme::dialog_buttons(ui, |ui| {
+                if theme::primary(ui, "Replace", true).clicked() {
+                    yes = true;
+                }
+                if theme::secondary(ui, "Cancel", true).clicked() {
+                    no = true;
+                }
             });
+        });
         if yes {
             if let Some(r) = self.pending.take() {
                 self.load(r);
@@ -537,28 +521,28 @@ impl MacrosTab {
     }
 
     fn list_ui(&mut self, ui: &mut Ui) {
-        theme::heading(ui, "Macro list");
-        ui.add_space(8.0);
-        if self.list.is_empty() {
-            ui.label(RichText::new("No macros yet.").color(MUTED));
-        }
-        let w = ui.available_width();
-        let mut pick = None;
-        for (i, m) in self.list.iter().enumerate() {
-            if theme::tile(ui, &format!("{}. {}", i + 1, m.name), i == self.selected, w).clicked() {
-                pick = Some(i);
-            }
-        }
-        if let Some(i) = pick {
-            if self.recording.is_none() {
-                self.selected = i;
-                self.step_sel = None;
-                self.name_note = None;
-            }
-        }
-        ui.add_space(10.0);
+        theme::heading(ui, "Macros");
         let idle = self.recording.is_none();
-        ui.horizontal(|ui| {
+        if self.list.is_empty() {
+            ui.label(RichText::new("None").color(MUTED));
+        } else {
+            let names: Vec<String> = self
+                .list
+                .iter()
+                .enumerate()
+                .map(|(i, m)| format!("{}  {}", i + 1, m.name))
+                .collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            if let Some(i) = theme::list_box(ui, "macros", &refs, Some(self.selected), 1) {
+                if idle {
+                    self.selected = i;
+                    self.step_sel = None;
+                    self.name_note = None;
+                }
+            }
+        }
+        let some = idle && !self.list.is_empty();
+        ui.horizontal_wrapped(|ui| {
             if theme::secondary(ui, "Add", idle && self.list.len() < MAX_MACROS).clicked() {
                 let n = self.list.len() + 1;
                 self.list.push(Macro {
@@ -568,32 +552,44 @@ impl MacrosTab {
                     count: 1,
                 });
                 self.selected = self.list.len() - 1;
+                self.step_sel = None;
             }
-            if !self.list.is_empty() && theme::link(ui, "Delete").clicked() && idle {
+            if theme::danger(ui, "Delete", some).clicked() {
                 self.list.remove(self.selected);
                 self.selected = self.selected.min(self.list.len().saturating_sub(1));
                 self.step_sel = None;
             }
         });
-        ui.horizontal(|ui| {
-            if theme::secondary(ui, "Import", true).clicked() && idle && self.import_rx.is_none() {
+        ui.horizontal_wrapped(|ui| {
+            if theme::secondary(ui, "Import", idle && self.import_rx.is_none()).clicked() {
                 self.start_import(ui.ctx());
             }
-            if !self.list.is_empty() && theme::link(ui, "Export").clicked() && idle {
+            if theme::secondary(ui, "Export", some).clicked() {
                 self.export_selected();
             }
         });
+        if !self.list.is_empty() {
+            theme::small(
+                ui,
+                "Keys use the number. Deleting a macro shifts the ones after it.",
+            );
+        }
         if let Some((ok, t)) = &self.io_note {
-            ui.add_space(4.0);
             theme::note(ui, *ok, t);
         }
-        if let Some(m) = self.list.get_mut(self.selected) {
-            ui.add_space(10.0);
-            ui.label(RichText::new("Name").color(MUTED));
+    }
+
+    /// Name, run mode and typed text of the selected macro.
+    fn props_ui(&mut self, ui: &mut Ui, legends: LegendSet) {
+        theme::heading(ui, "Properties");
+        let Some(m) = self.list.get_mut(self.selected) else {
+            return;
+        };
+        theme::row(ui, "Name", |ui| {
             let r = ui.add(
-                egui::TextEdit::singleline(&mut m.name)
+                theme::field(&mut m.name)
                     .char_limit(24)
-                    .desired_width(f32::INFINITY),
+                    .desired_width(ui.available_width().min(240.0)),
             );
             if r.gained_focus() {
                 self.name_before = Some(m.name.clone());
@@ -618,135 +614,125 @@ impl MacrosTab {
             if let Some(n) = &self.name_note {
                 theme::note(ui, false, n);
             }
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Keys use macro numbers, so deleting one shifts the rest.")
-                    .color(MUTED)
-                    .size(13.0),
-            );
-        }
+        });
+        theme::row(ui, "Run mode", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("run-mode")
+                    .selected_text(m.mode.name())
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for mode in RunMode::ALL {
+                            ui.selectable_value(&mut m.mode, mode, mode.name());
+                        }
+                    });
+                m.count = m.count.max(1);
+                if m.mode == RunMode::PlayTimes {
+                    ui.add(
+                        egui::DragValue::new(&mut m.count)
+                            .range(1..=255)
+                            .suffix(" times"),
+                    );
+                }
+            });
+            theme::small(ui, "After a change, update the key in Keymap.");
+        });
+        self.text_ui(ui, legends);
     }
 
     /// Type text, add it as key steps for the chosen label set.
     fn text_ui(&mut self, ui: &mut Ui, legends: LegendSet) {
-        theme::heading(ui, "Type text");
-        ui.add_space(6.0);
         let idle = self.recording.is_none() && self.list.get(self.selected).is_some();
-        ui.horizontal(|ui| {
-            ui.add_enabled(
-                idle,
-                egui::TextEdit::singleline(&mut self.text)
-                    .desired_width(ui.available_width() - 90.0),
-            );
-            if theme::secondary(ui, "Add", idle && !self.text.is_empty()).clicked() {
-                let typed = text_to_steps(&self.text, legends);
-                let mut msg = Vec::new();
-                if let Err(e) = fits(&self.list, self.selected, typed.steps.len()) {
-                    self.text_note = Some((
-                        false,
-                        format!("Too long: needs {} steps. {e}", typed.steps.len()),
-                    ));
-                    return;
-                }
-                let m = &mut self.list[self.selected];
-                if !typed.skipped.is_empty() {
-                    let list: String = typed.skipped.iter().collect();
-                    msg.push(format!(
-                        "Not on the {} layout, left out: {list}",
-                        legends.name()
-                    ));
-                }
-                m.steps.extend(typed.steps);
-                self.text.clear();
-                self.text_note = Some((msg.is_empty(), msg.join(" ")));
-            }
-        });
-        if let Some((ok, t)) = &self.text_note {
-            if !t.is_empty() {
-                ui.add_space(4.0);
+        let add = theme::row(ui, "Type text", |ui| {
+            let add = ui
+                .horizontal(|ui| {
+                    ui.add_enabled(
+                        idle,
+                        theme::field(&mut self.text)
+                            .desired_width((ui.available_width() - 60.0).min(240.0)),
+                    );
+                    theme::secondary(ui, "Add", idle && !self.text.is_empty()).clicked()
+                })
+                .inner;
+            if let Some((ok, t)) = self.text_note.as_ref().filter(|(_, t)| !t.is_empty()) {
                 theme::note(ui, *ok, t);
             }
+            add
+        });
+        if !add {
+            return;
         }
+        let typed = text_to_steps(&self.text, legends);
+        if let Err(e) = fits(&self.list, self.selected, typed.steps.len()) {
+            self.text_note = Some((
+                false,
+                format!("Too long: needs {} steps. {e}", typed.steps.len()),
+            ));
+            return;
+        }
+        self.list[self.selected].steps.extend(typed.steps);
+        self.text.clear();
+        self.text_note = (!typed.skipped.is_empty()).then(|| {
+            let list: String = typed.skipped.iter().collect();
+            (
+                false,
+                format!("Not on the {} layout, left out: {list}", legends.name()),
+            )
+        });
     }
 
     fn data_ui(&mut self, ui: &mut Ui, legends: LegendSet) {
         let recording = self.recording.is_some();
         let state = fill(&self.list, self.selected);
         let room2 = fits(&self.list, self.selected, 2).is_ok();
-        ui.horizontal(|ui| {
-            theme::heading(ui, "Macro data");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let has = self.list.get(self.selected).is_some();
-                if recording {
-                    if theme::primary(ui, "Stop", true).clicked() {
-                        self.recording = None;
-                    }
-                } else if theme::primary(ui, "Record", has).clicked() {
-                    if let Some(m) = self.list.get_mut(self.selected) {
-                        m.steps.clear();
-                    }
-                    ui.ctx().memory_mut(|mem| {
-                        if let Some(id) = mem.focused() {
-                            mem.surrender_focus(id);
-                        }
-                    });
-                    let global = if self.outside {
-                        match crate::global_keys::start() {
-                            Ok(g) => Some(g),
-                            Err(e) => {
-                                self.io_note = Some((false, e));
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    self.recording = Some(Recording {
-                        last: Instant::now(),
-                        mods: ui.ctx().input(|i| i.modifiers),
-                        global,
-                    });
-                }
-                if !recording
-                    && self
-                        .list
-                        .get(self.selected)
-                        .is_some_and(|m| !m.steps.is_empty())
-                    && theme::link(ui, "Clear").clicked()
-                {
-                    self.list[self.selected].steps.clear();
-                }
-            });
-        });
-        let Some(m) = self.list.get_mut(self.selected) else {
-            ui.label(RichText::new("Add a macro to start.").color(MUTED));
+        theme::heading(ui, "Steps");
+        let has = self.list.get(self.selected).is_some();
+        if !has {
+            ui.label(RichText::new("Add a macro first.").color(MUTED));
             return;
-        };
-        if !recording {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Record intervals").color(MUTED));
-                egui::ComboBox::from_id_salt("record-intervals")
-                    .selected_text(self.intervals.name())
-                    .show_ui(ui, |ui| {
-                        for i in [Intervals::Default, Intervals::None, Intervals::Fixed] {
-                            ui.selectable_value(&mut self.intervals, i, i.name());
-                        }
-                    });
-                if self.intervals == Intervals::Fixed {
-                    ui.add(
-                        egui::DragValue::new(&mut self.fixed_ms)
-                            .range(10..=MAX_DELAY_MS)
-                            .speed(10)
-                            .suffix(" ms"),
-                    );
+        }
+        ui.horizontal(|ui| {
+            if recording {
+                if theme::primary(ui, "Stop", true).clicked() {
+                    self.recording = None;
                 }
-            });
-            ui.checkbox(&mut self.outside, "Record keys from other windows");
-            ui.menu_button("Add mouse", |ui| {
-                let room = if room2 { 2 } else { 0 };
+                let all = self.recording.as_ref().is_some_and(|r| r.global.is_some());
+                ui.label(format!(
+                    "Recording{}, {} of {MAX_STEPS} steps",
+                    if all { " all windows" } else { "" },
+                    self.list[self.selected].steps.len()
+                ));
+                return;
+            }
+            if theme::secondary(ui, "Record", true).clicked() {
+                self.list[self.selected].steps.clear();
+                self.step_sel = None;
+                ui.ctx().memory_mut(|mem| {
+                    if let Some(id) = mem.focused() {
+                        mem.surrender_focus(id);
+                    }
+                });
+                let global = if self.outside {
+                    match crate::global_keys::start() {
+                        Ok(g) => Some(g),
+                        Err(e) => {
+                            self.io_note = Some((false, e));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                self.recording = Some(Recording {
+                    last: Instant::now(),
+                    mods: ui.ctx().input(|i| i.modifiers),
+                    global,
+                });
+            }
+            let m = &mut self.list[self.selected];
+            theme::menu(ui, "Add mouse", true, |ui| {
                 for (mask, name) in MOUSE_BUTTONS {
                     if ui
-                        .add_enabled(room >= 2, egui::Button::new(format!("{name} click")))
+                        .add_enabled(room2, egui::Button::new(format!("{name} click")))
                         .clicked()
                     {
                         for (down, delay) in [(true, 5), (false, 10)] {
@@ -761,7 +747,7 @@ impl MacrosTab {
                     }
                 }
                 for (usage, name) in [(0xffu8, "Scroll up"), (0x01, "Scroll down")] {
-                    if ui.add_enabled(room >= 2, egui::Button::new(name)).clicked() {
+                    if ui.add_enabled(room2, egui::Button::new(name)).clicked() {
                         m.steps.push(MacroStep {
                             usage,
                             down: true,
@@ -772,111 +758,144 @@ impl MacrosTab {
                     }
                 }
             });
-        }
-        if recording {
-            let from_all = self.recording.as_ref().is_some_and(|r| r.global.is_some());
-            ui.label(
-                RichText::new(format!(
-                    "Recording{}: press keys now. {} of {MAX_STEPS} steps.",
-                    if from_all { " (all windows)" } else { "" },
-                    m.steps.len()
-                ))
-                .color(theme::ACCENT),
-            );
-        } else if m.steps.is_empty() {
-            ui.label(RichText::new("Click Record, then type, or add mouse steps.").color(MUTED));
-            return;
-        }
-        ui.add_space(8.0);
-        if !recording {
-            ui.horizontal(|ui| {
-                let sel = self.step_sel.filter(|i| *i < m.steps.len());
-                ui.add_enabled_ui(sel.is_some() && state != Fill::Full, |ui| {
-                    if theme::link(ui, "Insert above").clicked() {
-                        self.insert = Some(true);
-                    }
-                    if theme::link(ui, "Insert below").clicked() {
-                        self.insert = Some(false);
+            if theme::danger(ui, "Clear", !m.steps.is_empty()).clicked() {
+                m.steps.clear();
+                self.step_sel = None;
+            }
+        });
+        if !recording && self.recording.is_none() {
+            theme::row(ui, "Wait times", |ui| {
+                ui.horizontal(|ui| {
+                    theme::segmented(
+                        ui,
+                        &mut self.intervals,
+                        &[Intervals::Default, Intervals::None, Intervals::Fixed]
+                            .map(|i| (i, i.name())),
+                    );
+                    if self.intervals == Intervals::Fixed {
+                        ui.add(
+                            egui::DragValue::new(&mut self.fixed_ms)
+                                .range(10..=MAX_DELAY_MS)
+                                .speed(10)
+                                .suffix(" ms"),
+                        );
                     }
                 });
-                if sel.is_none() {
-                    ui.label(RichText::new("Click a number to pick a step.").color(MUTED));
-                }
             });
-            ui.add_space(4.0);
+            theme::check(ui, &mut self.outside, "Record keys from other windows");
+        }
+        let m = &mut self.list[self.selected];
+        if m.steps.is_empty() {
+            return;
         }
         let mut action: Option<(usize, i8)> = None; // (row, -1 up / 1 down / 0 delete)
+        let n = m.steps.len();
+        let sel = self.step_sel.filter(|i| *i < n && !recording);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let room = sel.is_some() && state != Fill::Full;
+            if theme::quiet(ui, "Insert above", room).clicked() {
+                self.insert = Some(true);
+            }
+            if theme::quiet(ui, "Insert below", room).clicked() {
+                self.insert = Some(false);
+            }
+            for (text, d, can) in [
+                ("Move up", -1, sel.is_some_and(|i| i > 0)),
+                ("Move down", 1, sel.is_some_and(|i| i + 1 < n)),
+                ("Remove", 0, sel.is_some()),
+            ] {
+                if theme::quiet(ui, text, can).clicked() {
+                    action = sel.map(|i| (i, d));
+                }
+            }
+        });
+        // Left edges of the columns after the number.
+        const KEY: f32 = 44.0;
+        const ACT: f32 = 200.0;
+        const WAIT: f32 = 330.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let w = ui.available_width();
+        let (head, _) = ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::hover());
+        for (x, t) in [(8.0, "No."), (KEY, "Key"), (ACT, "Action"), (WAIT, "Wait")] {
+            let at = egui::Rect::from_min_max(
+                egui::pos2(head.left() + x, head.top()),
+                egui::pos2(head.left() + x + 120.0, head.bottom()),
+            );
+            theme::text_in(ui.painter(), at, t, medium(12.5), MUTED);
+        }
+        ui.painter().hline(
+            head.x_range(),
+            head.bottom(),
+            egui::Stroke::new(1.0_f32, theme::LINE_STRONG),
+        );
+        const ROW: f32 = 32.0;
         egui::ScrollArea::vertical()
-            .max_height(360.0)
+            .id_salt("macro-steps")
+            .max_height(ROW * 13.0)
+            .min_scrolled_height(ROW * 13.0)
             .auto_shrink([false, true])
+            .stick_to_bottom(recording)
             .show(ui, |ui| {
-                egui::Grid::new("macro-steps")
-                    .num_columns(5)
-                    .spacing([22.0, 6.0])
-                    .striped(false)
-                    .show(ui, |ui| {
-                        for t in ["#", "Key", "Action", "Then wait", ""] {
-                            ui.label(RichText::new(t).color(MUTED));
-                        }
-                        ui.end_row();
-                        let n = m.steps.len();
-                        for (i, s) in m.steps.iter_mut().enumerate() {
-                            if ui
-                                .selectable_label(
-                                    self.step_sel == Some(i),
-                                    RichText::new(format!("{}", i + 1)).color(MUTED),
-                                )
-                                .clicked()
-                            {
-                                self.step_sel = Some(i);
-                            }
-                            ui.label(RichText::new(step_label(s, legends)).font(medium(14.5)));
-                            if s.kind == StepKind::Wheel {
-                                ui.label(RichText::new("Scroll").color(MUTED));
-                            } else {
-                                ui.add_enabled_ui(!recording, |ui| {
-                                    theme::segmented(
-                                        ui,
-                                        "",
-                                        &mut s.down,
-                                        &[(true, "Down"), (false, "Up")],
-                                    );
-                                });
-                            }
-                            let mut ms = s.delay as u32 * 10;
-                            if ui
-                                .add_enabled(
-                                    !recording,
-                                    egui::DragValue::new(&mut ms)
-                                        .range(10..=MAX_DELAY_MS)
-                                        .speed(10)
-                                        .suffix(" ms"),
-                                )
-                                .changed()
-                            {
-                                s.delay = (ms / 10).clamp(1, MAX_DELAY_MS / 10) as u16;
-                            }
-                            ui.horizontal(|ui| {
-                                ui.add_enabled_ui(!recording && i > 0, |ui| {
-                                    if theme::link(ui, "Move up").clicked() {
-                                        action = Some((i, -1));
-                                    }
-                                });
-                                ui.add_enabled_ui(!recording && i + 1 < n, |ui| {
-                                    if theme::link(ui, "Move down").clicked() {
-                                        action = Some((i, 1));
-                                    }
-                                });
-                                ui.add_enabled_ui(!recording, |ui| {
-                                    if theme::link(ui, "Remove").clicked() {
-                                        action = Some((i, 0));
-                                    }
-                                });
-                            });
-                            ui.end_row();
-                        }
-                    });
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let w = ui.available_width();
+                for (i, s) in m.steps.iter_mut().enumerate() {
+                    let (rect, r) =
+                        ui.allocate_exact_size(egui::vec2(w, ROW), egui::Sense::click());
+                    if r.clicked() {
+                        self.step_sel = Some(i);
+                    }
+                    if sel == Some(i) {
+                        ui.painter().rect_filled(rect, 0.0, theme::SELECT);
+                    } else if r.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, theme::HOVER);
+                    }
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.bottom() - 0.5,
+                        egui::Stroke::new(1.0_f32, theme::LINE),
+                    );
+                    let cell = |x0: f32, x1: f32| {
+                        egui::Rect::from_min_max(
+                            rect.min + egui::vec2(x0, 0.0),
+                            egui::pos2(rect.left() + x1, rect.bottom()),
+                        )
+                    };
+                    let font = egui::FontId::proportional(14.0);
+                    let p = ui.painter();
+                    let num = format!("{}", i + 1);
+                    theme::text_in(p, cell(8.0, KEY), &num, font.clone(), MUTED);
+                    let name = step_label(s, legends);
+                    theme::text_in(p, cell(KEY, ACT - 8.0), &name, font.clone(), theme::TEXT);
+                    if s.kind == StepKind::Wheel {
+                        theme::text_in(p, cell(ACT, WAIT), "Scroll", font, TEXT_2);
+                    }
+                    let mut c = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(i)
+                            .max_rect(cell(ACT, w))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    if recording {
+                        c.disable();
+                    }
+                    if s.kind == StepKind::Wheel {
+                        c.add_space(WAIT - ACT);
+                    } else {
+                        theme::segmented(&mut c, &mut s.down, &[(true, "Down"), (false, "Up")]);
+                        c.add_space((rect.left() + WAIT - c.cursor().left()).max(0.0));
+                    }
+                    let mut ms = s.delay as u32 * 10;
+                    let wait = egui::DragValue::new(&mut ms)
+                        .range(10..=MAX_DELAY_MS)
+                        .speed(10)
+                        .suffix(" ms");
+                    if c.add(wait).changed() {
+                        s.delay = (ms / 10).clamp(1, MAX_DELAY_MS / 10) as u16;
+                    }
+                }
             });
+        ui.spacing_mut().item_spacing.y = 8.0;
         match action {
             Some((i, 0)) => {
                 m.steps.remove(i);
@@ -898,7 +917,7 @@ impl MacrosTab {
             theme::note(
                 ui,
                 used <= MAX_STEPS,
-                &format!("{used} of {MAX_STEPS} events, a scroll takes two."),
+                &format!("{used} of {MAX_STEPS} events. A scroll takes two."),
             );
         }
         match state {
@@ -921,37 +940,6 @@ impl MacrosTab {
         }
     }
 
-    fn mode_ui(&mut self, ui: &mut Ui) {
-        let Some(m) = self.list.get_mut(self.selected) else {
-            return;
-        };
-        theme::heading(ui, "Run mode");
-        ui.add_space(6.0);
-        for mode in RunMode::ALL {
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut m.mode, mode, mode.name());
-                if mode == RunMode::PlayTimes && m.mode == RunMode::PlayTimes {
-                    ui.add(
-                        egui::DragValue::new(&mut m.count)
-                            .range(1..=255)
-                            .suffix(" times"),
-                    );
-                }
-            });
-        }
-        if m.count == 0 {
-            m.count = 1;
-        }
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "After changing the run mode, pick the macro for the key again in Keymap.",
-            )
-            .color(MUTED)
-            .size(13.0),
-        );
-    }
-
     fn confirm_ui(&mut self, ctx: &egui::Context, send: &dyn Fn(Cmd)) {
         if !self.confirm {
             return;
@@ -960,55 +948,33 @@ impl MacrosTab {
         let packets = encode_macros(&steps);
         let mut write = false;
         let mut cancel = false;
-        egui::Modal::new(egui::Id::new("confirm-macros"))
-            .frame(theme::card_frame().inner_margin(egui::Margin::same(26)))
-            .show(ctx, |ui| {
-                ui.set_width(500.0);
-                ui.label(RichText::new("Write the macros?").font(semibold(20.0)));
-                ui.add_space(8.0);
-                let n = self.list.len();
-                ui.label(
-                    RichText::new(format!(
-                        "This replaces every macro on the keyboard with the {n} here."
-                    ))
-                    .color(TEXT_2),
-                );
-                ui.label(
-                    RichText::new("Macros made elsewhere will be gone.")
-                        .color(MUTED)
-                        .size(13.5),
-                );
-                ui.add_space(8.0);
-                match &packets {
-                    Ok(p) => {
-                        ui.label(
-                            RichText::new(format!("{} packets of 64 bytes.", p.len()))
-                                .color(MUTED)
-                                .size(13.5),
-                        );
-                    }
-                    Err(e) => theme::note(ui, false, &format!("Can't write: {e}.")),
+        theme::dialog(ctx, "confirm-macros", "Write the macros?", 420.0, |ui| {
+            ui.label(format!(
+                "Replaces every macro on the keyboard with the {} here.",
+                self.list.len()
+            ));
+            match &packets {
+                Ok(p) => {
+                    theme::small(ui, &format!("{} of {MAX_PACKETS} packets", p.len()));
                 }
-                let too_big = self.wireless
-                    && packets
-                        .as_ref()
-                        .is_ok_and(|p| !nd75_protocol::dongle::macros_fit(p));
-                if too_big {
-                    ui.add_space(4.0);
-                    theme::note(ui, false, nd75_protocol::device::MSG_RADIO_MACROS);
+                Err(e) => theme::note(ui, false, &format!("Can't write: {e}.")),
+            }
+            let too_big = self.wireless
+                && packets
+                    .as_ref()
+                    .is_ok_and(|p| !nd75_protocol::dongle::macros_fit(p));
+            if too_big {
+                theme::note(ui, false, nd75_protocol::device::MSG_RADIO_MACROS);
+            }
+            theme::dialog_buttons(ui, |ui| {
+                if theme::primary(ui, "Write to keyboard", packets.is_ok() && !too_big).clicked() {
+                    write = true;
                 }
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if theme::primary(ui, "Write to keyboard", packets.is_ok() && !too_big)
-                        .clicked()
-                    {
-                        write = true;
-                    }
-                    if theme::link(ui, "Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
+                if theme::secondary(ui, "Cancel", true).clicked() {
+                    cancel = true;
+                }
             });
+        });
         if cancel {
             self.confirm = false;
         }

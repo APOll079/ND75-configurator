@@ -46,7 +46,7 @@ use std::sync::mpsc::Receiver;
 use eframe::egui::{self, RichText, Sense, Stroke, Vec2};
 use nd75_data::layout::{layout, LayoutDef, Variant};
 use nd75_data::legends::LegendSet;
-use theme::{medium, semibold, MUTED, TEXT_2};
+use theme::{medium, semibold, TEXT_2};
 use worker::{Cmd, Event, Worker};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,6 +123,11 @@ const HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0x00, 0x8b, 0x77);
 const HEADER_HOVER: egui::Color32 = egui::Color32::from_rgb(0x00, 0x76, 0x65);
 const HEADER_TEXT: egui::Color32 = egui::Color32::WHITE;
 const HEADER_DIM: egui::Color32 = egui::Color32::from_rgb(0xdc, 0xf2, 0xee);
+
+/// Space at the left and right of every panel.
+const MARGIN_X: i8 = 20;
+/// Widest a page gets.
+const PAGE_W: f32 = 1200.0;
 
 const K_VARIANT: &str = "layout";
 const K_LEGENDS: &str = "legends";
@@ -310,132 +315,140 @@ impl App {
         }
     }
 
-    /// Teal band: name and status on top, tabs along the bottom edge that
-    /// join the page below.
+    /// Teal band: name, tabs, and what is going on at the right. The open tab
+    /// joins the toolbar below it.
     fn header(&mut self, ui: &mut egui::Ui) {
-        let light = HEADER_TEXT;
-        let dim = HEADER_DIM;
+        const H: f32 = 42.0;
+        let connected = matches!(self.conn, Conn::Connected { .. });
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), H),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let name = match self.variant {
+                    Variant::Iso => "ND75 ISO",
+                    Variant::Ansi => "ND75 ANSI",
+                };
+                ui.label(RichText::new(name).font(semibold(15.0)).color(HEADER_TEXT));
+                if !connected {
+                    return;
+                }
+                ui.add_space(20.0);
+                for (tab, label) in [
+                    (Tab::Keymap, "Keymap"),
+                    (Tab::Lighting, "Lighting"),
+                    (Tab::Macros, "Macros"),
+                    (Tab::Screen, "Screen"),
+                    (Tab::Settings, "Settings"),
+                ] {
+                    self.tab_button(ui, tab, label, H);
+                }
+                theme::at_right(ui, |ui| {
+                    if header_link(ui, "Disconnect").clicked() {
+                        self.music = None;
+                        self.worker.send(Cmd::Disconnect);
+                    }
+                    if self.keymap.writing() || self.lighting.sending || self.macros.sending {
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("Writing, don't unplug")
+                                .font(medium(13.5))
+                                .color(HEADER_TEXT),
+                        );
+                    }
+                });
+            },
+        );
+    }
+
+    fn tab_button(&mut self, ui: &mut egui::Ui, tab: Tab, label: &str, h: f32) {
+        let on = self.tab == tab;
+        let g =
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), medium(14.0), egui::Color32::PLACEHOLDER);
+        let (rect, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 28.0, h), Sense::click());
+        let p = ui.painter();
+        // The page below: white where the tab has a toolbar.
+        let page = if tab == Tab::Settings {
+            theme::BG
+        } else {
+            theme::SURFACE
+        };
+        let shape = rect;
+        let color = if on {
+            p.rect_filled(shape, 0.0, page);
+            theme::TEXT
+        } else if r.hovered() {
+            p.rect_filled(shape, 0.0, HEADER_HOVER);
+            HEADER_TEXT
+        } else {
+            HEADER_DIM
+        };
+        let at = shape.center() - g.size() / 2.0;
+        p.galley(at, g, color);
+        if r.clicked() {
+            self.tab = tab;
+        }
+    }
+
+    /// The strip along the bottom: the connection, and updates being kept up.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            ui.label(RichText::new("ND75").font(semibold(17.0)).color(light));
-            let name = match self.variant {
-                Variant::Iso => "ISO",
-                Variant::Ansi => "ANSI",
-            };
-            ui.label(RichText::new(name).font(semibold(15.0)).color(light));
+            ui.spacing_mut().interact_size.y = 18.0;
             let radio = self.radio();
+            let mut cells = Vec::new();
             if let Conn::Connected { firmware, fake, .. } = &self.conn {
-                let t = if *fake {
-                    format!("Pretend keyboard \u{b7} firmware {firmware}")
+                cells.push(if *fake {
+                    "Pretend keyboard".to_owned()
                 } else if radio {
-                    format!("Connected by 2.4G dongle \u{b7} firmware {firmware}")
+                    "2.4G dongle".to_owned()
                 } else {
-                    format!("Connected by USB \u{b7} firmware {firmware}")
-                };
-                ui.label(RichText::new(t).font(semibold(15.0)).color(light));
+                    "USB".to_owned()
+                });
+                cells.push(format!("Firmware {firmware}"));
                 if let Some(b) = self.battery {
-                    ui.label(
-                        RichText::new(format!("Battery {b}/5"))
-                            .font(semibold(15.0))
-                            .color(light),
-                    );
-                }
-                if self.keymap.writing() || self.lighting.sending || self.macros.sending {
-                    ui.label(
-                        RichText::new("Writing, don't unplug")
-                            .font(semibold(15.0))
-                            .color(light),
-                    );
+                    cells.push(format!("Battery {b}/5"));
                 }
             }
             if let Some(p) = self.dongle {
-                let t = if radio {
+                cells.push(if radio {
                     format!("Battery {p}%")
                 } else {
-                    format!("2.4G dongle \u{b7} Battery {p}%")
-                };
-                ui.label(RichText::new(t).font(semibold(15.0)).color(light));
+                    format!("2.4G dongle battery {p}%")
+                });
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = ui
-                    .add(
-                        egui::Label::new(RichText::new("Disconnect").color(dim).size(13.5))
-                            .sense(Sense::click()),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if r.hovered() {
-                    ui.painter().hline(
-                        r.rect.x_range(),
-                        r.rect.bottom(),
-                        Stroke::new(1.0_f32, dim),
-                    );
+            for (i, c) in cells.iter().enumerate() {
+                if i > 0 {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(r, 0.0, theme::LINE_STRONG);
                 }
-                if r.clicked() {
-                    self.music = None;
-                    self.worker.send(Cmd::Disconnect);
-                }
+                ui.label(RichText::new(c).color(TEXT_2).size(12.5));
+            }
+            theme::at_right(ui, |ui| {
                 if let Some(label) = self.screen.keeping_label() {
-                    ui.add_space(14.0);
-                    let stop = ui
-                        .add(
-                            egui::Label::new(RichText::new("Stop").color(light).size(13.5))
-                                .sense(Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if stop.hovered() {
-                        ui.painter().hline(
-                            stop.rect.x_range(),
-                            stop.rect.bottom(),
-                            Stroke::new(1.0_f32, light),
-                        );
-                    }
+                    let stop = ui.add(
+                        egui::Label::new(RichText::new("Stop").underline().size(12.5))
+                            .sense(Sense::click()),
+                    );
                     if stop.clicked() {
                         self.screen.stop_keeping();
                     }
-                    ui.label(RichText::new(label).color(dim).size(13.5));
+                    ui.label(RichText::new(label).color(TEXT_2).size(12.5));
                 }
             });
         });
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (tab, label) in [
-                (Tab::Keymap, "Keymap"),
-                (Tab::Lighting, "Lighting"),
-                (Tab::Macros, "Macros"),
-                (Tab::Screen, "Screen"),
-                (Tab::Settings, "Settings"),
-            ] {
-                let on = self.tab == tab;
-                let g = ui.painter().layout_no_wrap(
-                    label.to_owned(),
-                    medium(14.5),
-                    egui::Color32::PLACEHOLDER,
-                );
-                let (rect, r) =
-                    ui.allocate_exact_size(Vec2::new(g.size().x + 32.0, 36.0), Sense::click());
-                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let cr = egui::CornerRadius {
-                    nw: 8,
-                    ne: 8,
-                    sw: 0,
-                    se: 0,
-                };
-                let p = ui.painter();
-                let color = if on {
-                    p.rect_filled(rect, cr, theme::BG);
-                    theme::ACCENT
-                } else if r.hovered() {
-                    p.rect_filled(rect, cr, HEADER_HOVER);
-                    light
-                } else {
-                    dim
-                };
-                p.galley(rect.center() - g.size() / 2.0, g, color);
-                if r.clicked() {
-                    self.tab = tab;
-                }
-            }
+    }
+
+    /// What the open tab can do, main action at the right.
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let send = |c: Cmd| self.worker.send(c);
+        ui.horizontal(|ui| match self.tab {
+            Tab::Keymap => self.keymap.toolbar(ui, &self.layout, &send),
+            Tab::Lighting => self.lighting.toolbar(ui, &send),
+            Tab::Macros => self.macros.toolbar(ui, &send),
+            Tab::Screen => self.screen.toolbar(ui, &send),
+            Tab::Settings => {}
         });
     }
 
@@ -446,13 +459,14 @@ impl App {
 
     /// One line above each tab over 2.4G: what the page shows.
     fn radio_note(&self, ui: &mut egui::Ui) {
-        let t = if worker::shadow_path().exists() {
-            "Over 2.4G: showing the app's last copy."
-        } else {
-            "Over 2.4G: no saved copy yet. Connect once with the cable."
-        };
-        ui.label(RichText::new(t).color(MUTED).size(13.5));
-        ui.add_space(8.0);
+        theme::small(
+            ui,
+            if worker::shadow_path().exists() {
+                "Last saved copy. The keyboard can't be read over 2.4G."
+            } else {
+                "No saved copy yet. Connect once with the cable."
+            },
+        );
     }
 
     fn wireless_music_ui(&mut self, ui: &mut egui::Ui) {
@@ -465,53 +479,41 @@ impl App {
             }
         }
         let mut changed = false;
-        theme::panel(ui, |ui| {
-            theme::heading(ui, "Music");
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "The keyboard draws 15 bars from what your PC plays. This keeps the radio busy, so expect more battery use while it runs.",
-                )
-                .color(MUTED)
-                .size(13.5),
-            );
-            for (title, value) in [
-                ("Bars", &mut self.music_lit),
-                ("Background", &mut self.music_rest),
-            ] {
-                ui.add_space(8.0);
-                ui.label(RichText::new(title).color(MUTED));
-                let cols = 6usize;
-                let gap = 8.0;
-                let w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-                egui::Grid::new(title).spacing([gap, gap]).show(ui, |ui| {
-                    for (i, (idx, name)) in wireless_music::COLOURS.iter().enumerate() {
-                        if theme::tile(ui, name, *value == *idx, w).clicked() {
-                            *value = *idx;
-                            changed = true;
+        theme::heading(ui, "Music");
+        theme::small(ui, "Uses more battery while it runs.");
+        for (title, value) in [
+            ("Bars", &mut self.music_lit),
+            ("Background", &mut self.music_rest),
+        ] {
+            theme::row(ui, title, |ui| {
+                let name = wireless_music::COLOURS
+                    .iter()
+                    .find(|(i, _)| i == value)
+                    .map_or("", |(_, n)| *n);
+                egui::ComboBox::from_id_salt(title)
+                    .selected_text(name)
+                    .width(200.0)
+                    .height(340.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in wireless_music::COLOURS {
+                            changed |= ui.selectable_value(value, idx, name).changed();
                         }
-                        if (i + 1) % cols == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
-            }
-            ui.add_space(8.0);
-            self.music_source.ui(ui, "wireless_audio_source");
-            ui.add_space(10.0);
-            let running = self.music.is_some();
-            if theme::primary(ui, if running { "Stop" } else { "Start" }, true).clicked() {
-                self.music = if running {
-                    None
-                } else {
-                    self.wireless_err = None;
-                    Some(wireless_music::WirelessMusic::start(
-                        self.music_lit,
-                        self.music_rest,
-                    ))
-                };
-            }
-        });
+                    });
+            });
+        }
+        self.music_source.ui(ui, "wireless_audio_source");
+        let running = self.music.is_some();
+        if theme::secondary(ui, if running { "Stop" } else { "Start" }, true).clicked() {
+            self.music = if running {
+                None
+            } else {
+                self.wireless_err = None;
+                Some(wireless_music::WirelessMusic::start(
+                    self.music_lit,
+                    self.music_rest,
+                ))
+            };
+        }
         if changed {
             if let Some(m) = &self.music {
                 m.set_colours(self.music_lit, self.music_rest);
@@ -524,153 +526,155 @@ impl App {
     }
 
     fn connect_screen(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(60.0);
-        ui.vertical_centered(|ui| {
-            ui.set_max_width(620.0);
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.label(RichText::new("Connect your ND75").font(semibold(28.0)));
-                ui.add_space(10.0);
-                theme::segmented(
-                    ui,
-                    "",
-                    &mut self.link,
-                    &[(Link::Usb, "USB cable"), (Link::Dongle, "2.4G dongle")],
-                );
-                ui.add_space(10.0);
-                let steps = if self.link == Link::Dongle {
-                    [
-                        "Plug in the 2.4G dongle.",
-                        "Switch the keyboard to 2.4G with Fn+R.",
-                        "Click Connect. Screen images and live lighting need the cable.",
-                    ]
-                } else {
-                    [
-                        "Plug the keyboard in with the USB cable.",
-                        "Switch it to USB mode with Fn+T.",
-                        "Click Connect.",
-                    ]
-                };
-                for (i, s) in steps.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{}.", i + 1)).color(MUTED));
-                        ui.label(*s);
-                    });
-                }
-                ui.add_space(14.0);
-                let busy = matches!(self.conn, Conn::Connecting);
-                if theme::primary(ui, if busy { "Connecting…" } else { "Connect" }, !busy).clicked() {
-                    self.conn = Conn::Connecting;
-                    if self.link == Link::Dongle {
-                        self.worker.send(Cmd::ConnectRadio);
-                    } else {
-                        self.worker.send(Cmd::Connect { fake: self.want_fake });
+        ui.add_space(20.0);
+        // Two even columns, or one when the window is narrow.
+        let w = ui.available_width().min(980.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                theme::columns(ui, &[400.0, 400.0], 48.0, |ui, i| match i {
+                    0 => {
+                        self.connect_form(ui);
+                        theme::divider(ui);
+                        Self::modes_table(ui);
                     }
-                }
-                if let Conn::Failed(m) = &self.conn {
-                    ui.add_space(8.0);
-                    theme::note(ui, false, m);
-                }
-                if cfg!(target_os = "linux") {
-                    let due = self
-                        .seen_at
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
-                    if due {
-                        self.seen = receiver::scan();
-                        self.seen_at = Some(std::time::Instant::now());
-                    }
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_secs(2));
-                    if self.seen.dongle_only() {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(receiver::DONGLE_NOTE).color(TEXT_2));
-                    }
-                }
-                ui.add_space(26.0);
-                theme::rule(ui);
-                ui.add_space(12.0);
-                ui.label(RichText::new("Not found?").font(medium(16.0)));
-                ui.add_space(4.0);
-                for t in [
-                    "Needs the cable and USB mode (Fn+T).",
-                    "Close the official configurator.",
-                ] {
-                    ui.label(RichText::new(t).color(TEXT_2));
-                }
-                if cfg!(target_os = "linux") {
-                    let rule_installed = udev_install::rule_installed();
-                    ui.label(
-                        RichText::new(if rule_installed {
-                            "The udev rule is installed. Unplug and replug the keyboard."
-                        } else {
-                            "Add this udev rule, then unplug and replug:"
-                        })
-                        .color(TEXT_2),
-                    );
-                    let rule = udev_install::RULE_TEXT;
-                    ui.add_space(4.0);
-                    theme::card_frame().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                        ui.label(RichText::new(rule).monospace().size(12.5));
-                    });
-                    if !rule_installed && udev_install::pkexec_available() {
-                        ui.add_space(6.0);
-                        let busy = matches!(self.install, Install::Running);
-                        if theme::primary(ui, if busy { "Installing…" } else { "Install rule (asks for your password)" }, !busy).clicked() {
-                            self.install = Install::Running;
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            self.install_rx = Some(rx);
-                            std::thread::spawn(move || {
-                                let _ = tx.send(udev_install::install());
-                            });
-                        }
-                        match &self.install {
-                            Install::Done => {
-                                ui.add_space(4.0);
-                                theme::note(ui, true, "Installed. Unplug and replug the keyboard.");
-                            }
-                            Install::Failed(m) => {
-                                ui.add_space(4.0);
-                                theme::note(ui, false, m);
-                            }
-                            Install::Idle | Install::Running => {}
-                        }
-                        ui.add_space(2.0);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Or save it as /etc/udev/rules.d/70-nd75.rules and run sudo udevadm control --reload.").color(MUTED).size(13.5));
-                        if theme::link(ui, "Copy rule").clicked() {
-                            ui.ctx().copy_text(rule.to_owned());
-                        }
-                    });
-                } else if cfg!(target_os = "macos") {
-                    ui.label(
-                        RichText::new("If macOS blocks it, allow this app under Privacy & Security → Input Monitoring.")
-                            .color(TEXT_2),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("No driver needed on Windows.")
-                            .color(TEXT_2),
-                    );
-                }
-                ui.add_space(26.0);
-                theme::rule(ui);
-                ui.add_space(12.0);
-                ui.label(RichText::new("Connection modes").font(medium(16.0)));
-                ui.add_space(4.0);
-                egui::Grid::new("modes").num_columns(2).spacing([28.0, 5.0]).show(ui, |ui| {
-                    for (mode, keys) in [
-                        ("USB cable", "Fn+T"),
-                        ("Bluetooth 1, 2, 3", "Fn+Q, Fn+W, Fn+E (hold 3 s to pair)"),
-                        ("2.4 GHz receiver", "Fn+R (hold 3 s to pair)"),
-                    ] {
-                        ui.label(RichText::new(mode).color(TEXT_2));
-                        ui.label(RichText::new(keys).monospace().size(13.0));
-                        ui.end_row();
-                    }
+                    _ => self.connect_help(ui),
                 });
-            });
-        });
+            },
+        );
     }
+
+    fn connect_form(&mut self, ui: &mut egui::Ui) {
+        theme::heading(ui, "Connect");
+        theme::segmented(
+            ui,
+            &mut self.link,
+            &[(Link::Usb, "USB cable"), (Link::Dongle, "2.4G dongle")],
+        );
+        ui.add_space(4.0);
+        let steps = if self.link == Link::Dongle {
+            ["Plug in the dongle.", "Press Fn+R on the keyboard."]
+        } else {
+            ["Plug in the cable.", "Press Fn+T on the keyboard."]
+        };
+        for (i, s) in steps.iter().enumerate() {
+            ui.label(format!("{}. {s}", i + 1));
+        }
+        if self.link == Link::Dongle {
+            theme::small(ui, "Screen images and live lighting need the cable.");
+        }
+        ui.add_space(4.0);
+        let busy = matches!(self.conn, Conn::Connecting);
+        if theme::primary(ui, if busy { "Connecting" } else { "Connect" }, !busy).clicked() {
+            self.conn = Conn::Connecting;
+            if self.link == Link::Dongle {
+                self.worker.send(Cmd::ConnectRadio);
+            } else {
+                self.worker.send(Cmd::Connect {
+                    fake: self.want_fake,
+                });
+            }
+        }
+        if let Conn::Failed(m) = &self.conn {
+            theme::note(ui, false, m);
+        }
+        if cfg!(target_os = "linux") {
+            let due = self
+                .seen_at
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
+            if due {
+                self.seen = receiver::scan();
+                self.seen_at = Some(std::time::Instant::now());
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(2));
+            if self.seen.dongle_only() && self.link != Link::Dongle {
+                ui.label(RichText::new(receiver::DONGLE_NOTE).color(TEXT_2));
+            }
+        }
+    }
+
+    fn modes_table(ui: &mut egui::Ui) {
+        theme::heading(ui, "Connection modes");
+        let row = |a: &str, b: &str| vec![a.to_owned(), b.to_owned()];
+        theme::table(
+            ui,
+            &[("Mode", 1.0, false), ("Keys", 1.0, false)],
+            &[
+                row("USB", "Fn+T"),
+                row("Bluetooth 1, 2, 3", "Fn+Q, Fn+W, Fn+E"),
+                row("2.4G", "Fn+R"),
+            ],
+        );
+        ui.add_space(6.0);
+        theme::small(ui, "Hold for 3 s to pair.");
+    }
+
+    fn connect_help(&mut self, ui: &mut egui::Ui) {
+        theme::heading(ui, "Not found");
+        ui.label("Close the official configurator.");
+        if cfg!(target_os = "linux") {
+            let installed = udev_install::rule_installed();
+            ui.label(if installed {
+                "The udev rule is installed. Replug the keyboard."
+            } else {
+                "The udev rule is missing. Install it, then replug the keyboard."
+            });
+            let rule = udev_install::RULE_TEXT;
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .stroke(Stroke::new(1.0_f32, theme::LINE_STRONG))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(rule).monospace().size(12.0));
+                });
+            theme::small(ui, "/etc/udev/rules.d/70-nd75.rules");
+            ui.horizontal(|ui| {
+                if !installed && udev_install::pkexec_available() {
+                    let busy = matches!(self.install, Install::Running);
+                    let label = if busy { "Installing" } else { "Install rule" };
+                    if theme::secondary(ui, label, !busy).clicked() {
+                        self.install = Install::Running;
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.install_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(udev_install::install());
+                        });
+                    }
+                }
+                if theme::secondary(ui, "Copy rule", true).clicked() {
+                    ui.ctx().copy_text(rule.to_owned());
+                }
+            });
+            match &self.install {
+                Install::Done => theme::note(ui, true, "Installed. Replug the keyboard."),
+                Install::Failed(m) => theme::note(ui, false, m),
+                Install::Idle | Install::Running => {}
+            }
+            theme::small(ui, "After copying by hand: sudo udevadm control --reload");
+        } else if cfg!(target_os = "macos") {
+            ui.label("Allow this app in Privacy & Security, Input Monitoring.");
+        } else {
+            ui.label("Windows needs no driver.");
+        }
+    }
+}
+
+/// White text in the header that acts as a button.
+fn header_link(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let r = ui.add(
+        egui::Label::new(RichText::new(text).color(HEADER_TEXT).size(13.5)).sense(Sense::click()),
+    );
+    if r.hovered() {
+        ui.painter().hline(
+            r.rect.x_range(),
+            r.rect.bottom(),
+            Stroke::new(1.0_f32, HEADER_TEXT),
+        );
+    }
+    r
 }
 
 impl App {
@@ -731,27 +735,38 @@ impl eframe::App for App {
             self.keymap.pump(&|c| worker.send(c));
         }
 
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(HEADER_BG)
+                    .inner_margin(egui::Margin::symmetric(MARGIN_X, 0)),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| self.header(ui));
         if connected {
-            egui::TopBottomPanel::top("header")
+            egui::TopBottomPanel::bottom("status")
                 .frame(
                     egui::Frame::new()
-                        .fill(HEADER_BG)
-                        .inner_margin(egui::Margin {
-                            left: 28,
-                            right: 28,
-                            top: 12,
-                            bottom: 0,
-                        }),
+                        .fill(theme::SURFACE)
+                        .inner_margin(egui::Margin::symmetric(MARGIN_X, 4)),
                 )
-                .show_separator_line(false)
-                .show(ctx, |ui| self.header(ui));
+                .show(ctx, |ui| self.status_bar(ui));
+            if self.tab != Tab::Settings {
+                egui::TopBottomPanel::top("toolbar")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(theme::SURFACE)
+                            .inner_margin(egui::Margin::symmetric(MARGIN_X, 8)),
+                    )
+                    .show(ctx, |ui| self.toolbar(ui));
+            }
         }
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
-                    .inner_margin(egui::Margin::symmetric(28, 22)),
+                    .inner_margin(egui::Margin::symmetric(MARGIN_X, 0)),
             )
             .show(ctx, |ui| {
                 // The bar floats over the page and shows only when the page
@@ -776,14 +791,21 @@ impl eframe::App for App {
                                 (outer.left(), outer.right()),
                             )
                         });
-                        // Centre the page column when the window is wider.
-                        let pad = ((ui.available_width() - 1180.0) / 2.0).max(0.0);
+                        // The board is centred when the window is wider; forms
+                        // stay under the toolbar's left end.
+                        let board = connected && matches!(self.tab, Tab::Keymap | Tab::Lighting);
+                        let pad = if board {
+                            ((ui.available_width() - PAGE_W) / 2.0).max(0.0)
+                        } else {
+                            0.0
+                        };
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.add_space(pad);
                             ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                ui.set_max_width(ui.available_width().min(1180.0));
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.set_max_width(ui.available_width().min(PAGE_W));
+                                ui.add_space(4.0);
                                 if !connected {
                                     self.connect_screen(ui);
                                     return;
@@ -820,10 +842,9 @@ impl eframe::App for App {
                                             &send,
                                         );
                                         if radio {
-                                            ui.add_space(12.0);
+                                            theme::divider(ui);
                                             self.wireless_music_ui(ui);
                                             if let Some(e) = &self.wireless_err {
-                                                ui.add_space(10.0);
                                                 theme::note(ui, false, e);
                                             }
                                         }
@@ -832,6 +853,7 @@ impl eframe::App for App {
                                     Tab::Screen => self.screen.ui(ui, &send),
                                     Tab::Settings => {
                                         let before = self.variant;
+                                        ui.add_space(12.0);
                                         self.settings.ui(
                                             ui,
                                             &mut self.variant,
@@ -839,13 +861,18 @@ impl eframe::App for App {
                                             &mut self.case,
                                             self.tray.is_some().then_some(&mut self.close),
                                             &send,
+                                            &mut |ui| self.profiles.login_row(ui),
                                         );
                                         if self.variant != before {
                                             self.layout = layout(self.variant);
                                         }
+                                        theme::divider(ui);
                                         self.profiles.ui(ui, connected, &send);
+                                        theme::divider(ui);
+                                        self.macros.reset_ui(ui, &send);
                                     }
                                 }
+                                ui.add_space(20.0);
                             });
                         });
                     });
