@@ -232,6 +232,10 @@ impl Time {
             6 => self.weekday,
             7 => self.month,
             8 => self.year,
+            // The alarm registers, off. The firmware acknowledges the last
+            // byte it reads, so the chip goes on to register 9; its set top
+            // bit leaves the data wire free for the stop.
+            9..=12 => return 0x80,
             _ => 0,
         };
         ((v / 10) << 4) | (v % 10)
@@ -414,6 +418,11 @@ mod tests {
         (t.month, t.day, t.hour, t.minute, t.second) = (2, 28, 23, 59, 59);
         t.tick();
         assert_eq!((t.month, t.day), (2, 29));
+    }
+
+    #[test]
+    fn the_alarm_registers_leave_the_wire_free() {
+        assert_eq!(Time::default().reg(9), 0x80);
     }
 
     #[test]
