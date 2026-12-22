@@ -3,11 +3,11 @@
 //! Rules the views follow:
 //! - Type: 14 body, 13.5 medium for controls, 14 semibold for section titles,
 //!   12.5 for secondary text. Nothing larger except the dialog title (16).
-//! - Every control is `CTL_H` high; rows are 8 apart, sections 16 and a rule.
-//! - Corners are `RADIUS`. No shadows, no filled boxes around groups.
+//! - Every control is `CTL_H` high; rows are 8 apart.
+//! - Each group of controls sits in a white `panel`; panels are `GAP` apart.
 //! - Form labels sit in a `LABEL_W` column on the left.
-//! - Teal fill only on the primary button, ticks and sliders; a chosen item
-//!   gets `SELECT`. One primary button per view, at the right of the toolbar.
+//! - Teal fill on the primary button, the chosen tile, ticks and sliders. One
+//!   primary button per view.
 
 use eframe::egui::{
     self, pos2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect,
@@ -36,12 +36,19 @@ pub const HOVER: Color32 = Color32::from_rgb(0xe3, 0xed, 0xea);
 pub const DANGER: Color32 = Color32::from_rgb(0xb4, 0x23, 0x18);
 
 /// Height of every button, field and drop-down.
-pub const CTL_H: f32 = 28.0;
+pub const CTL_H: f32 = 34.0;
 /// Height of a list or table row.
 pub const ROW_H: f32 = 26.0;
 /// Width of the label column in a form.
-pub const LABEL_W: f32 = 112.0;
-pub const RADIUS: CornerRadius = CornerRadius::same(3);
+pub const LABEL_W: f32 = 104.0;
+pub const RADIUS: CornerRadius = CornerRadius::same(6);
+const PANEL_RADIUS: CornerRadius = CornerRadius::same(8);
+/// Quiet fill of a tile that is not chosen.
+pub const TILE: Color32 = Color32::from_rgb(0xf1, 0xf6, 0xf4);
+/// Something that waits for the user, as a dot beside its text.
+pub const WAITING: Color32 = Color32::from_rgb(0xe0, 0x8a, 0x1e);
+/// Between two panels.
+pub const GAP: f32 = 16.0;
 
 pub const SEMIBOLD: &str = "semibold";
 pub const MEDIUM: &str = "medium";
@@ -133,14 +140,19 @@ pub fn install(ctx: &egui::Context) {
         v.faint_bg_color = BG;
         v.hyperlink_color = ACCENT;
         v.selection.bg_fill = SELECT;
-        v.selection.stroke = Stroke::new(1.0_f32, TEXT);
+        v.selection.stroke = Stroke::new(1.5_f32, ACCENT);
         v.slider_trailing_fill = true;
         v.handle_shape = egui::style::HandleShape::Circle;
         v.window_stroke = Stroke::new(1.0_f32, LINE_STRONG);
         v.window_corner_radius = RADIUS;
         v.menu_corner_radius = RADIUS;
-        v.window_shadow = egui::Shadow::NONE;
-        v.popup_shadow = egui::Shadow::NONE;
+        v.window_shadow = egui::Shadow {
+            offset: [0, 6],
+            blur: 20,
+            spread: 0,
+            color: Color32::from_black_alpha(36),
+        };
+        v.popup_shadow = v.window_shadow;
         for (w, fill, stroke) in [
             (&mut v.widgets.noninteractive, BG, LINE),
             (&mut v.widgets.inactive, SURFACE, LINE_STRONG),
@@ -214,6 +226,15 @@ fn button(ui: &mut Ui, text: &str, enabled: bool, kind: Kind) -> Response {
         }
     };
     let p = ui.painter();
+    if kind == Kind::Primary && live {
+        let shadow = egui::Shadow {
+            offset: [0, 3],
+            blur: 8,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0x00, 0x8b, 0x77, 60),
+        };
+        p.add(shadow.as_shape(rect, RADIUS));
+    }
     p.rect(
         rect,
         RADIUS,
@@ -257,9 +278,9 @@ pub fn danger(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     button(ui, text, enabled, Kind::Danger)
 }
 
-/// A square tick box with its label.
+/// A round tick with its label.
 pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
-    const BOX: f32 = 15.0;
+    const BOX: f32 = 16.0;
     let g = ui
         .painter()
         .layout_no_wrap(text.to_owned(), FontId::proportional(14.0), TEXT);
@@ -284,12 +305,11 @@ pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
         (false, false) => (SURFACE, MUTED),
         (false, true) => (HOVER, MUTED),
     };
-    p.rect(
-        b,
-        CornerRadius::same(2),
+    p.circle(
+        b.center(),
+        BOX / 2.0 - 0.5,
         fill,
         Stroke::new(1.0_f32, edge),
-        StrokeKind::Inside,
     );
     if *on {
         let c = b.center();
@@ -303,7 +323,11 @@ pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
         ));
     }
     if r.has_focus() {
-        focus_ring(p, b);
+        p.circle_stroke(
+            b.center(),
+            BOX / 2.0 + 1.5,
+            Stroke::new(1.0_f32, ACCENT_DOWN),
+        );
     }
     p.galley(
         pos2(b.right() + gap, rect.center().y - g.size().y / 2.0),
@@ -313,8 +337,9 @@ pub fn check(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
     r
 }
 
-/// One bordered strip cut into cells, the chosen one tinted.
+/// A row of joined boxes on a grey track, the chosen one raised.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
+    const PAD: f32 = 3.0;
     let galleys: Vec<_> = options
         .iter()
         .map(|(_, t)| {
@@ -324,68 +349,120 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         .collect();
     // Tighter cells where there is little room.
     let text: f32 = galleys.iter().map(|g| g.size().x.max(8.0)).sum();
-    let pad = ((ui.available_width() - text) / (2.0 * options.len() as f32)).clamp(5.0, 11.0);
+    let room = ui.available_width() - 2.0 * PAD - text;
+    let pad = (room / (2.0 * options.len() as f32)).clamp(5.0, 13.0);
     let widths: Vec<f32> = galleys
         .iter()
-        .map(|g| (g.size().x.max(8.0) + pad * 2.0).ceil())
+        .map(|g| (g.size().x.max(8.0) + pad * 2.0).floor())
         .collect();
     let base = ui.next_auto_id();
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(widths.iter().sum(), CTL_H), Sense::hover());
+    let size = Vec2::new(widths.iter().sum::<f32>() + PAD * 2.0, CTL_H);
+    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(outer, RADIUS, SURFACE);
+    p.rect_filled(outer, PANEL_RADIUS, TRACK);
     let mut changed = false;
-    let mut x = outer.left();
-    let last = options.len().saturating_sub(1);
+    let mut x = outer.left() + PAD;
     for (i, ((v, name), g)) in options.iter().zip(galleys).enumerate() {
-        let rect = Rect::from_min_size(pos2(x, outer.top()), Vec2::new(widths[i], CTL_H));
+        let rect = Rect::from_min_size(
+            pos2(x, outer.top() + PAD),
+            Vec2::new(widths[i], CTL_H - PAD * 2.0),
+        );
         x += widths[i];
         let r = ui.interact(rect, base.with(i), Sense::click());
         let on = *value == *v;
         r.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), on, *name)
         });
-        let side = |edge: bool| if edge { RADIUS.nw } else { 0 };
-        let cr = CornerRadius {
-            nw: side(i == 0),
-            sw: side(i == 0),
-            ne: side(i == last),
-            se: side(i == last),
-        };
         if on {
-            p.rect_filled(rect, cr, SELECT);
-        } else if r.hovered() {
-            p.rect_filled(rect, cr, HOVER);
-        }
-        if i > 0 {
-            p.vline(
-                rect.left(),
-                rect.y_range(),
-                Stroke::new(1.0_f32, LINE_STRONG),
+            p.rect(
+                rect,
+                RADIUS,
+                SURFACE,
+                Stroke::new(1.0_f32, LINE),
+                StrokeKind::Inside,
             );
+        } else if r.hovered() {
+            p.rect_filled(rect, RADIUS, HOVER);
         }
         p.galley(
             rect.center() - g.size() / 2.0,
             g,
-            if on { TEXT } else { TEXT_2 },
+            if on { ACCENT_HOVER } else { TEXT_2 },
         );
         if r.has_focus() {
-            focus_ring(&p, rect.shrink(2.0));
+            focus_ring(&p, rect.shrink(1.0));
         }
         if r.clicked() && !on {
             *value = *v;
             changed = true;
         }
     }
-    p.rect_stroke(
-        outer,
-        RADIUS,
-        Stroke::new(1.0_f32, LINE_STRONG),
-        StrokeKind::Inside,
-    );
     changed
 }
 
-/// A list box: `cols` columns filled top to bottom. Returns the clicked item.
+/// Paints a tile's box and returns the colour of its text.
+fn tile_box(ui: &Ui, rect: Rect, r: &Response, on: bool) -> Color32 {
+    let (fill, color) = match (on, r.hovered()) {
+        (true, _) => (ACCENT, Color32::WHITE),
+        (false, true) => (HOVER, TEXT),
+        (false, false) => (TILE, TEXT_2),
+    };
+    ui.painter().rect_filled(rect, RADIUS, fill);
+    if r.has_focus() {
+        focus_ring(ui.painter(), rect);
+    }
+    color
+}
+
+/// Height of a tile.
+pub const TILE_H: f32 = 36.0;
+
+/// Tiles in `cols` columns filled left to right. `lead` is room at the left of
+/// each tile that `draw` fills (tile number, that room, hovered). Returns the
+/// clicked tile.
+pub fn tiles(
+    ui: &mut Ui,
+    id: &str,
+    items: &[&str],
+    selected: Option<usize>,
+    cols: usize,
+    lead: f32,
+    mut draw: impl FnMut(&mut Ui, usize, Rect, bool),
+) -> Option<usize> {
+    const SPACE: f32 = 6.0;
+    let rows = items.len().div_ceil(cols);
+    let h = rows as f32 * (TILE_H + SPACE) - SPACE;
+    let (outer, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), h.max(0.0)), Sense::hover());
+    let w = (outer.width() - SPACE * (cols - 1) as f32) / cols as f32;
+    let mut hit = None;
+    for (i, name) in items.iter().enumerate() {
+        let at = Vec2::new(
+            (i % cols) as f32 * (w + SPACE),
+            (i / cols) as f32 * (TILE_H + SPACE),
+        );
+        let rect = Rect::from_min_size(outer.min + at, Vec2::new(w, TILE_H));
+        let r = ui.interact(rect, ui.id().with((id, i)), Sense::click());
+        let on = selected == Some(i);
+        r.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, *name)
+        });
+        let color = tile_box(ui, rect, &r, on);
+        let mut text = rect.shrink2(Vec2::new(10.0, 0.0));
+        if lead > 0.0 {
+            let room = Rect::from_min_size(rect.min, Vec2::new(lead, TILE_H));
+            draw(ui, i, room, r.hovered());
+            text.min.x = rect.left() + lead + 8.0;
+        }
+        text_in(ui.painter(), text, name, medium(13.5), color);
+        if r.clicked() {
+            hit = Some(i);
+        }
+    }
+    hit
+}
+
+/// Tiles with only a name.
 pub fn list_box(
     ui: &mut Ui,
     id: &str,
@@ -393,54 +470,42 @@ pub fn list_box(
     selected: Option<usize>,
     cols: usize,
 ) -> Option<usize> {
-    let rows = items.len().div_ceil(cols).max(1);
-    let size = Vec2::new(ui.available_width(), rows as f32 * ROW_H + 2.0);
-    let (outer, _) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter().clone();
-    p.rect(
-        outer,
-        RADIUS,
-        SURFACE,
-        Stroke::new(1.0_f32, LINE_STRONG),
-        StrokeKind::Inside,
+    tiles(ui, id, items, selected, cols, 0.0, |_, _, _, _| {})
+}
+
+/// A white box around a group of controls, as wide as the room there is.
+pub fn panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .corner_radius(PANEL_RADIUS)
+        .shadow(egui::Shadow {
+            offset: [0, 3],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0x17, 0x33, 0x2d, 16),
+        })
+        .inner_margin(egui::Margin::symmetric(18, 16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// Text with a coloured dot before it: the state of something.
+pub fn state(ui: &mut Ui, dot: Color32, text: &str) {
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(13.5), TEXT_2);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 15.0, CTL_H), Sense::hover());
+    let p = ui.painter();
+    p.circle_filled(pos2(rect.left() + 4.0, rect.center().y), 4.0, dot);
+    p.galley(
+        pos2(rect.left() + 15.0, rect.center().y - g.size().y / 2.0),
+        g,
+        TEXT_2,
     );
-    let inner = outer.shrink(1.0);
-    let w = inner.width() / cols as f32;
-    let mut hit = None;
-    for (i, name) in items.iter().enumerate() {
-        let rect = Rect::from_min_size(
-            inner.min + Vec2::new((i / rows) as f32 * w, (i % rows) as f32 * ROW_H),
-            Vec2::new(w, ROW_H),
-        );
-        let r = ui.interact(rect, ui.id().with((id, i)), Sense::click());
-        let on = selected == Some(i);
-        r.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, *name)
-        });
-        if on {
-            p.rect_filled(rect, 0.0, SELECT);
-        } else if r.hovered() {
-            p.rect_filled(rect, 0.0, HOVER);
-        }
-        text_in(
-            &p,
-            rect.shrink2(Vec2::new(8.0, 0.0)),
-            name,
-            FontId::proportional(14.0),
-            TEXT,
-        );
-        if r.clicked() {
-            hit = Some(i);
-        }
-    }
-    for c in 1..cols {
-        p.vline(
-            inner.left() + c as f32 * w,
-            inner.y_range(),
-            Stroke::new(1.0_f32, LINE),
-        );
-    }
-    hit
 }
 
 /// One line of text at the left of `rect`, cut short when it doesn't fit.
@@ -523,7 +588,7 @@ pub fn menu(ui: &mut Ui, text: &str, enabled: bool, add: impl FnOnce(&mut Ui)) {
 /// A text field as high as the buttons.
 pub fn field(text: &mut String) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text)
-        .margin(egui::Margin::symmetric(7, 5))
+        .margin(egui::Margin::symmetric(10, 6))
         .min_size(Vec2::new(0.0, CTL_H))
         .vertical_align(egui::Align::Center)
 }
@@ -544,8 +609,8 @@ pub fn divider(ui: &mut Ui) {
 
 /// Title of a section.
 pub fn heading(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).font(semibold(14.0)).color(TEXT));
-    ui.add_space(2.0);
+    ui.label(RichText::new(text).font(semibold(15.5)).color(TEXT));
+    ui.add_space(4.0);
 }
 
 /// Section title followed by a count or state in grey.
@@ -554,7 +619,7 @@ pub fn heading_with(ui: &mut Ui, text: &str, state: &str) {
         // As high as a plain heading.
         ui.spacing_mut().interact_size.y = 0.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(text).font(semibold(14.0)).color(TEXT));
+            ui.label(RichText::new(text).font(semibold(15.5)).color(TEXT));
             ui.label(RichText::new(state).color(MUTED));
         });
     });
@@ -564,12 +629,6 @@ pub fn heading_with(ui: &mut Ui, text: &str, state: &str) {
 /// Secondary text.
 pub fn small(ui: &mut Ui, text: &str) -> Response {
     ui.label(RichText::new(text).color(MUTED).size(12.5))
-}
-
-/// Secondary text that belongs to the control above it.
-pub fn hint(ui: &mut Ui, text: &str) {
-    ui.add_space(-4.0);
-    small(ui, text);
 }
 
 /// Text in red or normal, for the result of an action.
@@ -600,15 +659,15 @@ pub fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
-/// Columns side by side, the last one taking what is left. Stacked with
-/// rules between them when they don't fit.
+/// Columns side by side, the last one taking what is left. Stacked when
+/// they don't fit.
 pub fn columns(ui: &mut Ui, widths: &[f32], gap: f32, mut add: impl FnMut(&mut Ui, usize)) {
     let need = widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32;
     let room = ui.available_width();
     if room + 0.5 < need {
         for i in 0..widths.len() {
             if i > 0 {
-                divider(ui);
+                ui.add_space(gap.min(GAP));
             }
             ui.push_id(i, |ui| add(ui, i));
         }
@@ -650,8 +709,8 @@ pub fn dialog<R>(
         .frame(
             egui::Frame::new()
                 .fill(SURFACE)
-                .stroke(Stroke::new(1.0_f32, MUTED))
-                .corner_radius(RADIUS)
+                .stroke(Stroke::new(1.0_f32, LINE))
+                .corner_radius(PANEL_RADIUS)
                 .inner_margin(egui::Margin::same(20)),
         )
         .show(ctx, |ui| {
@@ -691,7 +750,7 @@ pub fn slider(
     ui.horizontal(|ui| {
         label_cell(ui, label);
         let (rect, r) = ui.allocate_exact_size(Vec2::new(200.0, CTL_H), Sense::click_and_drag());
-        let (x0, x1) = (rect.left() + 4.0, rect.right() - 4.0);
+        let (x0, x1) = (rect.left() + 7.0, rect.right() - 7.0);
         if let Some(p) = r.interact_pointer_pos() {
             let v = lo + ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0) * (hi - lo);
             if v != *value {
@@ -703,16 +762,17 @@ pub fn slider(
         let x = x0 + t * (x1 - x0);
         let y = rect.center().y;
         let p = ui.painter();
-        p.hline(x0..=x1, y, Stroke::new(2.0_f32, LINE_STRONG));
-        p.hline(x0..=x, y, Stroke::new(2.0_f32, ACCENT));
-        p.rect_filled(
-            Rect::from_center_size(pos2(x, y), Vec2::new(8.0, 16.0)),
-            CornerRadius::same(2),
+        p.hline(x0..=x1, y, Stroke::new(3.0_f32, LINE_STRONG));
+        p.hline(x0..=x, y, Stroke::new(3.0_f32, ACCENT));
+        p.circle(
+            pos2(x, y),
+            7.0,
             if r.hovered() || r.dragged() {
-                ACCENT_HOVER
-            } else {
                 ACCENT
+            } else {
+                SURFACE
             },
+            Stroke::new(2.0_f32, ACCENT),
         );
         ui.label(RichText::new(text(*value)).color(TEXT_2));
     });

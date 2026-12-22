@@ -2,6 +2,7 @@
 
 use crate::macros::Macro;
 use crate::profiles::{self, Profile};
+use crate::settings;
 use crate::theme;
 use crate::worker::Cmd;
 use crate::{autostart, autoswitch};
@@ -68,14 +69,11 @@ impl ProfilesPanel {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, connected: bool, send: &dyn Fn(Cmd)) {
-        theme::columns(ui, &[560.0, 560.0], 40.0, |ui, i| match i {
-            0 => self.list_ui(ui, connected, send),
-            _ => self.programs_ui(ui),
-        });
+        settings::section(ui, "Profiles", |ui| self.list_ui(ui, connected, send));
+        settings::section(ui, "Profile per program", |ui| self.programs_ui(ui));
     }
 
     fn list_ui(&mut self, ui: &mut Ui, connected: bool, send: &dyn Fn(Cmd)) {
-        theme::heading(ui, "Profiles");
         let free = connected && self.saving.is_none() && !self.applying;
         ui.horizontal(|ui| {
             ui.add(
@@ -186,14 +184,14 @@ impl ProfilesPanel {
 
     /// Which profile goes with which program.
     fn programs_ui(&mut self, ui: &mut Ui) {
-        theme::heading(ui, "Profile per program");
         let before = self.auto.enabled;
-        theme::check(ui, &mut self.auto.enabled, "Switch automatically");
+        let hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+        let body = if hyprland { "" } else { "Needs Hyprland." };
+        settings::row(ui, "Switch automatically", body, |ui| {
+            theme::segmented(ui, &mut self.auto.enabled, &[(false, "Off"), (true, "On")]);
+        });
         if before != self.auto.enabled {
             self.save_auto();
-        }
-        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-            theme::small(ui, "Needs Hyprland.");
         }
         if !self.list.is_empty() {
             self.rule_profile = self.rule_profile.min(self.list.len() - 1);
@@ -253,9 +251,9 @@ impl ProfilesPanel {
         if !autostart::supported() {
             return;
         }
-        theme::row(ui, "Login", |ui| {
+        settings::row(ui, "Start at login", "Starts minimised.", |ui| {
             let before = self.autostart;
-            theme::check(ui, &mut self.autostart, "Start minimised at login");
+            theme::segmented(ui, &mut self.autostart, &[(false, "Off"), (true, "On")]);
             if before != self.autostart {
                 if let Err(e) = autostart::set(self.autostart) {
                     self.autostart = before;

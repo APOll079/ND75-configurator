@@ -364,22 +364,22 @@ impl MacrosTab {
         ui.add_space(8.0);
 
         let has = self.selected < self.list.len();
-        if ui.available_width() >= 1040.0 {
-            theme::columns(ui, &[220.0, 460.0, 300.0], 36.0, |ui, i| match i {
-                0 => self.list_ui(ui),
-                1 => self.data_ui(ui, legends),
-                _ if has => self.props_ui(ui, legends),
+        if ui.available_width() >= 1140.0 {
+            theme::columns(ui, &[250.0, 540.0, 370.0], theme::GAP, |ui, i| match i {
+                0 => theme::panel(ui, |ui| self.list_ui(ui)),
+                1 => theme::panel(ui, |ui| self.data_ui(ui, legends)),
+                _ if has => theme::panel(ui, |ui| self.props_ui(ui, legends)),
                 _ => {}
             });
         } else {
-            theme::columns(ui, &[200.0, 460.0], 24.0, |ui, i| match i {
-                0 => self.list_ui(ui),
+            theme::columns(ui, &[210.0, 480.0], theme::GAP, |ui, i| match i {
+                0 => theme::panel(ui, |ui| self.list_ui(ui)),
                 _ => {
                     if has {
-                        self.props_ui(ui, legends);
-                        theme::divider(ui);
+                        theme::panel(ui, |ui| self.props_ui(ui, legends));
+                        ui.add_space(theme::GAP);
                     }
-                    self.data_ui(ui, legends);
+                    theme::panel(ui, |ui| self.data_ui(ui, legends));
                 }
             });
         }
@@ -589,7 +589,7 @@ impl MacrosTab {
             let r = ui.add(
                 theme::field(&mut m.name)
                     .char_limit(24)
-                    .desired_width(ui.available_width().min(240.0)),
+                    .desired_width((ui.available_width() - 20.0).min(240.0)),
             );
             if r.gained_focus() {
                 self.name_before = Some(m.name.clone());
@@ -648,7 +648,7 @@ impl MacrosTab {
                     ui.add_enabled(
                         idle,
                         theme::field(&mut self.text)
-                            .desired_width((ui.available_width() - 60.0).min(240.0)),
+                            .desired_width((ui.available_width() - 84.0).min(240.0)),
                     );
                     theme::secondary(ui, "Add", idle && !self.text.is_empty()).clicked()
                 })
@@ -829,11 +829,11 @@ impl MacrosTab {
             head.bottom(),
             egui::Stroke::new(1.0_f32, theme::LINE_STRONG),
         );
-        const ROW: f32 = 32.0;
+        const ROW: f32 = 42.0;
         egui::ScrollArea::vertical()
             .id_salt("macro-steps")
-            .max_height(ROW * 13.0)
-            .min_scrolled_height(ROW * 13.0)
+            .max_height(ROW * 11.0)
+            .min_scrolled_height(ROW * 11.0)
             .auto_shrink([false, true])
             .stick_to_bottom(recording)
             .show(ui, |ui| {
@@ -866,7 +866,7 @@ impl MacrosTab {
                     let num = format!("{}", i + 1);
                     theme::text_in(p, cell(8.0, KEY), &num, font.clone(), MUTED);
                     let name = step_label(s, legends);
-                    theme::text_in(p, cell(KEY, ACT - 8.0), &name, font.clone(), theme::TEXT);
+                    key_cap(p, cell(KEY, ACT - 12.0), &name);
                     if s.kind == StepKind::Wheel {
                         theme::text_in(p, cell(ACT, WAIT), "Scroll", font, TEXT_2);
                     }
@@ -1224,6 +1224,30 @@ fn hid_usage(k: Key) -> Option<u8> {
         ArrowUp => 0x52,
         _ => return None,
     })
+}
+
+/// The key of a step, drawn like the caps on the board.
+fn key_cap(p: &egui::Painter, room: egui::Rect, name: &str) {
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(name.to_owned(), medium(13.0), theme::TEXT);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room.width() - 18.0);
+    let g = p.layout_job(job);
+    let size = egui::vec2((g.size().x + 18.0).max(30.0), 28.0);
+    let cap = egui::Rect::from_min_size(
+        egui::pos2(room.left(), room.center().y - size.y / 2.0),
+        size,
+    );
+    p.rect_filled(cap, 5.0, egui::Color32::from_rgb(0xcf, 0xcb, 0xc0));
+    let mut top = cap;
+    top.max.y -= 3.0;
+    p.rect(
+        top,
+        5.0,
+        egui::Color32::from_rgb(0xf7, 0xf5, 0xee),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xd9, 0xd5, 0xca)),
+        egui::StrokeKind::Inside,
+    );
+    p.galley(top.center() - g.size() / 2.0, g, theme::TEXT);
 }
 
 #[cfg(test)]

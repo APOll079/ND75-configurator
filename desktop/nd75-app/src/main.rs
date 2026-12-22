@@ -14,6 +14,7 @@ mod autoswitch;
 mod background;
 mod colour_picker;
 mod config_file;
+mod effect_icon;
 mod fw_preview;
 mod global_keys;
 mod key_tester;
@@ -369,7 +370,7 @@ impl App {
         let (rect, r) = ui.allocate_exact_size(Vec2::new(g.size().x + 28.0, h), Sense::click());
         let p = ui.painter();
         // The page below: white where the tab has a toolbar.
-        let page = if tab == Tab::Settings {
+        let page = if matches!(tab, Tab::Settings | Tab::Screen) {
             theme::BG
         } else {
             theme::SURFACE
@@ -447,8 +448,7 @@ impl App {
             Tab::Keymap => self.keymap.toolbar(ui, &self.layout, &send),
             Tab::Lighting => self.lighting.toolbar(ui, &send),
             Tab::Macros => self.macros.toolbar(ui, &send),
-            Tab::Screen => self.screen.toolbar(ui, &send),
-            Tab::Settings => {}
+            Tab::Screen | Tab::Settings => {}
         });
     }
 
@@ -533,13 +533,13 @@ impl App {
             Vec2::new(w, 0.0),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                theme::columns(ui, &[400.0, 400.0], 48.0, |ui, i| match i {
+                theme::columns(ui, &[400.0, 400.0], theme::GAP, |ui, i| match i {
                     0 => {
-                        self.connect_form(ui);
-                        theme::divider(ui);
-                        Self::modes_table(ui);
+                        theme::panel(ui, |ui| self.connect_form(ui));
+                        ui.add_space(theme::GAP);
+                        theme::panel(ui, Self::modes_table);
                     }
-                    _ => self.connect_help(ui),
+                    _ => theme::panel(ui, |ui| self.connect_help(ui)),
                 });
             },
         );
@@ -751,7 +751,7 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(MARGIN_X, 4)),
                 )
                 .show(ctx, |ui| self.status_bar(ui));
-            if self.tab != Tab::Settings {
+            if !matches!(self.tab, Tab::Settings | Tab::Screen) {
                 egui::TopBottomPanel::top("toolbar")
                     .frame(
                         egui::Frame::new()
@@ -797,14 +797,8 @@ impl eframe::App for App {
                                 (outer.left(), outer.right()),
                             )
                         });
-                        // The board is centred when the window is wider; forms
-                        // stay under the toolbar's left end.
-                        let board = connected && matches!(self.tab, Tab::Keymap | Tab::Lighting);
-                        let pad = if board {
-                            ((ui.available_width() - PAGE_W) / 2.0).max(0.0)
-                        } else {
-                            0.0
-                        };
+                        // The page is centred when the window is wider.
+                        let pad = ((ui.available_width() - PAGE_W) / 2.0).max(0.0);
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.add_space(pad);
@@ -848,34 +842,37 @@ impl eframe::App for App {
                                             &send,
                                         );
                                         if radio {
-                                            theme::divider(ui);
-                                            self.wireless_music_ui(ui);
-                                            if let Some(e) = &self.wireless_err {
-                                                theme::note(ui, false, e);
-                                            }
+                                            ui.add_space(theme::GAP);
+                                            theme::panel(ui, |ui| {
+                                                self.wireless_music_ui(ui);
+                                                if let Some(e) = &self.wireless_err {
+                                                    theme::note(ui, false, e);
+                                                }
+                                            });
                                         }
                                     }
                                     Tab::Macros => self.macros.ui(ui, self.legends, &send),
                                     Tab::Screen => self.screen.ui(ui, &send),
                                     Tab::Settings => {
                                         let before = self.variant;
-                                        ui.add_space(12.0);
-                                        self.settings.ui(
-                                            ui,
-                                            &mut self.variant,
-                                            &mut self.legends,
-                                            &mut self.case,
-                                            self.tray.is_some().then_some(&mut self.close),
-                                            &send,
-                                            &mut |ui| self.profiles.login_row(ui),
-                                        );
+                                        settings::page(ui, |ui| {
+                                            self.settings.ui(
+                                                ui,
+                                                &mut self.variant,
+                                                &mut self.legends,
+                                                &mut self.case,
+                                                self.tray.is_some().then_some(&mut self.close),
+                                                &send,
+                                                &mut |ui| self.profiles.login_row(ui),
+                                            );
+                                            self.profiles.ui(ui, connected, &send);
+                                            settings::section(ui, "Reset", |ui| {
+                                                self.macros.reset_ui(ui, &send);
+                                            });
+                                        });
                                         if self.variant != before {
                                             self.layout = layout(self.variant);
                                         }
-                                        theme::divider(ui);
-                                        self.profiles.ui(ui, connected, &send);
-                                        theme::divider(ui);
-                                        self.macros.reset_ui(ui, &send);
                                     }
                                 }
                                 ui.add_space(20.0);

@@ -973,10 +973,6 @@ impl ScreenTab {
     }
 
     fn history_section(&mut self, ui: &mut Ui, ctx: &Context) {
-        if self.history.items.is_empty() {
-            return;
-        }
-        theme::divider(ui);
         theme::heading(ui, "History");
         let mut remove = None;
         for item in &self.history.items {
@@ -1133,17 +1129,8 @@ impl ScreenTab {
 
     // ---- UI ------------------------------------------------------------
 
-    /// What to show, and sending it.
-    pub fn toolbar(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
-        let ctx = ui.ctx().clone();
-        ui.scope(|ui| {
-            // Leave room for the button.
-            ui.set_max_width(ui.available_width() - 160.0);
-            let mut mode = self.mode;
-            if theme::segmented(ui, &mut mode, &MODES.map(|m| (m, m.name()))) {
-                self.choose_mode(&ctx, mode);
-            }
-        });
+    /// The button under the preview.
+    fn show_button(&mut self, ui: &mut Ui, ctx: &Context, send: &dyn Fn(Cmd)) {
         let can = match self.mode {
             Mode::Picture => self.picture.is_some(),
             Mode::Draw | Mode::Text => true,
@@ -1151,11 +1138,9 @@ impl ScreenTab {
             Mode::Calendar => !self.x.calendar.trim().is_empty(),
             Mode::Mail => !self.x.mail.trim().is_empty(),
         };
-        theme::at_right(ui, |ui| {
-            if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
-                self.show_on_keyboard(&ctx, send);
-            }
-        });
+        if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
+            self.show_on_keyboard(ctx, send);
+        }
     }
 
     pub fn ui(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
@@ -1181,7 +1166,7 @@ impl ScreenTab {
         if let Some(id) = self.resend.take() {
             self.resend_item(&ctx, id, send);
         }
-        self.paint_preview(ui, left_x, top, &ctx);
+        self.paint_preview(ui, left_x, top, &ctx, send);
     }
 
     fn handle_drops(&mut self, ctx: &Context) {
@@ -1278,11 +1263,18 @@ impl ScreenTab {
 
     /// The keyboard's screen in a dark bezel with the Show on keyboard button
     /// under it. Both follow the page while the controls beside them scroll.
-    fn paint_preview(&mut self, ui: &mut Ui, x: f32, col_top: f32, ctx: &Context) {
+    fn paint_preview(
+        &mut self,
+        ui: &mut Ui,
+        x: f32,
+        col_top: f32,
+        ctx: &Context,
+        send: &dyn Fn(Cmd),
+    ) {
         let ppp = ctx.pixels_per_point();
         let screen = preview_size(ppp);
         let bezel = screen + Vec2Ext::pad(BEZEL_PAD);
-        let total_h = bezel.y + 10.0 + self.send_height;
+        let total_h = bezel.y + 14.0 + self.send_height;
         let room = (self.right_height - total_h).max(0.0);
         let view_top = ui.clip_rect().min.y + 6.0;
         let y = (view_top - col_top).clamp(0.0, room) + col_top;
@@ -1312,9 +1304,10 @@ impl ScreenTab {
                 Color32::from_white_alpha(130),
             );
         }
-        let area = Rect::from_min_size(pos2(x, outer.bottom() + 10.0), vec2(bezel.x, 10_000.0));
+        let area = Rect::from_min_size(pos2(x, outer.bottom() + 14.0), vec2(bezel.x, 10_000.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         child.set_width(bezel.x);
+        self.show_button(&mut child, ctx, send);
         self.send_section(&mut child);
         let used = child.min_rect();
         self.send_height = used.height();
@@ -1322,36 +1315,49 @@ impl ScreenTab {
     }
 
     fn controls(&mut self, ui: &mut Ui, ctx: &Context) {
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "What to show");
+            let names = MODES.map(Mode::name);
+            let at = MODES.iter().position(|m| *m == self.mode);
+            let cols = if ui.available_width() > 640.0 { 6 } else { 3 };
+            if let Some(i) = theme::list_box(ui, "modes", &names, at, cols) {
+                self.choose_mode(ctx, MODES[i]);
+            }
+        });
+        ui.add_space(theme::GAP);
         if self.mode == Mode::Draw {
             if self.draw.section(ui, ctx) {
                 self.dirty = true;
             }
-            theme::divider(ui);
-            ui.set_max_width(ui.available_width().min(480.0));
-            self.presets_section(ui, ctx);
-            self.history_section(ui, ctx);
+            ui.add_space(theme::GAP);
+            self.saved_sections(ui, ctx);
             return;
         }
-        theme::columns(ui, &[470.0, 300.0], 36.0, |ui, i| match i {
+        theme::columns(ui, &[540.0, 290.0], theme::GAP, |ui, i| match i {
             0 => {
-                match self.mode {
+                theme::panel(ui, |ui| match self.mode {
                     Mode::Text => self.text_section(ui),
                     Mode::Weather => self.weather_section(ui, ctx),
                     Mode::Picture => self.picture_section(ui, ctx),
                     Mode::Calendar => self.path_section(ui, "Next event", ".ics file", true),
                     Mode::Mail => self.path_section(ui, "Unread mail", "Maildir folder", false),
                     Mode::Draw => {}
-                }
+                });
                 if self.mode != Mode::Picture {
-                    theme::divider(ui);
-                    self.colours_section(ui);
+                    ui.add_space(theme::GAP);
+                    theme::panel(ui, |ui| self.colours_section(ui));
                 }
             }
-            _ => {
-                self.presets_section(ui, ctx);
-                self.history_section(ui, ctx);
-            }
+            _ => self.saved_sections(ui, ctx),
         });
+    }
+
+    fn saved_sections(&mut self, ui: &mut Ui, ctx: &Context) {
+        theme::panel(ui, |ui| self.presets_section(ui, ctx));
+        if !self.history.items.is_empty() {
+            ui.add_space(theme::GAP);
+            theme::panel(ui, |ui| self.history_section(ui, ctx));
+        }
     }
 
     fn path_section(&mut self, ui: &mut Ui, title: &str, hint: &str, calendar: bool) {
@@ -1678,7 +1684,7 @@ impl ScreenTab {
         let c32 = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
         let tile = Rect::from_min_size(rect.min, vec2(rect.width(), 36.0));
         let p = ui.painter();
-        p.rect_filled(tile, 0.0, c32(col.bg));
+        p.rect_filled(tile, 5.0, c32(col.bg));
         p.text(
             tile.center() - vec2(0.0, 3.0),
             Align2::CENTER_CENTER,
@@ -1698,7 +1704,7 @@ impl ScreenTab {
         } else {
             (1.0_f32, LINE_STRONG)
         };
-        p.rect_stroke(tile, 0.0, Stroke::new(w, c), StrokeKind::Outside);
+        p.rect_stroke(tile, 5.0, Stroke::new(w, c), StrokeKind::Outside);
         let name = Rect::from_min_max(pos2(rect.left(), tile.bottom() + 2.0), rect.max);
         theme::text_in(
             p,

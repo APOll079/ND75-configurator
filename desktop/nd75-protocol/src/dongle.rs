@@ -334,11 +334,7 @@ impl Dongle {
     /// wait.
     pub fn write_page(&mut self, cmd: u8, data: &[u8]) -> Result<()> {
         check_page_write(cmd, data.len())?;
-        resend(
-            self,
-            |d| d.write_page_once(cmd, data),
-            |d| d.info().is_ok(),
-        )
+        resend(self, |d| d.write_page_once(cmd, data), |d| d.info().is_ok())
     }
 
     fn write_page_once(&mut self, cmd: u8, data: &[u8]) -> Result<()> {

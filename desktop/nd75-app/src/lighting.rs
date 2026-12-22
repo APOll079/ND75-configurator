@@ -108,6 +108,7 @@ pub struct LightingTab {
     grad_end: [u8; 3],
     pub live: crate::live_ui::LiveUi,
     preview: FwPreview,
+    icons: crate::effect_icon::Icons,
     /// Read-only reader of the keyboard's own input reports; runs only while a
     /// reactive mode is showing.
     watcher: Option<nd75_protocol::input::Watcher>,
@@ -156,6 +157,7 @@ impl LightingTab {
             grad_end: [0, 120, 255],
             live: Default::default(),
             preview: FwPreview::new(),
+            icons: Default::default(),
             watcher: None,
             watched: HashSet::new(),
             fn_map: Vec::new(),
@@ -423,7 +425,7 @@ impl LightingTab {
             let can = !self.sending && (!per_key || self.perkey_loaded);
             go = theme::primary(ui, "Write to keyboard", can).clicked();
             if unsaved {
-                ui.label(RichText::new("Not written").color(MUTED));
+                theme::state(ui, theme::WAITING, "Not written");
             }
         });
         if go {
@@ -578,17 +580,17 @@ impl LightingTab {
             let mut l = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(top));
             let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(top));
             if per_key {
-                self.per_key_tools(&mut l, layout);
-                theme::divider(&mut l);
-                self.groups(&mut l, layout);
-                self.per_key_colour(&mut r);
-                theme::divider(&mut r);
-                self.fills(&mut r, layout);
+                theme::panel(&mut l, |ui| self.per_key_tools(ui, layout));
+                l.add_space(theme::GAP);
+                theme::panel(&mut l, |ui| self.groups(ui, layout));
+                theme::panel(&mut r, |ui| self.per_key_colour(ui));
+                r.add_space(theme::GAP);
+                theme::panel(&mut r, |ui| self.fills(ui, layout));
             } else {
-                self.effect_list(&mut l, 2);
-                self.effect_colour(&mut r);
-                theme::divider(&mut r);
-                self.levels(&mut r);
+                theme::panel(&mut l, |ui| self.effect_list(ui, layout, 2));
+                theme::panel(&mut r, |ui| self.effect_colour(ui));
+                r.add_space(theme::GAP);
+                theme::panel(&mut r, |ui| self.levels(ui));
             }
         }
         if per_key {
@@ -611,7 +613,7 @@ impl LightingTab {
             }
             if side.is_none() {
                 ui.add_space(6.0);
-                self.effects_ui(ui);
+                self.effects_ui(ui, layout);
             }
         }
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -620,18 +622,16 @@ impl LightingTab {
                 self.remember(c);
             }
         }
-        if side.is_none() {
-            theme::divider(ui);
-        } else {
-            ui.add_space(10.0);
-        }
+        ui.add_space(theme::GAP);
         if self.wireless {
-            self.favourites_ui(ui);
+            theme::panel(ui, |ui| self.favourites_ui(ui));
             return;
         }
-        theme::columns(ui, &[340.0, 560.0], 40.0, |ui, i| match i {
-            0 => self.favourites_ui(ui),
-            _ => self.live.ui(ui, layout),
+        theme::columns(ui, &[400.0, 560.0], theme::GAP, |ui, i| {
+            theme::panel(ui, |ui| match i {
+                0 => self.favourites_ui(ui),
+                _ => self.live.ui(ui, layout),
+            })
         });
     }
 
@@ -824,27 +824,29 @@ impl LightingTab {
         }
     }
 
-    /// Below the board: three columns, or two when the window is narrow.
-    fn effects_ui(&mut self, ui: &mut Ui) {
-        if ui.available_width() >= 1000.0 {
-            theme::columns(ui, &[440.0, 320.0, 300.0], 40.0, |ui, i| match i {
-                0 => self.effect_list(ui, 4),
-                1 => self.effect_colour(ui),
-                _ => self.levels(ui),
+    /// Below the board: three panels, or two columns when the window is narrow.
+    fn effects_ui(&mut self, ui: &mut Ui, layout: &LayoutDef) {
+        if ui.available_width() >= 1140.0 {
+            theme::columns(ui, &[508.0, 330.0, 330.0], theme::GAP, |ui, i| {
+                theme::panel(ui, |ui| match i {
+                    0 => self.effect_list(ui, layout, 3),
+                    1 => self.effect_colour(ui),
+                    _ => self.levels(ui),
+                })
             });
         } else {
-            theme::columns(ui, &[310.0, 330.0], 32.0, |ui, i| match i {
-                0 => self.effect_list(ui, 2),
+            theme::columns(ui, &[340.0, 330.0], theme::GAP, |ui, i| match i {
+                0 => theme::panel(ui, |ui| self.effect_list(ui, layout, 2)),
                 _ => {
-                    self.effect_colour(ui);
-                    theme::divider(ui);
-                    self.levels(ui);
+                    theme::panel(ui, |ui| self.effect_colour(ui));
+                    ui.add_space(theme::GAP);
+                    theme::panel(ui, |ui| self.levels(ui));
                 }
             });
         }
     }
 
-    fn effect_list(&mut self, ui: &mut Ui, cols: usize) {
+    fn effect_list(&mut self, ui: &mut Ui, layout: &LayoutDef, cols: usize) {
         theme::heading(ui, "Effect");
         // Single off is left out of the list: it is too faint to be useful.
         // A board that already uses it keeps it.
@@ -855,7 +857,24 @@ impl LightingTab {
             .map(|(i, n)| (i, *n))
             .unzip();
         let at = modes.iter().position(|m| *m == self.state.mode as usize);
-        if let Some(i) = theme::list_box(ui, "effects", &names, at, cols).map(|n| modes[n]) {
+        // Each tile shows its effect on a small board, in the chosen colour.
+        let now = ui.input(|i| i.time);
+        self.icons.begin(&self.state, now);
+        let icons = &mut self.icons;
+        let lead = crate::effect_icon::SIZE.x + 8.0;
+        let hit = theme::tiles(
+            ui,
+            "effects",
+            &names,
+            at,
+            cols,
+            lead,
+            |ui, n, room, hover| {
+                let moving = hover || at == Some(n);
+                icons.show(ui, layout, modes[n] as u8, room, moving, now);
+            },
+        );
+        if let Some(i) = hit.map(|n| modes[n]) {
             self.state.mode = i as u8;
             let dirs = mode_directions(i as u8);
             if !dirs.is_empty() && !dirs.iter().any(|(d, _)| *d == self.state.direction) {
@@ -917,29 +936,27 @@ impl LightingTab {
 
     /// Everything under the board in Per key: selecting, colour, fills, groups.
     fn per_key_ui(&mut self, ui: &mut Ui, layout: &LayoutDef) {
-        if ui.available_width() >= 1000.0 {
-            theme::columns(ui, &[340.0, 330.0, 390.0], 40.0, |ui, i| match i {
-                0 => self.per_key_colour(ui),
-                1 => {
-                    self.per_key_tools(ui, layout);
-                }
+        if ui.available_width() >= 1140.0 {
+            theme::columns(ui, &[370.0, 390.0, 400.0], theme::GAP, |ui, i| match i {
+                0 => theme::panel(ui, |ui| self.per_key_colour(ui)),
+                1 => theme::panel(ui, |ui| self.per_key_tools(ui, layout)),
                 _ => {
-                    self.fills(ui, layout);
-                    ui.add_space(8.0);
-                    self.groups(ui, layout);
+                    theme::panel(ui, |ui| self.fills(ui, layout));
+                    ui.add_space(theme::GAP);
+                    theme::panel(ui, |ui| self.groups(ui, layout));
                 }
             });
         } else {
-            theme::columns(ui, &[320.0, 340.0], 32.0, |ui, i| match i {
+            theme::columns(ui, &[340.0, 340.0], theme::GAP, |ui, i| match i {
                 0 => {
-                    self.per_key_colour(ui);
-                    theme::divider(ui);
-                    self.groups(ui, layout);
+                    theme::panel(ui, |ui| self.per_key_colour(ui));
+                    ui.add_space(theme::GAP);
+                    theme::panel(ui, |ui| self.groups(ui, layout));
                 }
                 _ => {
-                    self.per_key_tools(ui, layout);
-                    theme::divider(ui);
-                    self.fills(ui, layout);
+                    theme::panel(ui, |ui| self.per_key_tools(ui, layout));
+                    ui.add_space(theme::GAP);
+                    theme::panel(ui, |ui| self.fills(ui, layout));
                 }
             });
         }
@@ -1229,11 +1246,18 @@ fn favourite_chip(ui: &mut Ui, f: &Favourite) {
 /// A run of colour squares; the clicked one. Black is the Off swatch.
 pub(crate) fn swatches(ui: &mut Ui, list: &[[u8; 3]], chosen: Option<[u8; 3]>) -> Option<[u8; 3]> {
     let mut hit = None;
+    // A little smaller where that keeps them on one line.
+    let each = (ui.available_width() + 6.0) / list.len().max(1) as f32 - 6.0;
+    let size = if each < 20.0 {
+        24.0
+    } else {
+        each.min(26.0).floor()
+    };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
         for c in list {
             let label = (*c == [0, 0, 0]).then_some("Off");
-            if swatch(ui, *c, 22.0, chosen == Some(*c), label).clicked() {
+            if swatch(ui, *c, size, chosen == Some(*c), label).clicked() {
                 hit = Some(*c);
             }
         }
@@ -1261,7 +1285,7 @@ pub(crate) fn swatch(
     }
     p.rect(
         rect,
-        2.0,
+        5.0,
         Color32::from_rgb(c[0], c[1], c[2]),
         egui::Stroke::new(1.0_f32, Color32::from_black_alpha(40)),
         egui::StrokeKind::Inside,

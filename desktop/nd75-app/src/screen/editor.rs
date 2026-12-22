@@ -541,26 +541,30 @@ impl Editor {
     pub fn section(&mut self, ui: &mut Ui, ctx: &Context) -> bool {
         self.poll(ctx);
         let w = W as f32 * ZOOM;
-        if ui.available_width() >= w + 28.0 + 400.0 {
-            theme::columns(ui, &[w, 400.0], 28.0, |ui, i| match i {
-                0 => {
+        if ui.available_width() >= w + 40.0 + theme::GAP + 400.0 {
+            theme::columns(ui, &[w + 40.0, 400.0], theme::GAP, |ui, i| match i {
+                0 => theme::panel(ui, |ui| {
                     self.canvas(ui, ctx);
                     self.history_row(ui);
-                }
+                }),
                 _ => {
-                    theme::heading(ui, "Draw");
-                    self.tools(ui);
-                    theme::divider(ui);
-                    self.frames_ui(ui, ctx);
+                    theme::panel(ui, |ui| {
+                        theme::heading(ui, "Draw");
+                        self.tools(ui);
+                    });
+                    ui.add_space(theme::GAP);
+                    theme::panel(ui, |ui| self.frames_ui(ui, ctx));
                 }
             });
         } else {
-            theme::heading(ui, "Draw");
-            self.tools(ui);
-            self.canvas(ui, ctx);
-            self.history_row(ui);
-            theme::divider(ui);
-            self.frames_ui(ui, ctx);
+            theme::panel(ui, |ui| {
+                theme::heading(ui, "Draw");
+                self.tools(ui);
+                self.canvas(ui, ctx);
+                self.history_row(ui);
+            });
+            ui.add_space(theme::GAP);
+            theme::panel(ui, |ui| self.frames_ui(ui, ctx));
         }
         std::mem::take(&mut self.preview_dirty)
     }

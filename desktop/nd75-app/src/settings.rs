@@ -144,75 +144,65 @@ impl SettingsTab {
         send: &dyn Fn(Cmd),
         login: &mut dyn FnMut(&mut Ui),
     ) {
-        let mut close = close;
-        theme::columns(ui, &[560.0, 560.0], 40.0, |ui, i| match i {
-            0 => self.device(ui, send),
-            _ => {
-                Self::appearance(ui, variant, legends, case, close.as_deref_mut());
-                login(ui);
+        section(ui, "Keyboard", |ui| self.device(ui, send));
+        section(ui, "Keys", |ui| {
+            for f in [
+                Flag::FnLatch,
+                Flag::WinLock,
+                Flag::BlockAltTab,
+                Flag::BlockAltF4,
+            ] {
+                let (title, body) = match f {
+                    Flag::FnLatch => ("Fn key", ""),
+                    Flag::WinLock => ("Windows key lock", "Windows mode only. Fn+Win keeps it."),
+                    Flag::BlockAltTab => ("Block Alt+Tab", "Cleared at power-off."),
+                    Flag::BlockAltF4 => ("Block Alt+F4", "Cleared at power-off."),
+                };
+                row(ui, title, body, |ui| self.flag(ui, f, send));
             }
+        });
+        section(ui, "App", |ui| {
+            Self::appearance(ui, variant, legends, case, close);
+            login(ui);
         });
     }
 
     fn device(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
-        theme::heading(ui, "Keyboard");
-        theme::row(ui, "Clock", |ui| {
-            ui.horizontal(|ui| {
-                if theme::secondary(ui, "Sync", true).clicked() {
-                    let n = chrono::Local::now();
-                    let t = ClockTime {
-                        year: n.year() as u16,
-                        month: n.month() as u8,
-                        day: n.day() as u8,
-                        hour: n.hour() as u8,
-                        minute: n.minute() as u8,
-                        second: n.second() as u8,
-                        weekday: n.weekday().num_days_from_sunday() as u8,
-                    };
-                    self.results.remove("clock");
-                    send(Cmd::Config {
-                        what: "clock",
-                        payload: time_sync_payload(&t),
-                    });
-                }
-                self.result(ui, "clock", "Synced");
-            });
-        });
-        theme::row(ui, "Sleep", |ui| {
-            ui.horizontal(|ui| {
-                theme::segmented(ui, &mut self.sleep, &SLEEP_OPTIONS);
-                if theme::secondary(ui, "Apply", true).clicked() {
-                    self.results.remove("sleep");
-                    send(Cmd::SetSleep(self.sleep));
-                }
-                self.result(ui, "sleep", "Applied");
-            });
-            theme::hint(ui, SLEEP_NOTE);
-        });
-        theme::row(ui, "Debounce", |ui| {
-            ui.horizontal(|ui| {
-                theme::segmented(ui, &mut self.debounce, &DEBOUNCE_OPTIONS);
-                if theme::secondary(ui, "Apply", true).clicked() {
-                    self.results.remove("debounce");
-                    send(Cmd::SetDebounce(self.debounce));
-                }
-            });
-            self.result(ui, "debounce", "Applied");
-            theme::hint(ui, DEBOUNCE_NOTE);
-        });
-        theme::row(ui, "Fn key", |ui| {
-            ui.horizontal(|ui| self.flag(ui, Flag::FnLatch, send));
-        });
-        theme::row(ui, "Block", |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for f in [Flag::WinLock, Flag::BlockAltTab, Flag::BlockAltF4] {
-                ui.horizontal(|ui| self.flag(ui, f, send));
+        row(ui, "Clock", "", |ui| {
+            if theme::secondary(ui, "Sync", true).clicked() {
+                let n = chrono::Local::now();
+                let t = ClockTime {
+                    year: n.year() as u16,
+                    month: n.month() as u8,
+                    day: n.day() as u8,
+                    hour: n.hour() as u8,
+                    minute: n.minute() as u8,
+                    second: n.second() as u8,
+                    weekday: n.weekday().num_days_from_sunday() as u8,
+                };
+                self.results.remove("clock");
+                send(Cmd::Config {
+                    what: "clock",
+                    payload: time_sync_payload(&t),
+                });
             }
-            theme::small(
-                ui,
-                "Cleared at power-off, except a Windows key lock set with Fn+Win.",
-            );
-            theme::small(ui, "The Windows key lock works in Windows mode only.");
+            self.result(ui, "clock", "Synced");
+        });
+        row(ui, "Sleep", SLEEP_NOTE, |ui| {
+            theme::segmented(ui, &mut self.sleep, &SLEEP_OPTIONS);
+            if theme::secondary(ui, "Apply", true).clicked() {
+                self.results.remove("sleep");
+                send(Cmd::SetSleep(self.sleep));
+            }
+            self.result(ui, "sleep", "Applied");
+        });
+        row(ui, "Debounce", DEBOUNCE_NOTE, |ui| {
+            theme::segmented(ui, &mut self.debounce, &DEBOUNCE_OPTIONS);
+            if theme::secondary(ui, "Apply", true).clicked() {
+                self.results.remove("debounce");
+                send(Cmd::SetDebounce(self.debounce));
+            }
+            self.result(ui, "debounce", "Applied");
         });
     }
 
@@ -222,14 +212,11 @@ impl SettingsTab {
             return;
         };
         let mut on = self.flags[i];
-        let changed = match flag {
-            Flag::FnLatch => {
-                theme::segmented(ui, &mut on, &[(false, "Momentary"), (true, "Toggle")])
-            }
-            Flag::WinLock => theme::check(ui, &mut on, "Windows key").changed(),
-            Flag::BlockAltTab => theme::check(ui, &mut on, "Alt+Tab").changed(),
-            Flag::BlockAltF4 => theme::check(ui, &mut on, "Alt+F4").changed(),
+        let names: [(bool, &str); 2] = match flag {
+            Flag::FnLatch => [(false, "Momentary"), (true, "Toggle")],
+            _ => [(false, "Off"), (true, "On")],
         };
+        let changed = theme::segmented(ui, &mut on, &names);
         if changed {
             self.results.remove("flags");
             self.last_flag = Some(i);
@@ -248,15 +235,14 @@ impl SettingsTab {
         case: &mut CaseColor,
         close: Option<&mut CloseAction>,
     ) {
-        theme::heading(ui, "App");
-        theme::row(ui, "Layout", |ui| {
+        row(ui, "Layout", "", |ui| {
             theme::segmented(
                 ui,
                 variant,
                 &[(Variant::Iso, "ISO"), (Variant::Ansi, "ANSI")],
-            )
+            );
         });
-        theme::row(ui, "Key labels", |ui| {
+        row(ui, "Key labels", "", |ui| {
             egui::ComboBox::from_id_salt("key-labels")
                 .selected_text(legends.name())
                 .width(140.0)
@@ -267,11 +253,11 @@ impl SettingsTab {
                     }
                 });
         });
-        theme::row(ui, "Case colour", |ui| {
-            theme::segmented(ui, case, &CaseColor::ALL)
+        row(ui, "Case colour", "", |ui| {
+            theme::segmented(ui, case, &CaseColor::ALL);
         });
         if let Some(close) = close {
-            theme::row(ui, "Close button", |ui| {
+            row(ui, "Close button", "", |ui| {
                 theme::segmented(
                     ui,
                     close,
@@ -279,10 +265,63 @@ impl SettingsTab {
                         (CloseAction::Tray, "Minimize to tray"),
                         (CloseAction::Exit, "Exit"),
                     ],
-                )
+                );
             });
         }
     }
+}
+
+/// Widest the settings get; a line stays easy to follow across.
+const WIDTH: f32 = 860.0;
+
+/// The settings column, in the middle of the page.
+pub(crate) fn page(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let room = ui.available_width();
+    let w = room.min(WIDTH);
+    ui.horizontal_top(|ui| {
+        ui.add_space(((room - w) / 2.0).floor());
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            add(ui);
+        });
+    });
+}
+
+/// A title and the panel under it.
+pub(crate) fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(16.0);
+    ui.label(egui::RichText::new(title).font(theme::semibold(17.0)));
+    ui.add_space(4.0);
+    theme::panel(ui, add);
+}
+
+/// One setting: name and remark at the left, its controls at the right, a rule
+/// above every row but the first.
+pub(crate) fn row(ui: &mut Ui, title: &str, body: &str, controls: impl FnOnce(&mut Ui)) {
+    let name_w = if ui.available_width() < 740.0 {
+        210.0
+    } else {
+        230.0
+    };
+    if ui.cursor().top() - ui.min_rect().top() > 1.0 {
+        ui.add_space(4.0);
+        theme::rule(ui);
+        ui.add_space(4.0);
+    }
+    ui.horizontal(|ui| {
+        ui.set_min_height(44.0);
+        let size = egui::vec2(name_w, 44.0);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let (mut name, note) = rect.split_top_bottom_at_fraction(0.55);
+        if body.is_empty() {
+            name = rect;
+        }
+        let p = ui.painter();
+        theme::text_in(p, name, title, theme::medium(14.5), theme::TEXT);
+        let small = egui::FontId::proportional(12.5);
+        theme::text_in(p, note, body, small, theme::MUTED);
+        controls(ui);
+    });
 }
 
 #[cfg(test)]

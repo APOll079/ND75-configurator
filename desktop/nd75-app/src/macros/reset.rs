@@ -50,7 +50,6 @@ impl ResetBox {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
-        theme::heading(ui, "Reset");
         ui.horizontal(|ui| {
             if theme::danger(ui, "Reset keyboard", !self.busy).clicked() {
                 self.confirm = true;

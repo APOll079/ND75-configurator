@@ -785,7 +785,8 @@ impl KeymapTab {
             &[(Layer::Base, "Base"), (Layer::Fn, "Fn")],
         );
         ui.add_space(8.0);
-        if theme::check(ui, &mut self.testing, "Key tester").changed() {
+        ui.label(RichText::new("Key tester").color(TEXT_2));
+        if theme::segmented(ui, &mut self.testing, &[(false, "Off"), (true, "On")]) {
             self.down.clear();
             self.seen.clear();
             self.pulses.clear();
@@ -801,6 +802,10 @@ impl KeymapTab {
             let Some(at) = at else {
                 if theme::primary(ui, "Read from keyboard", idle).clicked() {
                     self.start_read(send);
+                }
+                match self.read {
+                    ReadState::Reading => theme::state(ui, theme::ACCENT, "Reading"),
+                    _ => theme::state(ui, theme::WAITING, "Not read from the keyboard"),
                 }
                 return;
             };
@@ -823,7 +828,9 @@ impl KeymapTab {
             if theme::secondary(ui, "Read again", idle).clicked() {
                 self.start_read(send);
             }
-            theme::small(ui, &format!("Read at {at}"));
+            if ui.available_width() > 130.0 {
+                theme::state(ui, theme::ACCENT, &format!("Read at {at}"));
+            }
         });
     }
 
@@ -856,9 +863,6 @@ impl KeymapTab {
         // Messages go above the board, where they're seen without scrolling.
         if let ReadState::Error(e) = &self.read {
             theme::note(ui, false, &format!("Couldn't read the keymap: {e}"));
-        }
-        if matches!(self.read, ReadState::Reading) {
-            theme::note(ui, true, "Reading");
         }
         if let Some((ok, t)) = &self.config_note {
             theme::note(ui, *ok, t);
@@ -1121,97 +1125,101 @@ impl KeymapTab {
         let mut reset_key = false;
         let mut run_do = Do::Nothing;
         ui.scope(|ui| {
-            ui.set_max_width(ui.available_width().min(620.0));
-            ui.horizontal(|ui| {
-                let name = match &printed.sublabel {
-                    Some(s) => format!("{} {s}", printed.label),
-                    None => printed.label.clone(),
-                };
-                ui.label(RichText::new(name).font(semibold(14.0)));
-                theme::small(
-                    ui,
-                    &format!(
-                        "Slot {}, page {}, position {}",
-                        k.slot, k.page, k.page_number
-                    ),
-                );
-                theme::at_right(ui, |ui| {
-                    if theme::quiet(ui, "Close", true).clicked() {
-                        close = true;
-                    }
-                });
-            });
-            let rows: Vec<Vec<String>> = [
-                (Layer::Base, None),
-                (Layer::Fn, fn_default(k.slot).map(|d| d.name)),
-            ]
-            .into_iter()
-            .map(|(layer, built)| {
-                let mut row = vec![layer_name(layer).to_owned()];
-                match read {
-                    None => row.push("Not read".into()),
-                    Some(r) => {
-                        row.push(match r.map(layer).get(k.slot) {
-                            Some(b) if !is_unbound(b) => binding_label(b, legends),
-                            _ => built
-                                .map_or_else(|| "Default".into(), |n| format!("{n} (built in)")),
-                        });
-                        row.push(hex(read_slot_bytes(r.raw(layer), k.slot)));
-                    }
-                }
-                row
-            })
-            .collect();
-            theme::table(
-                ui,
-                &[
-                    ("Layer", 0.6, false),
-                    ("Sends", 2.0, false),
-                    ("Bytes", 1.0, true),
-                ],
-                &rows,
-            );
-            ui.add_space(8.0);
-            let disabled: Option<String> = if self.layer == Layer::Fn && is_fn_locked(k.slot) {
-                Some("Built into the keyboard. Only the base layer can change.".into())
-            } else if read.is_none() {
-                Some("Read from the keyboard first.".into())
-            } else {
-                let problems = read
-                    .map(|r| raw_layer_problems(r.raw(self.layer)))
-                    .unwrap_or_default();
-                (!problems.is_empty()).then(|| {
-                    format!(
-                        "Changes are off: the layer read looks wrong ({}).",
-                        problems.join("; ")
-                    )
-                })
-            };
-            let editing = self.run.as_ref().is_some_and(|r| r.slot == k.slot);
-            match disabled {
-                Some(t) => {
-                    ui.label(RichText::new(t).color(MUTED));
-                }
-                None if editing => {}
-                None => {
-                    ui.horizontal(|ui| {
-                        if theme::secondary(ui, "Change", true).clicked() {
-                            change = true;
-                        }
-                        if off_stock(read, self.layer, k)
-                            && theme::secondary(ui, "Reset to stock", true).clicked()
-                        {
-                            reset_key = true;
-                        }
-                        if theme::secondary(ui, "Run on this PC", true).clicked() {
-                            open_run = true;
+            ui.set_max_width(ui.available_width().min(660.0));
+            theme::panel(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let name = match &printed.sublabel {
+                        Some(s) => format!("{} {s}", printed.label),
+                        None => printed.label.clone(),
+                    };
+                    ui.label(RichText::new(name).font(semibold(14.0)));
+                    theme::small(
+                        ui,
+                        &format!(
+                            "Slot {}, page {}, position {}",
+                            k.slot, k.page, k.page_number
+                        ),
+                    );
+                    theme::at_right(ui, |ui| {
+                        if theme::quiet(ui, "Close", true).clicked() {
+                            close = true;
                         }
                     });
+                });
+                let rows: Vec<Vec<String>> = [
+                    (Layer::Base, None),
+                    (Layer::Fn, fn_default(k.slot).map(|d| d.name)),
+                ]
+                .into_iter()
+                .map(|(layer, built)| {
+                    let mut row = vec![layer_name(layer).to_owned()];
+                    match read {
+                        None => row.push("Not read".into()),
+                        Some(r) => {
+                            row.push(match r.map(layer).get(k.slot) {
+                                Some(b) if !is_unbound(b) => binding_label(b, legends),
+                                _ => built.map_or_else(
+                                    || "Default".into(),
+                                    |n| format!("{n} (built in)"),
+                                ),
+                            });
+                            row.push(hex(read_slot_bytes(r.raw(layer), k.slot)));
+                        }
+                    }
+                    row
+                })
+                .collect();
+                theme::table(
+                    ui,
+                    &[
+                        ("Layer", 0.6, false),
+                        ("Sends", 2.0, false),
+                        ("Bytes", 1.0, true),
+                    ],
+                    &rows,
+                );
+                ui.add_space(8.0);
+                let disabled: Option<String> = if self.layer == Layer::Fn && is_fn_locked(k.slot) {
+                    Some("Built into the keyboard. Only the base layer can change.".into())
+                } else if read.is_none() {
+                    Some("Read from the keyboard first.".into())
+                } else {
+                    let problems = read
+                        .map(|r| raw_layer_problems(r.raw(self.layer)))
+                        .unwrap_or_default();
+                    (!problems.is_empty()).then(|| {
+                        format!(
+                            "Changes are off: the layer read looks wrong ({}).",
+                            problems.join("; ")
+                        )
+                    })
+                };
+                let editing = self.run.as_ref().is_some_and(|r| r.slot == k.slot);
+                match disabled {
+                    Some(t) => {
+                        ui.label(RichText::new(t).color(MUTED));
+                    }
+                    None if editing => {}
+                    None => {
+                        ui.horizontal(|ui| {
+                            if theme::secondary(ui, "Change", true).clicked() {
+                                change = true;
+                            }
+                            if off_stock(read, self.layer, k)
+                                && theme::secondary(ui, "Reset to stock", true).clicked()
+                            {
+                                reset_key = true;
+                            }
+                            if theme::secondary(ui, "Run on this PC", true).clicked() {
+                                open_run = true;
+                            }
+                        });
+                    }
                 }
-            }
-            if let Some(r) = self.run.as_mut().filter(|r| r.slot == k.slot) {
-                run_do = r.ui(ui);
-            }
+                if let Some(r) = self.run.as_mut().filter(|r| r.slot == k.slot) {
+                    run_do = r.ui(ui);
+                }
+            });
         });
         if open_run {
             let existing = self.bound_action(k.slot);
@@ -1461,9 +1469,11 @@ impl KeymapTab {
                         }
                     });
                 });
-                let r = theme::row(ui, "Search", |ui| {
-                    ui.add(theme::field(&mut pk.search).desired_width(f32::INFINITY))
-                });
+                let r = ui.add(
+                    theme::field(&mut pk.search)
+                        .hint_text("Search: esc, vol, play, F13")
+                        .desired_width(f32::INFINITY),
+                );
                 // Ask until it sticks: the first frame of a modal can lose it.
                 if pk.focus {
                     if r.has_focus() {
