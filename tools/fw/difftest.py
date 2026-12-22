@@ -143,6 +143,8 @@ def stub_value(case_, a, n, seed, mem):
 
 
 def out_bytes(case_, a, n, seed):
+    if len(case_.outs[a]) > 2:                      # (pointer argument, bytes, fn(call number, seed))
+        return case_.outs[a][2](n, seed)
     return random.Random(f'{seed}/{n}/{a}/out').randbytes(case_.outs[a][1])
 
 
@@ -396,7 +398,12 @@ def main():
         importlib.import_module(os.path.basename(p)[:-3])
     only = {int(x, 16) for x in opt('--only', '').split(',') if x}
     ext = coverage.functions(img)
-    emu, size = Emu(img, ext), {s: e - s for s, e in ext}
+    size = {s: e - s for s, e in ext}
+    for a in CASES:                                 # second entry inside another function: its bytes count there
+        if a not in size:
+            ext = ext + [(a, min(e for s, e in ext if s < a < e))]
+            size[a] = 0
+    emu = Emu(img, ext)
     rows, bad = [], 0
     for addr in sorted(CASES):
         if only and addr not in only:
