@@ -296,7 +296,7 @@ impl Board {
             }
         } else {
             // Pixels are stored low byte first and shown high byte first.
-            for p in src.chunks_exact(2) {
+            for p in src.as_chunks::<2>().0 {
                 self.lcd.data(p[1]);
                 self.lcd.data(p[0]);
             }

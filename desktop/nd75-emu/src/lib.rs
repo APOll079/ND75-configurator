@@ -31,7 +31,7 @@ pub fn find_firmware(file: &[u8]) -> Option<Vec<u8>> {
         .filter(|(_, w)| *w == START)
         .filter_map(|(i, _)| file.get(i..i + FLASH))
         .find(|b| {
-            let sum = b.chunks_exact(2).fold(0u16, |s, w| {
+            let sum = b.as_chunks::<2>().0.iter().fold(0u16, |s, w| {
                 s.wrapping_add(u16::from_le_bytes([w[0], w[1]]))
             });
             sum == SUM
