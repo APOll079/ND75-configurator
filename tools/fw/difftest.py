@@ -290,6 +290,11 @@ class Emu:
         u.reg_write(UC_ARM_REG_SP, sp)
         u.reg_write(UC_ARM_REG_LR, RET | 1)
         u.emu_start(c.addr | 1, RET, count=c.steps)
+        for _ in range(4):                          # WFI stops the emulator: go on behind it
+            pc = u.reg_read(UC_ARM_REG_PC) & ~1
+            if pc == RET or bytes(u.mem_read(pc - 2, 2)) != b'\x30\xbf':
+                break
+            u.emu_start(pc | 1, RET, count=c.steps)
         if u.reg_read(UC_ARM_REG_PC) & ~1 != RET:
             raise UcError(0)
         for e in self.log:
