@@ -39,6 +39,7 @@ mod settings;
 mod theme;
 mod tray;
 mod udev_install;
+mod user_font;
 mod wireless_music;
 mod worker;
 
@@ -97,6 +98,7 @@ struct App {
     macros: macros::MacrosTab,
     settings: settings::SettingsTab,
     profiles: profiles_ui::ProfilesPanel,
+    font: user_font::UserFont,
     screen: screen::ScreenTab,
     want_fake: bool,
     link: Link,
@@ -197,6 +199,7 @@ impl App {
             macros: macros::MacrosTab::new(get(macros::STORAGE_KEY)),
             settings: settings::SettingsTab::new(),
             profiles: profiles_ui::ProfilesPanel::new(),
+            font: user_font::UserFont::new(&cc.egui_ctx, get(user_font::STORAGE_KEY)),
             screen,
             want_fake,
             link: Link::Usb,
@@ -863,7 +866,10 @@ impl eframe::App for App {
                                                 &mut self.case,
                                                 self.tray.is_some().then_some(&mut self.close),
                                                 &send,
-                                                &mut |ui| self.profiles.login_row(ui),
+                                                &mut |ui| {
+                                                    self.font.row(ui);
+                                                    self.profiles.login_row(ui);
+                                                },
                                             );
                                             self.profiles.ui(ui, connected, &send);
                                             settings::section(ui, "Reset", |ui| {
@@ -911,6 +917,7 @@ impl eframe::App for App {
         );
         storage.set_string(K_LEGENDS, self.legends.key().into());
         storage.set_string(K_CASE, self.case.key().into());
+        storage.set_string(user_font::STORAGE_KEY, self.font.saved());
         storage.set_string(K_CLOSE, self.close.key().into());
         storage.set_string(macros::STORAGE_KEY, self.macros.to_json());
         storage.set_string(lighting::STORAGE_KEY, self.lighting.to_json());

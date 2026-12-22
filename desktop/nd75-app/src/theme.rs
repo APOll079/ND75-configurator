@@ -60,7 +60,9 @@ pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(MEDIUM.into()))
 }
 
-pub fn install(ctx: &egui::Context) {
+/// The fonts for all text except numbers in a fixed width; `own` goes before Plex,
+/// which still draws the characters it lacks.
+pub fn set_font(ctx: &egui::Context, own: Option<Vec<u8>>) {
     let mut fonts = FontDefinitions::default();
     let add = |fonts: &mut FontDefinitions, name: &str, bytes: &'static [u8]| {
         fonts
@@ -90,8 +92,18 @@ pub fn install(ctx: &egui::Context) {
 
     // egui's own fonts stay as fallbacks for symbols Plex lacks.
     let fallbacks = fonts.families[&FontFamily::Proportional].clone();
+    let has_own = own.is_some();
+    if let Some(bytes) = own {
+        fonts
+            .font_data
+            .insert("own".to_owned(), Arc::new(FontData::from_owned(bytes)));
+    }
     let family = |first: &str| {
-        let mut v = vec![first.to_owned()];
+        let mut v = Vec::new();
+        if has_own {
+            v.push("own".to_owned());
+        }
+        v.push(first.to_owned());
         v.extend(fallbacks.iter().cloned());
         v
     };
@@ -107,6 +119,10 @@ pub fn install(ctx: &egui::Context) {
     let mono = fonts.families.entry(FontFamily::Monospace).or_default();
     mono.insert(0, "plex-mono".to_owned());
     ctx.set_fonts(fonts);
+}
+
+pub fn install(ctx: &egui::Context) {
+    set_font(ctx, None);
 
     ctx.style_mut(|s| {
         s.text_styles = [
