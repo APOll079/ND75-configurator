@@ -191,6 +191,8 @@ pub struct ShowOpts<'a> {
     /// Lighting board: the selection ring is neutral and
     /// keys without a keymap slot but with an LED can be coloured.
     pub lighting: bool,
+    /// A picture for the little screen, in place of the clock.
+    pub screen: Option<egui::TextureId>,
 }
 
 /// The key right-clicked since the last call.
@@ -213,6 +215,7 @@ impl Default for ShowOpts<'_> {
             enabled: |_| true,
             brush: false,
             lighting: false,
+            screen: None,
         }
     }
 }
@@ -575,6 +578,11 @@ impl Keyboard<'_> {
             Stroke::new(0.8_f32, Color32::from_rgb(0x2c, 0x32, 0x3b)),
             StrokeKind::Inside,
         );
+        if let Some(t) = opts.screen {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            p.image(t, lcd.shrink(s), uv, Color32::WHITE);
+            return (clicked, swap);
+        }
         let now = chrono::Local::now();
         let digits = Color32::from_rgb(0xe7, 0xe5, 0xdf);
         let f = semibold(11.0 * s);

@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 nd75-protocol = { path = "../nd75-protocol" }
 nd75-data = { path = "../nd75-data" }
+nd75-emu = { path = "../nd75-emu" }
 eframe = { version = "0.33", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "persistence"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde_json = "1"

@@ -571,6 +571,7 @@ impl LightingTab {
                     enabled: |slot| led_slot(slot).is_some(),
                     brush: per_key,
                     lighting: true,
+                    ..ShowOpts::default()
                 },
             )
         };

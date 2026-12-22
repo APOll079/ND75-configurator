@@ -11,6 +11,9 @@ pub struct Emulator(Arc<Mutex<Emu>>);
 
 const WAIT: Duration = Duration::from_secs(3);
 
+/// By now the firmware has shown its first screen, in milliseconds.
+const STARTED: u64 = 1500;
+
 impl Emulator {
     pub fn new(e: Emu) -> Self {
         Self(Arc::new(Mutex::new(e)))
@@ -59,6 +62,11 @@ impl Emulator {
 
     /// The control and the screen interface.
     pub fn open(&self) -> (Box<dyn Transport>, Box<dyn Transport>) {
+        // Commands sent while it still starts up get the previous answer.
+        // If it never gets there, the first transfer reports it.
+        let _ = self.wait_for(WAIT, &mut |e| {
+            (e.millis() >= STARTED && e.host.idle()).then_some(())
+        });
         (
             Box::new(Interface(self.clone(), 2)),
             Box::new(Interface(self.clone(), 4)),
