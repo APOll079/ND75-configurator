@@ -178,6 +178,7 @@ impl Board {
         Some(16 + n)
     }
 
+    #[inline(always)]
     pub fn exception_waits(&self) -> bool {
         self.tick_pending || self.pending & self.enabled != 0
     }
@@ -519,14 +520,14 @@ impl Board {
 }
 
 impl Bus for Board {
-    #[inline]
+    #[inline(always)]
     fn fetch(&self, a: u32) -> Option<u16> {
         let a = a as usize;
         let b = self.flash.get(a..a + 2)?;
         Some(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    #[inline]
+    #[inline(always)]
     fn read(&mut self, a: u32, size: u32) -> Option<u32> {
         let i = a as usize;
         let mem = if i < FLASH {
@@ -546,7 +547,7 @@ impl Bus for Board {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     fn write(&mut self, a: u32, size: u32, v: u32) -> Option<()> {
         if a >> 14 == 0x2000_0000 >> 14 {
             let i = a as usize & (RAM - 1);

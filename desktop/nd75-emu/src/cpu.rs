@@ -60,12 +60,14 @@ impl Cpu {
         self.v = v >> 28 & 1 != 0;
     }
 
+    #[inline(always)]
     fn nz(&mut self, v: u32) -> u32 {
         self.n = v >> 31 != 0;
         self.z = v == 0;
         v
     }
 
+    #[inline(always)]
     fn add(&mut self, a: u32, b: u32, carry: bool) -> u32 {
         let (s, c1) = a.overflowing_add(b);
         let (s, c2) = s.overflowing_add(carry as u32);
@@ -125,7 +127,7 @@ impl Cpu {
     }
 
     /// Enter exception `num`. The caller has checked that it may be taken.
-    pub fn exception(&mut self, bus: &mut dyn Bus, num: u32) -> Result<u32, Fault> {
+    pub fn exception<B: Bus>(&mut self, bus: &mut B, num: u32) -> Result<u32, Fault> {
         self.waiting = false;
         let pad = self.r[13] & 4;
         let sp = (self.r[13] - 32) & !7;
@@ -149,7 +151,7 @@ impl Cpu {
         Ok(16)
     }
 
-    fn exception_return(&mut self, bus: &mut dyn Bus) -> Result<(), Fault> {
+    fn exception_return<B: Bus>(&mut self, bus: &mut B) -> Result<(), Fault> {
         let sp = self.r[13];
         let mut f = [0; 8];
         for (i, v) in f.iter_mut().enumerate() {
@@ -165,6 +167,7 @@ impl Cpu {
         Ok(())
     }
 
+    #[cold]
     fn fault(&self, what: impl Into<String>) -> Fault {
         Fault {
             pc: self.r[15],
@@ -172,7 +175,8 @@ impl Cpu {
         }
     }
 
-    fn load(&self, bus: &mut dyn Bus, a: u32, size: u32) -> Result<u32, Fault> {
+    #[inline(always)]
+    fn load<B: Bus>(&self, bus: &mut B, a: u32, size: u32) -> Result<u32, Fault> {
         if a & (size - 1) != 0 {
             return Err(self.fault(format!("unaligned read at {a:08X}")));
         }
@@ -180,7 +184,8 @@ impl Cpu {
             .ok_or_else(|| self.fault(format!("read at {a:08X}")))
     }
 
-    fn store(&self, bus: &mut dyn Bus, a: u32, size: u32, v: u32) -> Result<(), Fault> {
+    #[inline(always)]
+    fn store<B: Bus>(&self, bus: &mut B, a: u32, size: u32, v: u32) -> Result<(), Fault> {
         if a & (size - 1) != 0 {
             return Err(self.fault(format!("unaligned write at {a:08X}")));
         }
@@ -189,7 +194,8 @@ impl Cpu {
     }
 
     /// Runs one instruction and returns its cycles.
-    pub fn step(&mut self, bus: &mut dyn Bus) -> Result<u32, Fault> {
+    #[inline]
+    pub fn step<B: Bus>(&mut self, bus: &mut B) -> Result<u32, Fault> {
         let pc = self.r[15];
         let op = u32::from(bus.fetch(pc).ok_or_else(|| self.fault("no code here"))?);
         let next = pc + 2;
