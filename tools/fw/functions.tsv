@@ -1,6 +1,6 @@
 # one row per function; made by hand from the models and the docs, checked against the image and difftest_results.tsv by coverage.py
 # addr	size	name	conf	basis	evidence  (E = compared with a model, R = read in full, P = in part)
-0x000c0	8	reset_entry	H	R	calls the start-up copy, then main; DECODE_3 section 7
+0x000c0	8	reset_entry	H	R	calls the start-up copy, then main; DECODE_6 section 2
 0x000c8	88	scatter_load	H	R	walks the one region table entry; the unpacker it calls is compared in models_main.py (0x14278)
 0x00120	8	runtime_init	H	E	models_main.py
 0x00128	4	runtime_exit	H	E	models_main.py
@@ -15,7 +15,7 @@
 0x00804	252	nrf_main	H	E	models_usb.py
 0x00900	98	tick	H	E	models_usb.py
 0x00962	24	low_voltage_irq	H	E	models_usb.py
-0x0097a	18	system_reset	H	R	writes SYSRESETREQ and waits
+0x0097a	18	system_reset	H	R	writes SYSRESETREQ and waits; also the HardFault vector
 0x0098c	204	irq_off_sleep	H	E	models_usb.py
 0x00a58	56	pwm_clock	H	E	models_usb.py
 0x00a90	156	ep_send	H	E	models_usb.py
@@ -469,9 +469,9 @@
 0x13f00	68	i2c_nack	H	E	models_panel.py
 0x13f44	26	reset_handler	H	R	flash wait states, clock gates, LCD block off, then 0xC0
 0x13f5e	4	nmi_loop	H	R	branch to itself
-0x13f62	2	hardfault_loop	H	R	branch to itself: a fault hangs until the watchdog
-0x13f64	4	svc_loop	H	R	branch to itself
-0x13f68	4	pendsv_loop	H	R	branch to itself
+0x13f62	2	svc_loop	H	R	branch to itself
+0x13f64	4	pendsv_loop	H	R	branch to itself
+0x13f68	4	unused_irq_loop	H	R	branch to itself, vector of 23 of the 32 interrupt lines
 0x13f6c	60	heap_limits	H	E	models_main.py
 0x13fa8	170	clock_measure	H	E	models_main.py, 96% run
 0x14052	82	clock_48mhz	H	E	models_main.py

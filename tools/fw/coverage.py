@@ -18,6 +18,7 @@ Two independent counts:
 
 usage: python3 -I coverage.py IMG docs [--set old|all] [--pick best|first] [--rev GITREV] [--list]
        python3 -I coverage.py IMG table [--list CONF]
+       python3 -I coverage.py IMG data          (data.tsv: every byte that is not code)
 """
 import os
 import re
@@ -87,14 +88,14 @@ def tags(starts, names, rev=None, pick='best'):
     return named, best
 
 
-def report(rows, total, order):
+def report(rows, total, order, what='functions'):
     n, b = Counter(), Counter()
     for conf, size in rows:
         n[conf] += 1
         b[conf] += size
     for c in order:
         if n[c]:
-            print(f"  {c:9} {n[c]:4d} functions {b[c]:6d} bytes  {100 * b[c] / total:5.1f}%")
+            print(f"  {c:9} {n[c]:4d} {what} {b[c]:6d} bytes  {100 * b[c] / total:5.1f}%")
 
 
 def load_table():
@@ -107,12 +108,29 @@ def load_table():
     return out
 
 
+def data(img, fs):
+    rows = [(int(c[0], 16), int(c[1]), c[2], c[3]) for c in
+            (ln.rstrip('\n').split('\t') for ln in open(os.path.join(HERE, 'data.tsv'), encoding='utf-8') if not ln.startswith('#'))]
+    pos, holes = 0, []
+    for a, n in sorted([(s, e - s) for s, e in fs] + [(r[0], r[1]) for r in rows]):
+        if a != pos:
+            holes.append((hex(pos), hex(a)))
+        pos = a + n
+    if holes or pos != len(img):
+        sys.exit(f'gaps or overlaps between code and data: {holes}, end {pos:#x}')
+    fill = sum(r[1] for r in rows if r[2] == 'fill')
+    print(f"{len(rows)} regions, {sum(r[1] for r in rows)} bytes ({fill} of them fill); code and data cover the image without gap or overlap")
+    report([(r[3], r[1]) for r in rows if r[2] != 'fill'], sum(r[1] for r in rows) - fill, ['H', 'M-H', 'M', 'L'], 'regions')
+
+
 def main():
     img = open(sys.argv[1], 'rb').read()
     fs = functions(img)
     size = {s: e - s for s, e in fs}
     total = sum(size.values())
     print(f"{len(fs)} functions, {total} bytes (extents, with literal pools and switch tables)")
+    if sys.argv[2] == 'data':
+        return data(img, fs)
     if sys.argv[2] == 'docs':
         rev = sys.argv[sys.argv.index('--rev') + 1] if '--rev' in sys.argv else None
         names = OLD if '--set' in sys.argv and sys.argv[sys.argv.index('--set') + 1] == 'old' else OLD + NEWER

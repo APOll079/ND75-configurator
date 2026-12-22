@@ -1,0 +1,66 @@
+# the part of the image that is not code; checked by coverage.py data
+# start	size	name	conf	what
+0x00000	192	vectors	H	stack top 0x20002D98, reset 0x13F44, HardFault 0x97A (system reset), 32 interrupt lines
+0x07000	2048	light_profiles_factory	H	ten light profiles of 128 bytes; the reset copies them to 0x8000 and they are identical in this image
+0x07ffc	4	rom_constants	H	35 = Fn pairs (halfword), 12 = steps of the boot sweep, 83 = LEDs
+0x08000	1280	light_profiles	H	ten profiles of 128 bytes, byte = colour number per LED, 0xFF off; the first 0x80 bytes of 0x8000 are the light settings
+0x08500	1792	pages_unused	H	rest of page 0x8400 (the reset fills it) and the recorder page 0x8800, erased to 0
+0x08f80	128	device_info	H	12 bytes sent for command 02 / 05, then 0
+0x09000	1024	options_page	H	bytes 2..8, see DECODE_3 section 2; 6 = 2 and 8 = 2 in the image
+0x09400	1024	key_map	H	base layer, valid only with AA 55 at 0x23E
+0x09800	1024	effect_page	H	lighting state
+0x09c00	1024	custom_picture	H	144 entries of position, red, green, blue
+0x0a000	3072	macros	H	offset table and events
+0x0ac00	1024	key_map_fn	H	Fn layer
+0x14390	8	pool_tail	H	last literals of the float multiply
+0x14398	18	usb_device	H	device descriptor
+0x143aa	426	usb_descriptors	H	four report descriptors, configuration, HID descriptors, strings
+0x14554	216	descriptor_table	H	18 entries of 12 bytes: type, interface, index, length, address
+0x1462c	168	position_to_slot	H	key map slot of a matrix position (column * 8 + row); 120 used
+0x146d4	168	default_codes	H	code of a matrix position; 120 used
+0x1477c	70	fn_pairs_windows	H	35 pairs: plain code, code with Fn
+0x147c2	70	fn_pairs_mac	H	same, Mac
+0x14808	54	fn_pairs_2	H	27 pairs of another layout; indexes 27..34 run into the next table
+0x1483e	54	fn_pairs_3	H	same
+0x14874	16	wasd_arrows	H	8 pairs for codes F8..FF
+0x14884	64	consumer_usages	H	32 usages for codes B0..CF
+0x148c4	8	bits	H	1 << n
+0x148cc	8	radio_name	H	"ND75", sent in frame A9
+0x148d4	4	nrf_channels	H	unused nRF24 driver
+0x148d8	78	nrf_registers	H	unused nRF24 driver; the first 16 bytes have no reader
+0x14926	24	palette_b	H	8 colours of an unused path
+0x1493e	24	palette	H	8 fixed colours
+0x14956	42	effect_defaults	H	21 pairs: number of colours, default colour
+0x14980	36	curtain_palette	H	12 colours of effect start 0xC85A; the first 9 seen in use
+0x149a4	24	boot_sweep_leds	H	12 pairs of LED numbers, one pair per step
+0x149bc	83	led_list	H	the 83 LEDs in order
+0x14a0f	110	led_rings	H	9 rings of 12 LEDs, 2 bytes over
+0x14a7d	240	key_to_cell	H	column and row on the light grid of a matrix position
+0x14b6d	120	led_columns	H	15 columns of 8 (6 used); 0x6C = no LED
+0x14be5	97	led_diagonals	H	32 diagonals of 3
+0x14c46	97	wave	H	96 steps of a breathing wave
+0x14ca7	251	effect_phases	H	12 start-phase tables of the wave, hue and bit effects
+0x14da2	130	decay	H	128 steps of a fade
+0x14e24	194	hue_wheel	H	192 steps of one colour channel; green and blue read it 64 steps apart
+0x14ee6	251	twinkle_delays	H	start values of effect 0xD2A6, one per LED
+0x14fe1	319	palette_light2	H	8 colours, then values with no reader
+0x15120	144	slot_to_led	H	LED number of a key slot
+0x151b0	50	levels_and_speeds	H	brightness factors (fixed, custom), step times
+0x151e2	12	light2_defaults	H	colour, number of colours per effect
+0x151ee	577	light2_hue_wheel	H	192 colours
+0x1542f	97	light2_wave	H	97 steps
+0x15490	154	light2_tables	H	phases, LED order, pairs, comet positions, levels, step times
+0x1552a	1140	font_12	H	95 characters, 6 x 12, 12 bytes each
+0x1599e	1520	font_16	H	95 characters, 8 x 16
+0x15f8e	1080	font_18	H	27 characters of 40 bytes; later codes run into the next font
+0x163c6	1080	font_20	H	27 characters of 40 bytes; no caller uses size 20
+0x167fe	4560	font_24	H	95 characters, 12 x 24
+0x179ce	6080	font_32	H	95 characters, 16 x 32
+0x1918e	130	glyphs_12	H	5 Chinese characters: GB2312 code, bitmap; no caller
+0x19210	1020	glyphs_16	H	30 Chinese characters, some twice; no caller
+0x1960c	1628	glyphs_24	H	22 Chinese characters, some twice
+0x19c68	652	glyphs_32	H	5 Chinese characters
+0x19ef4	32	region_table	H	two entries of the start-up copy: unpack 0x264 bytes to RAM 0, clear the next 0x2B34
+0x19f14	128	ram_start_values	H	packed start values of RAM 0x000..0x263
+0x19f94	155500	fill	H	0xFF
+0x3ff00	256	end_block	L	FF, then the end marker; boot area, left alone

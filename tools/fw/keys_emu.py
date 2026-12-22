@@ -8,12 +8,11 @@ A booted session (session.py), then single key events through the real key path
   codes   which codes a stock keymap can put into a boot-report slot, per layout, with and without Fn
   fnkey   a kind-2 entry with usage 0xAF acts as a second Fn key
   high    usages 0x78 and above from the key map: what the host gets
-  mods    a kind-2 entry with modifiers only
   cross   releasing another macro key while a mode 3 or 4 macro runs
   retry   which radio frames are repeated when the module does not answer
   all
 
-usage: python3 -I keys_emu.py IMG [codes|fnkey|high|mods|cross|retry|all]
+usage: python3 -I keys_emu.py IMG [codes|fnkey|high|cross|retry|all]
 """
 import os
 import struct
@@ -128,18 +127,10 @@ def high(k):
     show('reports:', k.reports())
 
 
-def mods(k):
-    print('Caps Lock bound to 02 01 00 00 (left Ctrl):')
-    k.bind('caps', (2, 1, 0, 0))
-    k.tap('caps')
-    show('reports:', k.reports())
-    print('  consumer bytes left behind:', k.b(RAM + 0x75, 2).hex(' '))
-
-
 def cross(k):
     st = k.snapshot()
     ev = b''.join(bytes((0, 0, v, 0xB0 if d else 0x30)) + struct.pack('<I', 40) for v, d in ((4, 1), (4, 0), (5, 1), (5, 0)))
-    for mode in (3, 4, 2):
+    for mode, other in ((3, 0), (3, 1), (4, 0), (4, 1), (2, 1)):
         k.restore(st)
         # two macros at offsets 0x40 and 0x80, both 4 events (count in halfwords x2)
         k.uc.mem_write(0xA000, struct.pack('<II', 0x40, 0x80))
@@ -154,10 +145,12 @@ def cross(k):
         k.run_ms(400)
         k.reports()
         t0 = k.t_ms
-        k.release('tab')
+        if other:
+            k.release('tab')
         k.run_ms(700)
         r = [(round(t - t0, 1), e, d) for t, e, d in k.reports()]
-        print(f'mode {mode}: Tab (another macro) comes up at 0 ms while Q is still held; running flag [0x67] = {k.u8(RAM + 0x67)}, last report at {r[-1][0] if r else "-"} ms, {len(r)} reports in 700 ms')
+        what = 'Tab (another macro) comes up at 0 ms' if other else 'nothing else happens'
+        print(f'mode {mode}, Q held, {what}: running flag [0x67] = {k.u8(RAM + 0x67)}, last report at {r[-1][0] if r else "-"} ms, {len(r)} reports in 700 ms')
     k.restore(st)
 
 
@@ -187,7 +180,7 @@ def main():
     what = sys.argv[2] if len(sys.argv) > 2 else 'all'
     k = booted(img)
     st = k.snapshot()
-    for f in (codes, fnkey, high, mods, cross, retry):
+    for f in (codes, fnkey, high, cross, retry):
         if what in ('all', f.__name__):
             k.restore(st)
             k.usb = []

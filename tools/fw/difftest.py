@@ -142,6 +142,9 @@ def stub_value(case_, a, n, seed, mem):
     return r & 0xFFFFFFFF
 
 
+ROM = (0x14390, 0x19F94)                            # tables, fonts, start values
+
+
 def out_bytes(case_, a, n, seed):
     if len(case_.outs[a]) > 2:                      # (pointer argument, bytes, fn(call number, seed))
         return case_.outs[a][2](n, seed)
@@ -152,6 +155,7 @@ class Emu:
     def __init__(self, img, extents):
         self.img, self.ext, self.md = img, dict(extents), Cs(CS_ARCH_ARM, CS_MODE_THUMB)
         self.insns = {}
+        self.reads = None
 
     def code_of(self, start):
         """instruction addresses -> size, by following branches from the entry"""
@@ -229,7 +233,13 @@ class Emu:
             u.mem_write(t, b'\x70\x47')
             u.hook_add(UC_HOOK_CODE, self._stub, begin=t, end=t)
         u.hook_add(UC_HOOK_BLOCK, self._block)
+        if self.reads is not None:
+            u.hook_add(UC_HOOK_MEM_READ, self._read, begin=ROM[0], end=ROM[1] - 1)
         self.case = c
+
+    def _read(self, u, acc, a, size, v, _):
+        for k in range(size):
+            self.reads.setdefault(a + k, set()).add(self.case.addr)
 
     def _iow(self, u, acc, a, size, v, _):
         self.log.append(('w', a, size, v & ((1 << 8 * size) - 1)))
@@ -439,6 +449,7 @@ def main():
     emu = Emu(img, ext)
     if '--mutate' in sys.argv:
         return mutate(img, ext, only, int(opt('--mutate')), opt('--seed', '1'))
+    emu.reads = {} if '--reads' in sys.argv else None
     rows, bad = [], 0
     for addr in sorted(CASES):
         if only and addr not in only:
@@ -457,6 +468,14 @@ def main():
               + (f"  not run: {' '.join(f'{a:x}' for a in miss[:12])}" if miss and '--uncovered' in sys.argv else ''))
     ok = [r for r in rows if not r[3]]
     print(f'{len(ok)} functions match ({sum(r[1] for r in ok)} bytes), {bad} do not')
+    if emu.reads:                                   # which table bytes the compared code touched, and from where
+        a = ROM[0]
+        while a < ROM[1]:
+            z, who = a, emu.reads.get(a, set())
+            while z < ROM[1] and emu.reads.get(z, set()) == who:
+                z += 1
+            print(f"{a:#07x}-{z:#07x} {z - a:6d}  {' '.join(f'{x:#x}' for x in sorted(who)[:8]) or 'not read'}{' ..' if len(who) > 8 else ''}")
+            a = z
     if '--write' in sys.argv:
         with open(opt('--write'), 'w') as f:
             f.write('# written by difftest.py: addr, bytes, trials, failures, instruction bytes run, instruction bytes\n')
