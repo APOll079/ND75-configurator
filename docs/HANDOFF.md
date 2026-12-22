@@ -242,7 +242,7 @@ keyboard.
   settings into `ScreenTab.keeping`. Changing colours/mode afterwards does
   not affect it until pressed again. "Show on keyboard" clears it (the
   keyboard then shows something else). Stop is in the Screen tab and in the
-  status bar at the bottom, with Stop. Disconnect also stops.
+  status bar at the bottom. Disconnect also stops.
   `forget_kept()` on connect/disconnect makes the tab re-send the job.
 - Weather jobs use the **looked-up place** (`place.query`), not the raw text
   field, so typing doesn't trigger a fetch per keystroke. No job exists until
