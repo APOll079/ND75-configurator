@@ -8,13 +8,19 @@ An app for configuring the Chilkey ND75 (ISO and ANSI) over the USB cable or the
 | Lighting | 19 effects, single colour or rainbow, brightness, speed, direction, per-key colours. Shows what the keyboard is set to when you connect. Live section (USB): effects played from the PC, music (spectrum bars) and screen-colour lighting |
 | Macros | Record (also while another window has focus), type text, edit and assign macros; read them back from the keyboard |
 | Screen | Show a clock, text (scrolling too), weather, picture/gif, next calendar event or unread mail on the keyboard's screen |
-| Settings | Clock, sleep, key debounce, layout, key labels, case colour |
+| Settings | Clock, sleep, key debounce, layout, key labels, case colour, a font file of your own |
 
 ## 2.4G dongle
 
 Pick "2.4G dongle" on the connect screen (Fn+R on the keyboard). Keymap, macros, lighting, settings and the screen clock are written over the radio, and the music bars work too. Screen pictures and live lighting need the cable.
 
 The radio can't read the keyboard back (the firmware has no such command). Over 2.4G the app shows the copy it saved the last time it read the keyboard over the cable, so connect once with the cable first. Writes over 2.4G update that copy. The keyboard goes to sleep after its sleep setting; press a key to wake it before writing.
+
+## Emulator
+
+Pick "Emulator" on the connect screen to try everything without the keyboard. It runs the real firmware V1.03 on the PC: keys, lights and the screen are what the firmware makes of them, and every tab works on it. The firmware isn't included; choose Chilkey's V1.03 updater file (or the bare image). It can't touch a real keyboard, and nothing is kept after you disconnect.
+
+The menu pictures exist only in the keyboard's own flash chip, so plain stand-ins are shown.
 
 ## Install
 
@@ -58,6 +64,7 @@ This puts `nd75` in `~/.cargo/bin`, which must be on your `PATH`.
 ```
 desktop/nd75-protocol/       HID protocol and a fake keyboard for tests
 desktop/nd75-data/           Layouts, key labels, key list
+desktop/nd75-emu/            Emulator for the firmware
 desktop/nd75-app/            The app
 docs/ND75_PROTOCOL_SPEC.md   Protocol reference
 docs/FIRMWARE_NOTES.md       What was decoded from the firmware and the Windows driver
