@@ -56,7 +56,7 @@ are image offsets (`0x...` code, `0x2000....` RAM, `0x4...` peripheral).
   the USB EP0 OUT data-stage handler at `0x19C4..0x19C8` inside `0x194C` (section 8.2).
 * **The factory colour-test screen state (UI state 13 / 0xD) is reachable**: it is
   armed by a ~3 s hold of the Fn-layer key whose ROM code is `0xDF` (HID usage `0x31`
-  in table `0x1477C`, `0x32` in the variant at `0x147C0`, i.e. the key right of the
+  in table `0x1477C`, `0x32` in the variant at `0x147C2`, i.e. the key right of the
   apostrophe / the ISO `#` key). `0x42A` counts the hold down in 100 ms units
   (`[0x2000006E]`, loaded with 0x1E = 30 by `0x2CD8`). This also explains the
   four-colour WS2812 test caller `0x6C16`. (H code path; which physical key is `0xDF` is
@@ -98,7 +98,7 @@ are image offsets (`0x...` code, `0x2000....` RAM, `0x4...` peripheral).
 
 | Addr | Name | What | Conf |
 |---|---|---|---|
-| `0x7BB0` | `BlitExt(x,y,w,h,[sp]=extAddr)` | opens a window on the panel (`0x7AB8`), streams `w*h*2` bytes of RGB565 from external SPI flash `extAddr` to the panel by SPI-DMA (`0x6D6C`), clears `[0x20000258]` (who sets it back, presumably the transfer-complete ISR, was not traced) | H / M |
+| `0x7BB0` | `BlitExt(x,y,w,h,[sp]=extAddr)` | opens a window on the panel (`0x7AB8`), streams `w*h*2` bytes of RGB565 from external SPI flash `extAddr` to the panel by SPI-DMA (`0x6D6C`), clears `[0x20000258]` (the SPI0 DMA ISR `0x13A44` sets it back) | H |
 | `0x7B4A` | `FillRect(x,y,w,h,[sp]=colour)` | solid fill (bit-banged SPI byte writer `0x7822`) | M |
 | `0x7AB8` | `PanelWindow(x0,y0,x1,y1)` | sets the column/row window, writes RAM-write command | M |
 | `0x1301A` | `DrawAscii(x,y,str,fg,[sp]=bg,[sp+4]=size)` | ASCII text through the font engine `0x12D8C` | H |
@@ -194,7 +194,6 @@ input per call into `[UI+3]` and dispatches on the state byte `[UI+5]` (`0x20000
 | `8` / `0xA` | Fn+`=` press / release (`0x2798`, key code `0x01`) | next / value up |
 | `9` / `0xB` | Fn+`-` press / release (code `0x02`) | previous / value down |
 | `0xC` / `0xD` | Fn+Enter press / release (code `0x03`), also `0x2CD8` on a BT key | select / back |
-| `0xA` | `0x2092` timer expiry | state timeout (state-dependent) |
 | `0xE` | `0x42A` every 100 ms while the state is not 0 | heartbeat used for timeouts |
 
 (`0xA` has two producers; both are listed because the dispatch cannot tell them apart.)
@@ -268,7 +267,7 @@ lighting is what the user sees after the reveal. (H)
 ## 4. Boot sequence
 
 `main = 0x778`, order (H): `0x14052` clock (48 MHz), `0x13FA8` clock constant, `0xA58`
-timer at `0x40042000` (period 0xF5BF, see 5), `0x8D0C` GPIO, `0x6F58` SysTick,
+pin assignment at `0x40042000`, `0x8D0C` GPIO, `0x6F58` SysTick,
 `0x1368E` timer and PWM block enable, `0xC5E` USB/NVIC/endpoint-buffer setup (calls
 `0x1A36`, `0x1D9C`, clock again, six `0xC4C` endpoint buffer configs 0x40..0x180),
 `0x7FA4(0x64)` delay, `0xB086` load state from page `0x8000`/ROM `0x7000`, `0x6334`
@@ -317,7 +316,7 @@ command `0x1F`), `0x1E`/`0x1F` (other starters at `0xDE64`, `0xE94A`: orphans).
 | "scan timer" | `0x40006000` | raises IRQ19 (`0x611C`) once per LED time slice; its match flag is read/cleared at `0x40006080+0x28/+0x2C`. This is **the LED multiplex and key scan clock** | `0x611C`, `0x1368E` |
 | PWM timers A, B, C | `0x40000000`, `0x40002000`, `0x40004000` (match regs at `+0x20..+0x4C`) | **15 PWM column channels**: timer `0x40002000` drives 7 channels (`+0x30,+0x34,+0x38,+0x3C,+0x40,+0x44,+0x48`), `0x40004000` 4 (`+0x20..+0x2C`), `0x40000000` 4 (`+0x20..+0x2C`). Duty value = LED intensity in a halfword, OR-ed with write key `0x5A000000` | `0x5D04`, `0x5E08` |
 | PWM timer D | `0x4000A000` | extra channel(s) enabled/disabled with the others (`+0x28,+0x2C`) | `0x1364C`, `0x13614` |
-| timer E | `0x40042000` | configured once at boot (`0xA58`: `[8]=0xF00`, `[0x10]=0xF5BF`, `[0]=0x3302`, `[4]=0x700`, `[0x18]=1`, `[0x24]=0xAA`); no reader found in the code I traced; probably the USB/low-speed helper or ADC time base. U |
+| PFPA (pin assignment, not a timer) | `0x40042000` | configured once at boot (`0xA58`: `[8]=0xF00`, `[0x10]=0xF5BF`, `[0]=0x3302`, `[4]=0x700`, `[0x18]=1`, `[0x24]=0xAA`); `[8]=0xF00` puts UART2 on P1.6 (RX) and P1.7 (TX). H |
 | watchdog | `0x40010000` | fed every loop pass with `0x5AFA55AA` at `+0xC` | `0x7C6` |
 | UART | `0x40054000` (+`0x4001C000`) | radio module link, 115200 | `0x13B7E` |
 | SPI-like peripherals | `0x40058000` (SPI1, external flash), `0x4001C000` (panel SPI-DMA) | external flash / panel | `0x6D1C`, `0x7BB0` |
@@ -365,11 +364,11 @@ selection), restarts the timers and increments the slice counter `[0x2000017D]` 
   counter, sets `[0x200000EA]`, calls `0x135EE` (read gauge) and `0x4A38` (bucket).
   After a deep-sleep wake the counter is preset to 0x118 (280) so the first read comes
   about 2 s later. `0x10794` (state 0 -> 1) also forces one read.
-* `0x135EE` (`BatteryRead`): `0x13228` (raw cell-voltage-like value into
-  `[0x200021CC+4]`), `0x1354C` (percent, `[0x200021CC+8]`), `0x13200` (third value into
+* `0x135EE` (`BatteryRead`): `0x13228` (cell voltage, raw * 5 / 16 mV, into
+  `[0x200021CC+4]`), `0x1354C` (percent, `[0x200021CC+8]`), `0x13200` (temperature, 0.1 degC, into
   `[0x200021CC+0xC]`).
 * `0x1354C` (`FuelGaugeRead`): reads register 4 (SOC integer) and register 5 (SOC
-  fraction in 1/256). If the integer is above 100 it counts an error (`[0x200021C8]`); at
+  fraction in 1/256). If the integer is above 100 it counts an error (`[0x20000204]`); at
   the 6th consecutive error it re-initialises the gauge (`0x1352E` -> `0x13500`).
   Otherwise `ui = ((reg4*256 + reg5) * 100) / 0x6000` (0x6000 = 96*256), i.e. 96 % raw is
   shown as 100 %. A second term `value*10000/0x6000/100` gives hundredths for a
@@ -392,14 +391,14 @@ selection), restarts the timers and increments the slice counter `[0x2000017D]` 
   restart sequence (writes `0xF0`, `0x30`, `0x00` to the mode register with 10 ms waits,
   `0x2710` microseconds). Registers decoded: 4 = SOC integer, 5 = SOC fraction, 8 =
   config/mode write target in this routine, `0x10..0x5F` = battery profile. Voltage
-  (`0x13228`) and RRT/alert (`0x13200`) paths exist but their output has no user. The
-  part number is not stated in the image (L: CW2015 or a pin-compatible CW20xx).
+  (`0x13228`) and temperature (`0x13200`) are read but nothing uses them. The
+  part number is not stated in the image (M-H: CW2217 family).
 
-### 6.3 Charging detection (M)
+### 6.3 Charging detection (H, pin meaning L)
 
-`0x2018` (called from `0x42A` once per 100 ms pass) samples **port 1 bits 17 and 16**
+`0x2018` (called from `0x42A` every 2 ms) samples **port 1 bits 17 and 16**
 (`0x40046000`): value bit 0 = P1.17, bit 1 = P1.16. A change restarts a debounce count
-of 100 passes (10 s); when stable it stores the value to `[0x20000053]`, sets
+of 100 passes (200 ms); when stable it stores the value to `[0x20000053]`, sets
 `[0x20000055] = 1` when bit 0 is high (charger present / charging) or clears
 `[0x20000055]` and `[0x20000056]`, queues UI input 6, and sets `[0x20000056] = 1`
 when bit 1 is high and `[0x20000055]` is set. `DrawStatus` shows the **charging icon
@@ -444,7 +443,7 @@ of 7 bytes). The weekday register is read but never displayed.
 **Can it be reached? No (H).**
 
 1. The only producer of those codes would be the ROM position->code tables at `0x1477C`,
-   `0x147C0`, `0x14804`, `0x1483A` (68 bytes each, pairs of "HID usage, internal code").
+   `0x147C2`, `0x14808`, `0x1483E` (70, 70, 54 and 54 bytes, pairs of "HID usage, internal code").
    I scanned all four: they contain `0xD1..0xD7, 0xDA, 0xDB, 0xDF, 0xF0..0xF2, 0x9F`
    and the plain keys, but **none of `0xD0, 0xD8, 0xDC, 0xDD, 0xDE, 0xE8, 0xE9, 0xAE, 0xEF,
    0xF7`**.
@@ -548,7 +547,7 @@ literal regions the index mistook for code.
 
 | Addr | Name | Purpose | Conf |
 |---|---|---|---|
-| `0x2018`, `0x2092` | `ChargerDebounce`, `UiTimer100` | charger-pin sampler; countdown that queues UI input `0xA` | H / M |
+| `0x2018`, `0x2092` | `ChargerDebounce`, `UiTimer100` | charger-pin sampler; countdown that would queue UI input `0xA` but never starts | H |
 | `0x2440` | `SequencePlayer` | stored key sequence + kind-7 three-tap (was "KeyDiff") | H |
 | `0x2FC6` | `FnTableLookup` | reads `0x1477C`.. position-to-code tables | M |
 | `0x2CD8` | `ModeKeys` | (also: Fn+hold timers `[0x2000006E]`, test-mode entry for code `0xDF`) | H |
@@ -603,7 +602,7 @@ literal regions the index mistook for code.
 
 All of this is reachable only from `0x804` (no caller), so it is dead code; it shows
 the board family once had a transceiver on bit-banged SPI. Pins (H): CSN = P0.14, CE =
-P0.15 (`0x40044000` bits 14/15), SCK = P4.5, MOSI = P4.6 (`0x4004A000`), MISO = P1.9
+P0.15 (`0x40044000` bits 14/15), SCK = P3.5, MOSI = P3.6 (`0x4004A000`), MISO = P1.9
 (`0x40046000`).
 
 | Addr | Name | Purpose | Conf |
@@ -640,9 +639,8 @@ list of "callees" printed by the index there is garbage). Not code.
 ## 10. Open questions and still undecoded
 
 1. **Timer register semantics.** Which bits of the five timers' control, prescale and
-   match registers set the slice time, the PWM period and the PWM mode, and the exact
-   role of timer `0x40042000`. Needs the SN32F290 datasheet; the code only shows *what*
-   is written. (U)
+   match registers set the slice time, the PWM period and the PWM mode. Settled from the
+   manual: FIRMWARE_COMPLETENESS 4.1.
 2. **Real time per LED slice and full-matrix refresh rate.** Same dependency.
 3. **External-flash content.** All backgrounds, icons and fonts (`0x120874`.. etc.) live
    outside the image. Their meaning is inferred from the draw code only. The updater

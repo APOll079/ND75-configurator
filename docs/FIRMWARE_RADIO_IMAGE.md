@@ -104,11 +104,11 @@ GPIO (`0x13764`), PWM timer clocks off (`0x13782`), matrix and LED ports off
    `0x1368E` turns the timers and LEDs back on.
 
 The busy poll `0x6E18` reads status register 1 (`05`) up to 500 times with
-about 250 us between reads (`0x7FD6(500)`; it also runs `0x61E4` and `0x3704`
-between reads, so keys stay live). It gives up silently after the last read,
-so an erase slower than roughly 125-250 ms would make the following page
-programs land while the chip is still busy, and they would be ignored (M: the
-delay calibration and the chip's erase time are not known).
+one key scan (`0x61E4`, `0x3704`) and one delay `0x7FD6(500)` between reads, so
+keys stay live. That is 0.63-0.94 ms per read, **0.32-0.47 s in all** (cycle
+model, `flash_wait_time.py`; SPI and interrupt time come on top). It gives up
+silently after the last read, so page programs would be ignored after a slower
+erase. FIRMWARE_DECODE_6 section 6 compares this with real chips.
 
 Emulated: a 65,056-byte image (one frame) as 2,324 chunks gives external
 flash `0x740000..0x74FE1F` equal to the image, 16 sector erases
@@ -235,11 +235,10 @@ searched in order:
 | 16 | `0x19210` | 34 | 30 | 我爱你中国模式连接成功回连失败确保请配对超时该灯效不支持调色 |
 | 24 | `0x1960C` | 74 | 22 | the first 22 of the above |
 | 32 | `0x19C68` | 130 | 5 | 我爱你中国 |
-| 12 | `0x19210` (same literal as 16) | 26 | 5 | reads the 16 px table with the wrong stride: 12 px Chinese would be garbage (H for the code; whether any caller uses it is not checked) |
+| 12 | `0x1918E` | 26 | 5 | 中 five times; no caller uses this size |
 
-`0x1918E..0x1920F` is one more 32 px record (中), not in any searched table.
-`0x19EF2..0x19F93` is not font data (looks like the C runtime's scatter-load
-table, L). Reproduce: `python3 -I tools/fw/fonts.py IMG OUTDIR` writes
+`0x19EF4..0x19F93` is not font data: it is the start-up region table and the
+packed start values of RAM. Reproduce: `python3 -I tools/fw/fonts.py IMG OUTDIR` writes
 `font12.png` .. `font32.png`.
 
 ### 11.2 Draw-event gaps (MAP_2 Q4, H, emulated)
@@ -342,6 +341,6 @@ Reproduce: `python3 -I tools/fw/draw_events.py IMG`.
 | Item | Why | What would settle it |
 |---|---|---|
 | Does the dongle forward `7F`/`8x`, and does it add the `81` header and the trailing sum | no dongle firmware anywhere | the dongle's firmware |
-| Erase time versus the 500-read poll | flash part and delay calibration unknown | the flash chip's part number (from the board) and a scope on `0x7FBE` |
+| Erase time versus the 500-read poll | the poll lasts 0.32-0.47 s or a little more; the chip is unknown | the flash chip's part number (from the board) |
 | External flash size | inferred from the 141-frame cap | the chip marking |
 | Leaving a stuck state `0x0E` | code read only | emulate `5B 31` and a sleep/wake after a partial upload |

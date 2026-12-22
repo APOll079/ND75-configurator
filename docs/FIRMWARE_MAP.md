@@ -94,11 +94,11 @@ Read from the image (word index = vector number):
 | 2, 11, 14 | 0x13F5E, 0x13F62, 0x13F64 | NMI, SVC, PendSV | `b .` (hang) | H |
 | 3 | `0x97A` | `HardFault` | `dsb; write AIRCR 0x05FA0004` = SYSRESETREQ, spins. So a hard fault (for example a bad macro index) reboots the keyboard rather than freezing it | H |
 | 15 | `0x6F68` | `SysTick_Handler` | clears COUNTFLAG, calls `0x900` (the tick), then a USB-wake debounce (`[0x20000026]`/`[0x20000028]`, 0x5A counts) | H |
-| 16 (IRQ0) | `0x962` | wake pin ISR | clears pending, sets `[0x20000026]` when `0x4006002C` non-zero | M |
+| 16 (IRQ0) | `0x962` | supply noise detector (NDT) ISR | clears pending, sets `[0x20000026]` when `0x4006002C` non-zero | H |
 | 17 (IRQ1) | `0xF06` | **USB ISR** | reads USB status `0x4005C004`; dispatches: bus reset/suspend (`0xEEC`, `0x12FC`), setup stage (`0x181E`), EP0 OUT = SET_REPORT data (`0x18A6`, contains the bootloader magic test), EP0 IN (`0x194C`), EP1-4 events (`0xEA0`..`0xEBE`) | H (structure), M (per-event names) |
 | 18-21, 23, 25-34, 36-40, 42, 43, 45 | 0x13F68 | default handler | `b .` | H |
-| 22 (IRQ6) | `0x13A44` | UART RX/TX ISR | radio UART: `0x4001C000` + `0x40046000`, buffer `0x20000258` | M |
-| 24 (IRQ8) | `0x13ACC` | UART ISR | UART at `0x40054000`, TX buffer 0x200025EC, flags `0x2000025A` | M |
+| 22 (IRQ6) | `0x13A44` | SPI0 DMA done ISR | a picture has reached the panel: raises both chip selects, sets `[0x20000258] = 1` | H |
+| 24 (IRQ8) | `0x13ACC` | radio UART ISR | UART at `0x40054000`, RX buffer 0x200025EC, TX buffer 0x2000260E, flags `0x2000025A` | H |
 | 35 (IRQ19) | `0x611C` | **matrix scan and LED multiplex timer ISR** | stops the timers (`0x60C0`), reads one key column (`0x388E`) into `0x20001353[col]`, programs the next LED column PWM from the R/G/B arrays (`0x13614`, `0x5D04`, `0x5E08`); after 15 columns sets `[0x20000042]=1` (scan complete) | M-H |
 | 41 (IRQ25) | `0x8E18` | watchdog ISR | feeds `0x40010000+0xC` with 0x5AFA55AA, clears an enable bit | M |
 | 44, 46, 47 (IRQ28, 30, 31) | `0xD68`, `0xD46`, `0xD24` | GPIO wake ISRs (P3, P1, P0) | clear the latched pin interrupt, set a flag in `0x200012D8+0x10` | M |
@@ -134,8 +134,8 @@ Read from the image (word index = vector number):
 * **Watchdog (M).** `0x8E54` arms the watchdog at 0x40010000 (key 0x5AFA...,
   reload value 0x3E); the main loop feeds it with `0x5AFA55AA` to `0x4001000C` every
   pass (`0x7C6`). The watchdog ISR at `0x8E18` also feeds it.
-* **Other timers (M).** `0xA58` configures the timer at 0x40042000 (value 0xF5BF
-  period; probably the LED PWM/scan timer base), `0x13764`/`0x13782`/`0x1364C`/
+* **Pins and other timers.** `0xA58` sets the pin-assignment block at 0x40042000 (PFPA,
+  not a timer); `0x13764`/`0x13782`/`0x1364C`/
   `0x13614` enable/disable the CT16/CT32 PWM blocks at 0x40000080, 0x40002080,
   0x40004080, 0x4000A080 and 0x40006000 (LED column drive). Exact register
   meaning U.
@@ -213,7 +213,7 @@ path (no caller found, L).
 ### 5.2 Key path (H structure, notes round 4 confirmed)
 
 `position -> ROM scancode table 0x146D4 (0x1462C maps matrix to slot) -> Fn swap
-0x2FEA (tables 0x1477C/0x147C0/0x14804/0x1483A by OS mode) -> mode keys 0x2CD8 ->
+0x2FEA (tables 0x1477C/0x147C2/0x14808/0x1483E by OS mode) -> mode keys 0x2CD8 ->
 LED/screen keys 0x2798 -> flash keymap lookup 0x24DE -> report builders 0x2176 /
 0x20C6 / 0x2018`. Details:
 
@@ -224,9 +224,9 @@ LED/screen keys 0x2798 -> flash keymap lookup 0x24DE -> report builders 0x2176 /
 | `0x2798` | `FnLightKeys` | Fn+effect/colour/brightness/speed, menu navigation 1/2/3, Del backlight, Esc factory reset, second-light keys | H |
 | `0x24DE` | `KeymapLookup` | reads the 4-byte entry of the current layer (0x9400, or 0xAC00 when Fn / latch); validity word `55AA0000` at page+0x23C else ROM default (`0x24F0`..`0x2556`) | H |
 | `0x2570`..`0x2706` | `EntryDispatch` | switch on entry byte 0 (see 5.3) | H |
-| `0x3284`.. | `PostKeymap` | usage 0x92-0x99 shortcuts, 0xAF, 0xB0-0xCF consumer via `0x14880`, 0xA8-0xAA system | H (notes) |
+| `0x3284`.. | `PostKeymap` | usage 0x92-0x99 shortcuts, 0xAF, 0xB0-0xCF consumer via `0x14884`, 0xA8-0xAA system | H (notes) |
 | `0x2176` | `BuildKeyboardReport` | boot report in `0x20000099`, NKRO bitmap in `0x20001380` | M-H |
-| `0x20C6`, `0x2018`, `0x2092` | report clears and timed releases | | M |
+| `0x20C6`, `0x2018`, `0x2092` | `0x20C6` releases everything; `0x2018` samples the charger pins; `0x2092` is an unused countdown (its start value has no writer) | | H |
 | `0x33D0` | `KeyLightReaction` | per-key lighting reaction, depends on the effect id (section 11) | M-H |
 
 ### 5.3 Key entry kinds (entry byte 0), dispatch table at `0x258A` (H)
@@ -243,8 +243,20 @@ clamped to 8, which jumps to the "swallow" exit `0x2704`.
 | 4 | `0x260E` | system control: `[0x2000005B]=1`, bits into `0x20000071` |
 | 5 | `0x2620` | vendor report: only sub 2 on press: `[0x2000005D]`-style flag `[0x40+0x1D]=1` and report `05 00 id 00` in `0x20000080` (the PC driver acts on it) |
 | 6 | `0x2640` | macro: pointer = `0xA000 + *(0xA000 + 4*idx)`; starts the player (section 16.1) |
-| **7** | `0x26EC` | **multi-key stub**: on press `[0x20000062]=1`, `[0x20000066]=1`, `[0x20000041]=0`, `[0x20000045]=0`, `[0x20000046]=0`, and stores the flash address of the entry itself in `[0x20000088]` (= the 4-byte entry slot, `0x1462C` index x4 + page base). It starts no macro and sends no report. I searched for readers of `0x20000062`/`0x20000066` (literal-based, a few indirect uses could be missed): `0xB468` reads `[0x20000060]` (byte 0), not byte 2/6, and the macro player reads `[0x20000067]`. **No consumer found: kind 7 does nothing visible.** H for the handler, M-H for "no consumer" |
+| **7** | `0x26EC` | three taps: sets `[0x20000062]=1`, `[0x20000066]=1` and keeps the address of the entry; `0x2440` then sends bytes 1..3 as press and release one after the other (H, emulated) |
 | 8+ | `0x2704` | swallowed (no effect) |
+
+Usages of a kind-2 entry that become something else (`0x3284`, H, emulated):
+
+| Usage | Result |
+|---|---|
+| `0x92` / `0x96` | left Alt + Tab / left Alt + Esc |
+| `0x93`, `0x97` / `0x94` / `0x95` | Win+E / Win+Tab / Win+Q |
+| `0x98` | nothing |
+| `0x99` / `0x9A` | Ctrl+Up / Win+Space |
+| `0xA8`..`0xAA` | system power down, sleep, wake |
+| `0xAF` | Fn, while held |
+| `0xB0`..`0xCF` | consumer usage from `0x14884` |
 
 ---
 
@@ -710,7 +722,7 @@ Idle: wireless loop `0x194` as in section 4 (countdown unit 100 ms; presets
 0/1/2/3 = off, 1 min, 5 min, 30 min from settings byte 6, written to `0x200000EE` by
 `0x4380`, counter `0x20000100`). Over USB `0x2E4` never enters deep sleep unless
 the host suspends the bus. Wake sources: GPIO ISRs `0xD24`/`0xD46`/`0xD68` (key
-columns), `0x962` (USB resume), UART. After wake `0x194` re-inits clocks, peripherals
+columns), no others: the UART and the module cannot wake it. After wake `0x194` re-inits clocks, peripherals
 and queues `A6 FF 01`.
 
 ---
@@ -723,7 +735,7 @@ and queues `A6 FF 01`.
 tick sets `[0x20000068]`; `0x3704` clears it and calls the player). It does nothing
 unless the running flag `[0x20000067]` is set (set by key kind 6). Each call adds 1 to
 the delay counter `[0x200000A4]`; when it reaches the current event's delay
-`[0x200000A8]` the event at pointer `[0x20000088]` (8-byte events, delay in the low
+`[0x200000A8]` (the wait of the event before it; 1 for the first one) the event at pointer `[0x20000088]` (8-byte events, delay in the low
 28 bits of bytes 4-7) is executed: type `(byte[3] & 0x70)` 0x10 = mouse button mask
 into the mouse report, 0x20 = wheel, 0x30 = keyboard usage `byte[2]` (builder
 `0x2176`), bit 7 = press, anything else = pure wait. Then the pointer moves by 8, the
@@ -731,7 +743,9 @@ event index `[0x20000084]` by 2 and the next delay is loaded. At the end of the
 macro (index reaches the stored count `[0x20000086]`) the run mode `[0x20000064]`
 (0 once, 1 `count` times, 2 repeat until pressed again, 3 repeat while held, 4 step
 per click) either stops (`0x20C6` releases everything) or restarts from the macro
-start (`0x2420`..`0x243C` re-reads the offset table at 0xA000). One delay unit is one
+start (`0x2420`..`0x243C` re-reads the offset table at 0xA000). The wait of the last event is not
+used; 10 ms pass between two rounds. Any other macro key also acts on a running macro
+(FIRMWARE_DECODE_6 section 4). One delay unit is one
 player call = **1 ms** (H: the 1 ms flag drives it). Start is key kind 6
 (`0x2640`). Details in notes round 5.
 
@@ -762,10 +776,8 @@ blink `0xB6FC`, 5 blinks then reset, counter `S[6]` >= 10), and radio commands
    caller of the bit-bang sender `0x6750` is `0x6C16`, a four-colour factory test
    called from screen test states. So on this board the chord changes RAM and
    flash settings but there is nothing visible. (Section 11.1, H.)
-2. **Key kind 7.** Handler `0x26EC`: sets two RAM flags and stores the entry's own
-   flash address, reports nothing, starts no macro. No consumer of those flags
-   was found, so it is an unfinished "multi-key" stub: **inert** (H for the
-   handler, M-H for "inert").
+2. **Key kind 7.** Three taps in a row: `0x2440` plays bytes 1..3 of the entry as
+   press and release, one after the other. (H, emulated.)
 3. **USB command `0x04 0x01`.** Not an opcode: `0x3E8A` has no case 0x01, the
    result is 0, the reply is the NACK `[3]=0xFF`, and the second stage `0x4040`
    resets the state (`0x409A`). Nothing is written or changed. (H.)
@@ -796,8 +808,8 @@ blink `0xB6FC`, 5 blinks then reset, counter `S[6]` >= 10), and radio commands
 * **Idle sleep unit is 100 ms, not 10 ms**: `[0x20000005]` is set every 50 x 2 ms.
   Presets 1/2/3 = 1, 5, 30 minutes (matches the driver).
 * The notes' "one count is 20 SysTick ticks" is wrong: 200 ticks.
-* The live window counter (`0x200000B4` = 0x32 per `[2]`-flag, 2 ms) gives 100 ms
-  (notes round 10c agrees).
+* The live window counter `0x200000B4` = 0x32 counts 100 ms steps: **5.0 s**
+  (FIRMWARE_DECODE_3 section 4.5).
 * The effect-id byte at `0x20000145` is `S[1]`, not a separate state: it selects
   both the frame function and the key reaction.
 * The second light's sender is not "absent": it exists (`0x6750`) but is only
@@ -816,8 +828,6 @@ blink `0xB6FC`, 5 blinks then reset, counter `S[6]` >= 10), and radio commands
   structure read.
 * The ISP side of the radio module: not in this image.
 * Per-key editor and profile slots: dormant, not traced further.
-* Readers of RAM flags `0x20000062`/`0x20000066` (key kind 7): none found, an
-  indirect reader could exist.
 * Whether the screen needs its backlight pin for `Fn+Del` on all boards: L.
 
 ---
@@ -829,8 +839,8 @@ blink `0xB6FC`, 5 blinks then reset, counter `S[6]` >= 10), and radio commands
 | Offset | Size | Content |
 |---|---|---|
 | `0x1462C` | 144 | matrix position to key slot |
-| `0x146D4` | table | base scancode table; Fn tables `0x1477C`, `0x147C0`, `0x14804`, `0x1483A` |
-| `0x14880` | table | consumer usages for post-keymap codes 0xB0-0xCF |
+| `0x146D4` | table | base scancode table; Fn tables `0x1477C`, `0x147C2`, `0x14808`, `0x1483E` |
+| `0x14884` | 64 | consumer usages for post-keymap codes 0xB0-0xCF |
 | `0x148C4` | 8 | row bit masks used by `0x33D0` |
 | `0x1493E` | 24 | palette (8 x RGB): FF0000 FF8000 FFFF00 00FF00 00FFFF 0000FF FF0080 FFFFFF |
 | `0x14926` | 18 | boot-reveal palette |

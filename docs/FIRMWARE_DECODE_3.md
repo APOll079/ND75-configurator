@@ -31,7 +31,7 @@ per fetch. The manual gives no wait-state figure, so `--ws 0` and `--ws 1` brack
 
 ### 1.1 Who reads which byte (H)
 
-* **Boot loader `0xB0F2`** reads only three bytes of `0x9000`:
+* **Boot path `0xB0F2`** (inside the settings load `0xB086`) reads only three bytes of `0x9000`:
   * `[5]` goes to `[0xB7]` (Fn latch enable),
   * `[6]` goes to `[0xEE]` (sleep preset),
   * `[8]` goes to `[0x51]` (debounce preset).
@@ -62,7 +62,7 @@ per fetch. The manual gives no wait-state figure, so `--ws 0` and `--ws 1` brack
 * **The Alt+Tab and Alt+F4 locks are lost at power-off (H, modulo an indirect write).**
   `[0xB1]` is not rebuilt at boot: `0xB0F2` does not touch it. So the locks hold only until power
   is lost, and come back only when the page is written again. Whether the Win lock `[0x4F]`
-  survives depends on another saver; that was not checked this round.
+  is restored at boot from `0x800E`, so it survives if page `0x8000` was saved after the change.
 * **The sleep preset is reloaded raw every second (H).** In the 100 ms block, every tenth pass
   (`0x744..0x75A`) reloads `[0xEE]` from raw flash `0x9006`, with no clamp.
 * **Defaults.** The image holds `0x9000` = zero except `[6]` = 2 and `[8]` = 2 (H). Preset 2 is the
@@ -426,7 +426,7 @@ Then add up to 1 ms of USB polling.
 | Address | What |
 |---|---|
 | `0xC0` | `__main` |
-| `0xC8` | `__scatterload` (region table `0xFC`, entries `0x19DF8..0x19E18`) |
+| `0xC8` | `__scatterload` (region table `0x19EF4..0x19F13`: unpack `0x19F14` to RAM `0x000..0x263`, clear the next `0x2B34` bytes) |
 | `0x104` | zero-init |
 | `0x14278` | decompress |
 | `0x12C` → `0x1422E` | `__rt_entry`: libspace `0x8F78` → `0x20002734`, stack setup, zero 64 B |
@@ -478,22 +478,6 @@ It is used by every effect when the colour is 8, or `0xFF` with rainbow set (FIR
 | Bits 0/4/7 of `[0xB1]` (settings bytes 0, 1, 4) | H: no reader in this build | none needed |
 | 7F/8x and other driver decoding | blocked on uploads | Re-upload the updater, `DeviceDriver.exe`, `mui.dll`, the language file and the device XML |
 
-## 10. Suggested updates to `FIRMWARE_COMPLETENESS.md`
+## 10. Edits to other docs
 
-| Row or item | Change |
-|---|---|
-| 2.1 "35 unnamed functions": USB stubs `0xE4A..0xE88`, `0x1B02..0x1CBE`, `0x11CC`, `0x120A`, `0x14C4` | All named: NAK/ACK clear stubs, HID class requests (3.4), helpers (3.5). `0x11CC`/`0x120A` are orphans |
-| 2.1 `0x6FBA` "PRNG seed (M)" | `0x6FB8` = C library `srand`, `0x15C` = `rand`; one user, `0xBB06` random colour (H). Add the index bug |
-| 2.1 `0x7FBE` | Keep H; add the delay table from 5.6 |
-| 2.2 USB device stack: 74% / M | 100% named, H for code (section 3). Note that the feature channel also answers on IF0 |
-| 2.2 Settings page `0x9000`: M-H | H. Add: Alt locks not restored at boot, sleep preset reloaded every 1 s, bytes 0/1/4-bit7 unused |
-| 2.2 Reset, clocks, power, sleep/wake | Add the sleep and wake sequences (5.2, 5.5) and the idle table (1.3). `0x804` is dead; `[0x10E]` is probably dead (M) |
-| 2.2 HID command engine | Add the count limits, state table and 2 s timeout (section 4) |
-| 2.3 add `0x00C0..0x0193` | C runtime (section 7), H |
-| 3, "Key Response Time" | Replace the estimate with the emulated numbers (6.3). Levels 1-2 match, 3-5 do not (H counts, M ms) |
-| 3, "Exact slice and ISR cycle time" | Narrowed: 140-167 us per slice, ISR 600-1900 cycles across ws 0-1 (M). A scope is still needed for the exact value |
-| 3, "Unnamed USB stubs" | Remove: done |
-| MAP / NOTES "live window 0x32 = 100 ms" | Correct to 5.0 s (H) |
-| MAP wireless idle "checks Fn / `[0x141]`" | Correct: only `0x804` (dead) checks those |
-| MAP_2 USB standard request names | Replace with table 3.3 |
-| Byte 0x8000 `0x11..0x13`, orphan `0xDFC6` | Add (section 2) |
+The list that stood here was checked again and applied (see FIRMWARE_DECODE_6 section 8).
