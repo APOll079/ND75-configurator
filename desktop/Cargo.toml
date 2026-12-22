@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["nd75-protocol", "nd75-data", "nd75-app"]
+members = ["nd75-protocol", "nd75-data", "nd75-emu", "nd75-app"]
 
 [workspace.package]
 edition = "2021"
@@ -11,3 +11,7 @@ version = "0.1.0"
 opt-level = 3
 lto = "thin"
 strip = true
+
+# The emulator has to keep up with the real keyboard in debug builds too.
+[profile.dev.package.nd75-emu]
+opt-level = 3

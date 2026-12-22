@@ -1758,6 +1758,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nd75-emu"
+version = "0.1.0"
+dependencies = [
+ "nd75-protocol",
+]
+
+[[package]]
 name = "nd75-protocol"
 version = "0.1.0"
 dependencies = [

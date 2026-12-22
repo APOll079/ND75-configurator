@@ -1,0 +1,9 @@
+[package]
+name = "nd75-emu"
+description = "Runs the ND75 firmware on the PC"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+nd75-protocol = { path = "../nd75-protocol" }
