@@ -11,6 +11,8 @@ const EP0_OUT: u32 = 1 << 21;
 const NAK: u32 = 4;
 const ACK: u32 = 5;
 const STALL: u32 = 7;
+/// Cycles between two control transfers (2 ms).
+const GAP: u64 = HZ / 500;
 /// Endpoint that takes screen data.
 const SCREEN_OUT: usize = 3;
 
@@ -45,6 +47,9 @@ pub struct Host {
     /// Reports per endpoint, oldest first.
     pub reports: [VecDeque<Vec<u8>>; 7],
     polled: [u64; 7],
+    /// No control transfer starts before this: a computer leaves a gap, and
+    /// the firmware's main loop needs it to prepare the next answer.
+    free_at: u64,
 }
 
 impl Host {
@@ -137,6 +142,9 @@ impl Host {
                 return;
             }
         }
+        if b.now < self.free_at {
+            return;
+        }
         if let Some(j) = self.jobs.pop_front() {
             b.usb_ram[..8].copy_from_slice(&j.setup);
             b.usb_ep[0] = NAK << 29;
@@ -152,12 +160,14 @@ impl Host {
         };
         let c = b.usb_ep[0];
         if c >> 29 == STALL && *phase != Phase::Status || b.now > *until {
+            self.free_at = b.now + GAP;
             self.finish(Err(()));
             return;
         }
         if *phase == Phase::Status {
             // The last interrupt has been handled.
             let got = std::mem::take(&mut self.got);
+            self.free_at = b.now + GAP;
             self.finish(Ok(got));
             return;
         }
