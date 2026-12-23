@@ -61,10 +61,13 @@ impl Firmware {
         self.path.is_some()
     }
 
-    pub fn row(&mut self, ui: &mut Ui) {
+    /// True when a file has just been chosen.
+    pub fn row(&mut self, ui: &mut Ui) -> bool {
+        let mut chosen = false;
         match self.picking.as_ref().map(Receiver::try_recv) {
             Some(Ok(p)) => {
                 self.picking = None;
+                chosen = p.is_some();
                 self.path = p.or(self.path.take());
             }
             Some(Err(TryRecvError::Disconnected)) => self.picking = None,
@@ -84,18 +87,14 @@ impl Firmware {
                 ui.add(egui::Label::new(n.to_string_lossy()).truncate());
             }
         });
-        theme::small(
-            ui,
-            "Chilkey's V1.03 updater, or a firmware image (.bin) made from it.",
-        );
+        chosen
     }
 
-    /// Reads the file and switches the emulated keyboard on.
-    pub fn start(&self) -> Result<Machine, String> {
+    /// The firmware in the chosen file.
+    pub fn image(&self) -> Result<Vec<u8>, String> {
         let path = self.path.as_ref().ok_or("Choose a firmware file.")?;
         let file = std::fs::read(path).map_err(|e| format!("Can't open the file: {e}"))?;
-        let image = find_firmware(&file).ok_or("No ND75 firmware V1.03 in this file.")?;
-        Ok(Machine::start(image, crate::paths::data_dir().join(MEMORY)))
+        find_firmware(&file).ok_or_else(|| "No ND75 firmware V1.03 in this file.".into())
     }
 }
 
@@ -180,6 +179,15 @@ impl Sent {
         }
         false
     }
+}
+
+/// What the user asked for on the tab, for the app to do.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ask {
+    /// Run the chosen firmware file.
+    Load,
+    Restarted,
+    Stop,
 }
 
 /// An emulated keyboard that is switched on. Stops when dropped.
@@ -280,6 +288,11 @@ fn clock() -> Time {
 }
 
 impl Machine {
+    /// Switched on with what it had stored last time.
+    pub fn with_memory(image: Vec<u8>) -> Self {
+        Self::start(image, crate::paths::data_dir().join(MEMORY))
+    }
+
     fn start(image: Vec<u8>, memory: PathBuf) -> Self {
         let mut e = Emu::new(image);
         if let Ok(saved) = std::fs::read(&memory) {
@@ -387,7 +400,14 @@ impl Machine {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, layout: &LayoutDef, legends: LegendSet) {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        layout: &LayoutDef,
+        legends: LegendSet,
+        firmware: &mut Firmware,
+    ) -> Option<Ask> {
+        let mut ask = None;
         ui.ctx().request_repaint_after(Duration::from_millis(16));
         let side = 2.0 * LCD_W as f32 + 32.0;
         let room = ui.available_width() - side - theme::GAP;
@@ -399,7 +419,7 @@ impl Machine {
                 theme::columns(ui, &[270.0, 270.0], theme::GAP, |ui, i| {
                     theme::panel(ui, |ui| match i {
                         0 => self.output(ui, legends),
-                        _ => self.controls(ui),
+                        _ => ask = self.controls(ui, firmware),
                     });
                 });
             } else {
@@ -410,6 +430,7 @@ impl Machine {
                 });
             }
         });
+        ask
     }
 
     fn board(&mut self, ui: &mut Ui, layout: &LayoutDef, legends: LegendSet) {
@@ -493,8 +514,9 @@ impl Machine {
         }
     }
 
-    fn controls(&mut self, ui: &mut Ui) {
+    fn controls(&mut self, ui: &mut Ui, firmware: &mut Firmware) -> Option<Ask> {
         theme::heading(ui, "Keyboard");
+        let mut ask = firmware.row(ui).then_some(Ask::Load);
         let mut e = self.emu.lock();
         let state = match e.stopped() {
             Some(f) => format!("Stopped: {f:?}"),
@@ -536,6 +558,7 @@ impl Machine {
                     if sure {
                         let _ = std::fs::remove_file(&self.memory);
                         self.restart(true);
+                        ask = Some(Ask::Restarted);
                     }
                     if theme::quiet(ui, "Cancel", true).clicked() || sure {
                         self.erasing = false;
@@ -544,12 +567,17 @@ impl Machine {
                 }
                 if theme::secondary(ui, "Restart", true).clicked() {
                     self.restart(false);
+                    ask = Some(Ask::Restarted);
                 }
                 if theme::danger(ui, "Erase", true).clicked() {
                     self.erasing = true;
                 }
+                if theme::quiet(ui, "Stop", true).clicked() {
+                    ask = Some(Ask::Stop);
+                }
             });
         });
+        ask
     }
 
     /// Power off and on. What is stored stays, unless it is to be erased.
@@ -615,7 +643,7 @@ mod tests {
     fn a_file_without_the_firmware_is_refused() {
         let p = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
         let f = Firmware::new(Some(p.into()));
-        assert!(f.start().is_err_and(|e| e.contains("V1.03")));
-        assert!(Firmware::new(Some(String::new())).start().is_err());
+        assert!(f.image().is_err_and(|e| e.contains("V1.03")));
+        assert!(Firmware::new(Some(String::new())).image().is_err());
     }
 }
