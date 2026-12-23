@@ -13,13 +13,27 @@ use nd75_protocol::keycodes::MOUSE_WHEEL;
 use nd75_protocol::perkey::led_slot;
 use nd75_protocol::{KeyBinding, KeyPage};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const STORAGE_KEY: &str = "firmware";
+
+/// What the emulated keyboard has stored, in the app's data folder.
+const MEMORY: &str = "emulator.bin";
+
+fn save(path: &Path, memory: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    // Never leaves half a file behind.
+    let new = path.with_extension("new");
+    std::fs::write(&new, memory)?;
+    std::fs::rename(new, path)
+}
 
 /// The firmware file the user picked. Only the path is kept.
 #[derive(Default)]
@@ -78,7 +92,7 @@ impl Firmware {
         let path = self.path.as_ref().ok_or("Choose a firmware file.")?;
         let file = std::fs::read(path).map_err(|e| format!("Can't open the file: {e}"))?;
         let image = find_firmware(&file).ok_or("No ND75 firmware V1.03 in this file.")?;
-        Ok(Machine::start(image))
+        Ok(Machine::start(image, crate::paths::data_dir().join(MEMORY)))
     }
 }
 
@@ -170,6 +184,9 @@ pub struct Machine {
     pub emu: Emulator,
     sent: Arc<Mutex<Sent>>,
     stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    memory: PathBuf,
+    erasing: bool,
     battery: u8,
     charging: bool,
     /// Keys held with the right button.
@@ -185,14 +202,24 @@ const SHORTEST: Duration = Duration::from_millis(60);
 /// How much is run at a time.
 const SLICE: Duration = Duration::from_millis(2);
 
-fn run(emu: &Emulator, sent: &Mutex<Sent>, stop: &AtomicBool) {
+/// How long after the last write the memory is saved.
+const SAVE_AFTER: Duration = Duration::from_secs(1);
+
+/// Runs the keyboard until told to stop, and saves its memory.
+fn run(emu: &Emulator, sent: &Mutex<Sent>, stop: &AtomicBool, memory: &Path) {
     let mut due = Instant::now();
     let mut lights_due = true;
-    while !stop.load(Ordering::Relaxed) {
+    let mut uptime = 0;
+    let mut seen = emu.lock().writes();
+    let mut save_at = None;
+    loop {
+        let stopping = stop.load(Ordering::Relaxed);
+        let mut to_save = None;
         {
             let mut e = emu.lock();
             e.run_ms(SLICE.as_millis() as u64);
             if e.stopped().is_some() {
+                // Not saved: with this memory it might only stop again.
                 return;
             }
             let mut s = sent.lock().unwrap_or_else(|p| p.into_inner());
@@ -201,11 +228,28 @@ fn run(emu: &Emulator, sent: &Mutex<Sent>, stop: &AtomicBool) {
                     lights_due |= s.report(&r);
                 }
             }
+            // Switched off and on: the computer sets the lights again.
+            lights_due |= e.millis() < uptime;
+            uptime = e.millis();
             if lights_due && e.host.idle() {
                 // The answer isn't needed.
                 e.host.set_lights(s.locks);
                 lights_due = false;
             }
+            if e.writes() != seen {
+                seen = e.writes();
+                save_at = Some(Instant::now() + SAVE_AFTER);
+            }
+            if save_at.is_some_and(|t| stopping || Instant::now() >= t) {
+                save_at = None;
+                to_save = Some(e.memory());
+            }
+        }
+        if let Some(m) = to_save {
+            let _ = save(memory, &m);
+        }
+        if stopping {
+            return;
         }
         due += SLICE;
         let now = Instant::now();
@@ -233,8 +277,11 @@ fn clock() -> Time {
 }
 
 impl Machine {
-    fn start(image: Vec<u8>) -> Self {
+    fn start(image: Vec<u8>, memory: PathBuf) -> Self {
         let mut e = Emu::new(image);
+        if let Ok(saved) = std::fs::read(&memory) {
+            e.restore(&saved);
+        }
         e.set_time(clock());
         let (battery, charging) = (80, true);
         e.set_battery(battery, charging);
@@ -244,21 +291,30 @@ impl Machine {
             ..Sent::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
-        {
-            let (emu, sent, stop) = (emu.clone(), sent.clone(), stop.clone());
-            std::thread::spawn(move || run(&emu, &sent, &stop));
-        }
-        Self {
+        let mut machine = Self {
             emu,
             sent,
             stop,
+            thread: None,
+            memory,
+            erasing: false,
             battery,
             charging,
             held: HashSet::new(),
             last: None,
             pressed: HashSet::new(),
             screen: None,
-        }
+        };
+        machine.spawn();
+        machine
+    }
+
+    fn spawn(&mut self) {
+        let (emu, sent, stop) = (self.emu.clone(), self.sent.clone(), self.stop.clone());
+        let memory = self.memory.clone();
+        self.thread = Some(std::thread::spawn(move || {
+            run(&emu, &sent, &stop, &memory);
+        }));
     }
 
     /// Hands the emulator the keys that are down now.
@@ -468,18 +524,41 @@ impl Machine {
         }
         drop(e);
         theme::row(ui, "", |ui| {
-            if theme::secondary(ui, "Restart", true).clicked() {
-                self.restart();
+            if self.erasing {
+                ui.label("Erase everything stored on it?");
             }
+            ui.horizontal(|ui| {
+                if self.erasing {
+                    let sure = theme::danger(ui, "Erase", true).clicked();
+                    if sure {
+                        let _ = std::fs::remove_file(&self.memory);
+                        self.restart(true);
+                    }
+                    if theme::quiet(ui, "Cancel", true).clicked() || sure {
+                        self.erasing = false;
+                    }
+                    return;
+                }
+                if theme::secondary(ui, "Restart", true).clicked() {
+                    self.restart(false);
+                }
+                if theme::danger(ui, "Erase", true).clicked() {
+                    self.erasing = true;
+                }
+            });
         });
     }
 
-    /// Power off and on. Settings and pictures stay, as on the real one.
-    fn restart(&mut self) {
+    /// Power off and on. What is stored stays, unless it is to be erased.
+    fn restart(&mut self, erase: bool) {
         let was_stopped = {
             let mut e = self.emu.lock();
             let was = e.stopped().is_some();
-            e.power_cycle();
+            if erase {
+                e.erase();
+            } else {
+                e.power_cycle();
+            }
             e.set_time(clock());
             was
         };
@@ -490,8 +569,7 @@ impl Machine {
         self.held.clear();
         self.pressed.clear();
         if was_stopped {
-            let (emu, sent, stop) = (self.emu.clone(), self.sent.clone(), self.stop.clone());
-            std::thread::spawn(move || run(&emu, &sent, &stop));
+            self.spawn();
         }
     }
 }
@@ -499,6 +577,10 @@ impl Machine {
 impl Drop for Machine {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // It may still have something to save.
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 

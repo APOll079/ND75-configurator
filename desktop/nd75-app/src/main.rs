@@ -1023,6 +1023,8 @@ impl eframe::App for App {
             t.shutdown();
         }
         if self.want_fake || self.machine.is_some() {
+            // Saves what the emulated keyboard has stored.
+            self.machine = None;
             return;
         }
         if let Some(job) = self.screen.background_job() {

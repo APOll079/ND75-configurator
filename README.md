@@ -18,7 +18,7 @@ The radio can't read the keyboard back (the firmware has no such command). Over 
 
 ## Emulator
 
-Pick "Emulator" on the connect screen to try everything without the keyboard. It runs the real firmware V1.03 on the PC: keys, lights and the screen are what the firmware makes of them, and every tab works on it. The firmware isn't included; choose Chilkey's V1.03 updater file (or the bare image). It can't touch a real keyboard, and nothing is kept after you disconnect.
+Pick "Emulator" on the connect screen to try everything without the keyboard. It runs the real firmware V1.03 on the PC: keys, lights and the screen are what the firmware makes of them, and every tab works on it. The firmware isn't included; choose Chilkey's V1.03 updater file (or the bare image). It can't touch a real keyboard. What you write to it is kept until you press Erase on its tab.
 
 The menu pictures exist only in the keyboard's own flash chip, so plain stand-ins are shown.
 

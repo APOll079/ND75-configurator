@@ -101,6 +101,8 @@ pub const CHIP_SIZE: usize = 8 << 20;
 /// The SPI flash chip that holds the pictures.
 pub struct FlashChip {
     pub mem: Vec<u8>,
+    /// Counts erases and writes.
+    pub writes: u64,
     tx: Vec<u8>,
 }
 
@@ -108,6 +110,7 @@ impl Default for FlashChip {
     fn default() -> Self {
         Self {
             mem: vec![0xFF; CHIP_SIZE],
+            writes: 0,
             tx: Vec::new(),
         }
     }
@@ -133,6 +136,7 @@ impl FlashChip {
                 0xD8 => 0x1_0000,
                 _ => 0,
             };
+            self.writes += u64::from(erase > 0 || self.tx[0] == 2);
             if erase > 0 {
                 let a = a & !(erase - 1);
                 self.mem[a..a + erase].fill(0xFF);

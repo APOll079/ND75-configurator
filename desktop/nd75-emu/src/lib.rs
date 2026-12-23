@@ -39,7 +39,24 @@ pub fn find_firmware(file: &[u8]) -> Option<Vec<u8>> {
         .map(<[u8]>::to_vec)
 }
 
+/// How the saved memory starts; pages that changed follow, each as
+/// 0 (processor) or 1 (picture chip), its number and its bytes.
+const SAVED: &[u8] = b"ND75EMU1";
+const PAGE: usize = 1024;
+/// Where the firmware stores its state (0xDEEE), after the 0xA5: these bytes
+/// of its working memory in this order.
+const STATE: usize = 0x8000;
+const STATE_RAM: [usize; 16] = [
+    0x146, 0x144, 0x15A, 0x155, 0x157, 0x188, 0x189, 0x18C, 0x18A, 0xDE, 0xDF, 0x4C, 0x1DB, 0x4F,
+    0x1DA, 0x4D,
+];
+/// The link mode's place in it.
+const LINK: usize = 10;
+const RECORD: usize = 5 + PAGE;
+
 pub struct Emu {
+    /// The firmware as it came.
+    image: Vec<u8>,
     cpu: Cpu,
     board: Board,
     pub host: Host,
@@ -61,7 +78,8 @@ impl Emu {
         }
         let mut e = Self {
             cpu: Cpu::default(),
-            board: Board::new(firmware),
+            board: Board::new(firmware.clone()),
+            image: firmware,
             host: Host::default(),
             fault: None,
             slots,
@@ -87,6 +105,73 @@ impl Emu {
         self.host = Host::default();
         self.fault = None;
         self.reset();
+    }
+
+    /// Everything the keyboard has stored: settings, keys, macros, pictures.
+    /// Only what differs from a new keyboard, so none of the firmware.
+    pub fn memory(&self) -> Vec<u8> {
+        let mut out = SAVED.to_vec();
+        let new_chip = pictures::chip().mem;
+        let mut flash = self.board.flash.clone();
+        // The real keyboard stores what it is doing when it goes to sleep, and
+        // its battery bridges the rest. By now it has read the last state.
+        if self.millis() > 3000 && flash[STATE] == 0xA5 {
+            for (i, a) in STATE_RAM.iter().enumerate() {
+                flash[STATE + 1 + i] = self.board.ram8(*a);
+            }
+            // Comes back on the cable, or the app couldn't open it.
+            flash[STATE + LINK] = 0;
+        }
+        let parts = [(&flash, &self.image), (&self.board.chip.mem, &new_chip)];
+        for (part, (now, new)) in parts.into_iter().enumerate() {
+            for (n, (a, b)) in now.chunks(PAGE).zip(new.chunks(PAGE)).enumerate() {
+                if a != b {
+                    out.push(part as u8);
+                    out.extend((n as u32).to_le_bytes());
+                    out.extend(a);
+                }
+            }
+        }
+        out
+    }
+
+    /// Changes when something is stored.
+    pub fn writes(&self) -> u64 {
+        self.board.flash_writes + self.board.chip.writes
+    }
+
+    /// Puts back what [`Self::memory`] gave and starts the keyboard again.
+    /// False, and nothing changed, if it isn't that.
+    pub fn restore(&mut self, saved: &[u8]) -> bool {
+        let Some(pages) = saved.strip_prefix(SAVED) else {
+            return false;
+        };
+        let mut flash = self.image.clone();
+        let mut chip = pictures::chip();
+        for r in pages.chunks(RECORD) {
+            let [part @ 0..=1, a, b, c, d, bytes @ ..] = r else {
+                return false;
+            };
+            let mem = if *part == 0 {
+                &mut flash
+            } else {
+                &mut chip.mem
+            };
+            let at = u32::from_le_bytes([*a, *b, *c, *d]) as usize * PAGE;
+            match mem.get_mut(at..at + PAGE) {
+                Some(page) if bytes.len() == PAGE => page.copy_from_slice(bytes),
+                _ => return false,
+            }
+        }
+        self.board.flash = flash;
+        self.board.chip = chip;
+        self.power_cycle();
+        true
+    }
+
+    /// Back to a new keyboard.
+    pub fn erase(&mut self) {
+        self.restore(SAVED);
     }
 
     pub fn set_time(&mut self, t: Time) {
@@ -218,5 +303,33 @@ impl Emu {
     /// Frames the firmware handed to the radio module.
     pub fn radio_frames(&self) -> &[Vec<u8>] {
         &self.board.radio
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_is_saved_without_the_firmware() {
+        let mut e = Emu::new(vec![0x5A; FLASH]);
+        assert_eq!(e.memory(), SAVED);
+        e.board.flash[0x9001] = 7;
+        e.board.chip.mem[0x74_0100] = 9;
+        let saved = e.memory();
+        assert_eq!(saved.len(), SAVED.len() + 2 * RECORD);
+
+        let mut other = Emu::new(vec![0x5A; FLASH]);
+        assert!(other.restore(&saved));
+        assert_eq!(other.board.flash[0x9001], 7);
+        assert_eq!(other.board.chip.mem[0x74_0100], 9);
+        // Damaged files change nothing.
+        for bad in [&saved[..saved.len() - 1], b"", b"ND75EMU1\x02"] {
+            assert!(!other.restore(bad));
+        }
+        assert!(!other.restore(&[SAVED, &[0xFF; RECORD]].concat()));
+        assert_eq!(other.memory(), saved);
+        other.erase();
+        assert_eq!(other.memory(), SAVED);
     }
 }

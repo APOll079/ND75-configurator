@@ -55,6 +55,8 @@ pub struct Board {
     /// The earliest cycle at which something here happens.
     pub next: u64,
     pub flash: Vec<u8>,
+    /// Counts erases and writes of it.
+    pub flash_writes: u64,
     pub ram: Vec<u8>,
     regs: Regs,
     pub lcd: Lcd,
@@ -120,6 +122,7 @@ impl Board {
             now: 0,
             next: 0,
             flash,
+            flash_writes: 0,
             ram: vec![0; RAM],
             regs: Regs::default(),
             lcd: Lcd::default(),
@@ -500,6 +503,7 @@ impl Board {
     /// The controller of the processor's own flash: words and 1 KB pages.
     fn internal_flash(&mut self, reg: u32, v: u32) {
         let at = self.reg(FMC + 0x10) as usize;
+        self.flash_writes += u64::from(reg == 0x0C || reg == 8);
         match reg {
             0x0C => {
                 if let Some(w) = self.flash.get_mut(at & !3..(at & !3) + 4) {
