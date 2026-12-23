@@ -37,6 +37,13 @@ pub fn find_firmware(file: &[u8]) -> Option<Vec<u8>> {
             sum == SUM
         })
         .map(<[u8]>::to_vec)
+        .or_else(|| changed_firmware(file))
+}
+
+/// A bare V1.03 image that someone changed. Whether it works is what the
+/// emulator is there to show.
+fn changed_firmware(file: &[u8]) -> Option<Vec<u8>> {
+    (file.len() == FLASH && file.starts_with(&START)).then(|| file.to_vec())
 }
 
 /// How the saved memory starts; pages that changed follow, each as
@@ -309,6 +316,18 @@ impl Emu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_image_is_accepted_only_whole() {
+        let mut f = vec![0xFF; FLASH];
+        assert!(find_firmware(&f).is_none());
+        f[..8].copy_from_slice(&START);
+        assert_eq!(find_firmware(&f).as_ref(), Some(&f));
+        assert!(find_firmware(&f[..FLASH - 1]).is_none());
+        // Inside another file only the original is looked for.
+        f.push(0);
+        assert!(find_firmware(&f).is_none());
+    }
 
     #[test]
     fn memory_is_saved_without_the_firmware() {

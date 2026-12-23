@@ -84,7 +84,10 @@ impl Firmware {
                 ui.add(egui::Label::new(n.to_string_lossy()).truncate());
             }
         });
-        theme::small(ui, "Chilkey's V1.03 updater, or the bare V1.03 image.");
+        theme::small(
+            ui,
+            "Chilkey's V1.03 updater, or a firmware image (.bin) made from it.",
+        );
     }
 
     /// Reads the file and switches the emulated keyboard on.
