@@ -238,6 +238,11 @@ impl Nd75Device {
         self.control.receive_feature()?; // ACK
         ms(STEP_MS * 2);
         let payload = self.control.receive_feature()?;
+        // The reply is two packets, the second one empty. Until it is read too
+        // the keyboard refuses every other command, for 2 seconds.
+        ms(STEP_MS * 2);
+        let _ = self.control.receive_feature();
+        ms(STEP_MS * 2);
         let version = format!("V{}", u32::from(payload[9]) * 10 + u32::from(payload[8]));
         // bcdDevice 0x0100 on V1.01, 0x0103 on V1.03 (static analysis; 0x0101
         // and 0x0102 were never seen and count as the old layout).

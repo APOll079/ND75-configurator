@@ -304,6 +304,7 @@ impl FakeState {
                 info[8] = self.version % 10;
                 info[9] = self.version / 10;
                 self.responses.push_back(info);
+                self.responses.push_back(empty_packet());
             }
             op::READ_KEYMAP_L0 | op::READ_KEYMAP_L1 => {
                 let layer = if opcode == op::READ_KEYMAP_L0 {

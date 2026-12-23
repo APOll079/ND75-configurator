@@ -29,6 +29,7 @@ fn firmware_version_sends_device_info_and_parses_version() {
         let mut m = c.lock();
         m.queue_response(ack());
         m.queue_response(payload);
+        m.queue_response([0; 64]);
         m.queue_response(ack());
     }
     let info = d.firmware_version().unwrap();

@@ -102,15 +102,13 @@ impl Board {
         let mut device = Nd75Device::new(control, Some(screen));
         // Tells the device which keymap numbering this firmware uses.
         device.firmware_version().unwrap();
-        let live = Live {
+        Live {
             emu,
             device,
             firmware: self.firmware,
             stop,
             thread: Some(thread),
-        };
-        live.forget_info();
-        live
+        }
     }
 }
 
@@ -126,12 +124,6 @@ struct Live {
 impl Live {
     fn slot(&self, key: (usize, usize)) -> usize {
         slot(&self.firmware, key)
-    }
-
-    /// The keyboard offers two packets of device info and the app reads one,
-    /// so it refuses everything until it gives up on the transfer (2 s).
-    fn forget_info(&self) {
-        self.run(2100);
     }
 
     /// Lets emulated time pass, then checks nothing broke.
@@ -239,7 +231,7 @@ fn device_info_and_keymap() {
         (info.version.as_str(), &info.raw[8..10]),
         ("V13", &[3, 1][..])
     );
-    l.forget_info();
+    // The keyboard takes the next command at once.
     assert!(l.device.battery_level().unwrap().is_some());
 
     let slot = l.slot(A);
@@ -390,9 +382,29 @@ fn settings_clock_and_power_cycle() {
         assert_eq!((e.peek(0x51), e.peek(0xEE), e.time().year), (4, 1, 31));
     }
     l.device.firmware_version().unwrap();
-    l.forget_info();
     assert_eq!(l.device.read_keymap_raw(Layer::Base).unwrap(), map);
     assert_eq!(l.tap(A, 1, 60)[0], boot_report(0, &[5]));
+}
+
+#[test]
+fn a_new_keyboard_takes_over_the_memory() {
+    let Some(b) = board() else { return };
+    let mut l = b.live();
+    let green = RgbState {
+        mode: 0,
+        color: Color { r: 0, g: 255, b: 0 },
+        ..DEFAULT_RGB_STATE
+    };
+    l.device.set_rgb_state(&green).unwrap();
+    l.run(3000);
+    let saved = l.emu.lock().memory();
+
+    let mut e = Emu::new(l.firmware.clone());
+    assert!(e.restore(&saved));
+    e.run_ms(4000);
+    assert_eq!((e.stopped(), e.link_mode()), (None, 0));
+    let [r, g, b] = e.light(l.slot(A));
+    assert!(r == 0 && g > 0 && b == 0, "{r} {g} {b}");
 }
 
 /// A frame in three bands, and the RGB565 values the screen should show.
