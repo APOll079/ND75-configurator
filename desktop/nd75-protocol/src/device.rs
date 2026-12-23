@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 const STEP_MS: u64 = 5;
 const LONG_MS: u64 = 20;
 const KEYMAP_PACKET_MS: u64 = 50;
+/// How long a failed write is left alone: the keyboard drops it after ~2 s.
+const WRITE_TIMEOUT: Duration = Duration::from_millis(4500);
 /// The upload fails if the keyboard is silent this long between chunks.
 const STALL: Duration = Duration::from_millis(5000);
 /// How often a waiting upload checks whether to give up.
@@ -41,8 +43,9 @@ pub struct Nd75Device {
     open: bool,
     /// A write failed between its ACK and its END. The keyboard is still
     /// taking data packets and would store the next command as page data,
-    /// so wait out its ~2 s timeout before the next begin.
-    quiet: bool,
+    /// so wait out its ~2 s timeout before the next begin. Holds when the
+    /// last data was sent.
+    quiet: Option<Instant>,
     /// Firmware V1.03 and later keep the ISO `<` and `#` keys in keymap
     /// slots 111 and 110 instead of 108 and 107. Layers are exchanged in the
     /// V1.01 numbering, so saved configs and the UI work on both.
@@ -153,7 +156,7 @@ impl Nd75Device {
             control,
             screen,
             open: false,
-            quiet: false,
+            quiet: None,
             iso_keys_moved: false,
             last_live: None,
             live_on: false,
@@ -204,13 +207,23 @@ impl Nd75Device {
     /// would be stored as data, so none is sent on failure.
     fn data_phase(&mut self) {
         self.open = false;
-        self.quiet = true;
+        self.quiet = Some(Instant::now());
+    }
+    /// One packet of the page being written.
+    fn send_data(&mut self, p: &Packet) -> Result<()> {
+        let sent = self.control.send_feature(p);
+        self.quiet = Some(Instant::now());
+        sent
     }
     fn settle(&mut self) {
-        if self.quiet {
-            self.quiet = false;
-            ms(4500);
+        if let Some(t) = self.quiet.take() {
+            sleep(WRITE_TIMEOUT.saturating_sub(t.elapsed()));
         }
+    }
+    /// A write failed halfway and the keyboard may still take whatever is
+    /// sent as page data.
+    pub fn recovering(&self) -> bool {
+        self.quiet.is_some_and(|t| t.elapsed() < WRITE_TIMEOUT)
     }
     pub fn close_if_open(&mut self) {
         if self.open {
@@ -255,10 +268,14 @@ impl Nd75Device {
     }
 
     /// Battery bucket 0..=5 (`04 F6`, the ACK's `[4]`). `None` if the keyboard
-    /// didn't ACK. Sends nothing else: no begin, no END.
+    /// didn't ACK, or after a write that failed halfway (nothing is sent then).
+    /// Sends nothing else: no begin, no END.
     pub fn battery_level(&mut self) -> Result<Option<u8>> {
         if self.radio.is_some() {
             return Ok(self.radio()?.battery_percent()?.map(bucket));
+        }
+        if self.recovering() {
+            return Ok(None);
         }
         self.control
             .send_feature(&command_packet(op::READ_BATTERY))?;
@@ -333,7 +350,7 @@ impl Nd75Device {
         }
         self.data_phase();
         ms(STEP_MS);
-        self.control.send_feature(page)?;
+        self.send_data(page)?;
         ms(LONG_MS);
         self.end_transaction()?;
         self.shadow.set(op::READ_SETTINGS, &[*page]);
@@ -516,12 +533,17 @@ impl Nd75Device {
     /// as unset (factory keys), so it is retried from the start.
     fn write_pages(&mut self, opcode: u8, packets: &Layer9, what: &'static str) -> Result<()> {
         let mut last = self.write_pages_once(opcode, packets, what);
+        // Only a failure after the ACK leaves a half-written page. From then on
+        // a try that fails earlier changes nothing about that.
+        if last.is_ok() || self.quiet.is_none() {
+            return last;
+        }
         for _ in 0..2 {
-            // Only a failure after the ACK leaves a half-written page.
-            if last.is_ok() || !self.quiet {
+            self.close_if_open();
+            last = self.write_pages_once(opcode, packets, what);
+            if last.is_ok() {
                 break;
             }
-            last = self.write_pages_once(opcode, packets, what);
         }
         last
     }
@@ -550,12 +572,12 @@ impl Nd75Device {
         }
         self.data_phase();
         for p in packets {
-            self.control.send_feature(p)?;
+            self.send_data(p)?;
             ms(KEYMAP_PACKET_MS);
         }
         ms(LONG_MS);
         self.open = false;
-        self.quiet = false;
+        self.quiet = None;
         self.control.send_feature(&end_packet_param(1))?;
         ms(30);
         self.control.receive_feature()?;
@@ -593,7 +615,7 @@ impl Nd75Device {
         self.data_phase();
         ms(STEP_MS);
         let page = encode_rgb_state(state);
-        self.control.send_feature(&page)?;
+        self.send_data(&page)?;
         ms(STEP_MS);
         self.end_transaction()?;
         self.shadow.set(op::READ_RGB_STATE, &[page]);
@@ -618,11 +640,7 @@ impl Nd75Device {
             self.shadow.set(op::READ_MACROS, &all);
             return Ok(());
         }
-        self.settle();
-        self.open = true;
-        self.control.send_feature(&begin_tx_rgb_packet())?;
-        ms(STEP_MS);
-        self.control.receive_feature()?;
+        self.begin_with(&begin_tx_rgb_packet())?;
         ms(STEP_MS);
         self.control
             .send_feature(&command_packet_param(op::WRITE_MACROS, packets.len() as u8))?;
@@ -633,7 +651,7 @@ impl Nd75Device {
         self.data_phase();
         ms(STEP_MS);
         for p in packets {
-            self.control.send_feature(p)?;
+            self.send_data(p)?;
             ms(LONG_MS);
         }
         self.end_transaction()?;
@@ -697,7 +715,7 @@ impl Nd75Device {
         let mut payload = *payload;
         apply_terminator(&mut payload);
         ms(STEP_MS);
-        self.control.send_feature(&payload)?;
+        self.send_data(&payload)?;
         ms(LONG_MS);
         self.end_transaction()
     }
@@ -788,7 +806,7 @@ impl Nd75Device {
         if self.radio.is_some() {
             return Err(Error::Unexpected(MSG_RADIO_LIVE.into()));
         }
-        if self.open || self.quiet {
+        if self.open || self.recovering() {
             return Err(Error::Unexpected("the keyboard is busy".into()));
         }
         let packets = encode_frame(leds)?;
@@ -908,6 +926,12 @@ impl Nd75Device {
     }
 
     fn begin_transaction(&mut self) -> Result<()> {
+        self.begin_with(&begin_tx_packet())
+    }
+
+    /// Every read and write starts here, so all of them wait out live
+    /// lighting and a write that failed halfway.
+    fn begin_with(&mut self, begin: &Packet) -> Result<()> {
         if let Some(t) = self.last_live {
             if t.elapsed() < crate::live::CONFIG_GUARD {
                 return Err(Error::Unexpected(
@@ -917,7 +941,7 @@ impl Nd75Device {
         }
         self.settle();
         self.open = true;
-        self.control.send_feature(&begin_tx_packet())?;
+        self.control.send_feature(begin)?;
         ms(STEP_MS);
         self.control.receive_feature()?;
         Ok(())
@@ -925,7 +949,7 @@ impl Nd75Device {
 
     fn end_transaction(&mut self) -> Result<()> {
         self.open = false;
-        self.quiet = false;
+        self.quiet = None;
         self.control.send_feature(&end_packet())?;
         ms(STEP_MS);
         self.control.receive_feature()?;

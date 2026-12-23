@@ -12,18 +12,37 @@
 //! real keyboard).
 use crate::commands::{op, KEYMAP_PACKET_COUNT, MAX_KEY_SLOTS};
 use crate::keymap::Layer9;
-use crate::packet::{ack_packet, apply_terminator, empty_packet};
+use crate::packet::{
+    ack_packet, apply_terminator, begin_tx_packet, begin_tx_rgb_packet, command_packet,
+    empty_packet,
+};
 use crate::settings_page::factory_settings_page;
-use crate::{Layer, Packet, Result, Transport};
+use crate::{Error, Layer, Packet, Result, Transport};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Opcodes that must never reach a real keyboard: firmware update (0x38),
 /// live per-LED write (0x20) and the serial/unknown 0xF0.
 pub const FORBIDDEN_OPS: [u8; 3] = [0x38, 0x20, 0xF0];
 /// The bootloader entry magic.
 const BOOTLOADER_MAGIC: [u8; 8] = [0xAA, 0x42, 0x89, 0x5A, 0xFF, 0x71, 0x62, 0xCC];
+
+/// How long the keyboard waits for the next data packet of a write.
+const DATA_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// One USB failure. See [`FakeState::faults`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// This command never arrives; sending it gives an error.
+    Command(u8),
+    /// This command is answered without an ACK.
+    Refuse(u8),
+    /// Data packet `n` (from 0) of a write never arrives.
+    Data(usize),
+    /// Data packet `n` of a write is stored with its first byte changed.
+    Garble(usize),
+}
 
 pub struct FakeState {
     pub base: Layer9,
@@ -64,7 +83,9 @@ pub struct FakeState {
     pub allow_live: bool,
     /// Every live frame received: entries `[slot, R, G, B]`, padding included.
     pub live_frames: Vec<Vec<(u8, [u8; 3])>>,
-    last_live: Option<std::time::Instant>,
+    /// USB failures to come, in this order. Each happens once.
+    pub faults: VecDeque<Fault>,
+    last_live: Option<Instant>,
     responses: VecDeque<Packet>,
     screen_inputs: VecDeque<Vec<u8>>,
     payload: Option<Payload>,
@@ -85,6 +106,8 @@ struct Payload {
     kind: PayloadKind,
     remaining: usize,
     packets: Vec<Packet>,
+    /// When the keyboard last got something of this write.
+    at: Instant,
 }
 
 /// Slot -> wire bytes of the default base layer.
@@ -232,6 +255,7 @@ impl FakeState {
             violations: Vec::new(),
             allow_live: false,
             live_frames: Vec::new(),
+            faults: VecDeque::new(),
             last_live: None,
             responses: VecDeque::new(),
             screen_inputs: VecDeque::new(),
@@ -246,9 +270,55 @@ impl FakeState {
         }
     }
 
-    fn handle_feature(&mut self, data: &Packet) {
+    /// Takes the next fault if it is this one.
+    fn fault(&mut self, f: Fault) -> bool {
+        let hit = self.faults.front() == Some(&f);
+        if hit {
+            self.faults.pop_front();
+        }
+        hit
+    }
+
+    /// `Err` when the packet was lost on the way.
+    fn handle_feature(&mut self, data: &Packet) -> Result<()> {
+        if self
+            .payload
+            .as_ref()
+            .is_some_and(|p| p.at.elapsed() > DATA_TIMEOUT)
+        {
+            self.abandon_write();
+        }
+        let lost = match &self.payload {
+            Some(p) => Fault::Data(p.packets.len()),
+            None => Fault::Command(data[1]),
+        };
+        if self.fault(lost) {
+            return Err(Error::Unexpected("USB error".into()));
+        }
+        self.take_feature(data);
+        Ok(())
+    }
+
+    fn take_feature(&mut self, data: &Packet) {
+        let nth = self.payload.as_ref().map(|p| p.packets.len());
+        let garble = nth.is_some_and(|n| self.fault(Fault::Garble(n)));
         if let Some(pl) = self.payload.as_mut() {
+            // A lone command in the middle of a write is stored as page data.
+            if [
+                command_packet(op::READ_BATTERY),
+                begin_tx_packet(),
+                begin_tx_rgb_packet(),
+            ]
+            .contains(data)
+            {
+                self.violations
+                    .push(format!("command {:#04x} sent during a write", data[1]));
+            }
+            pl.at = Instant::now();
             pl.packets.push(*data);
+            if garble {
+                pl.packets[nth.unwrap_or(0)][0] ^= 0xff;
+            }
             pl.remaining -= 1;
             if pl.remaining == 0 {
                 let pl = self.payload.take().unwrap();
@@ -265,12 +335,16 @@ impl FakeState {
         }
         let opcode = data[1];
         self.ops.push(opcode);
+        if self.fault(Fault::Refuse(opcode)) {
+            self.responses.push_back(empty_packet());
+            return;
+        }
         if opcode == crate::live::OP_LIVE && self.allow_live {
             let n = data[8] as usize;
             if n == 0 || n > crate::live::MAX_PACKETS {
                 self.violations.push(format!("live frame of {n} packets"));
             }
-            self.last_live = Some(std::time::Instant::now());
+            self.last_live = Some(Instant::now());
             self.responses.push_back(ack_packet());
             self.expect(PayloadKind::Live, n);
             return;
@@ -413,6 +487,7 @@ impl FakeState {
                 kind,
                 remaining,
                 packets: Vec::new(),
+                at: Instant::now(),
             });
         }
     }
@@ -457,8 +532,7 @@ struct FakeScreen(Arc<Mutex<FakeState>>);
 
 impl Transport for FakeControl {
     fn send_feature(&mut self, data: &Packet) -> Result<()> {
-        self.0.lock().unwrap().handle_feature(data);
-        Ok(())
+        self.0.lock().unwrap().handle_feature(data)
     }
     fn receive_feature(&mut self) -> Result<Packet> {
         Ok(self
