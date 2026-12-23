@@ -85,10 +85,9 @@ pub struct LightingTab {
     /// What the keyboard holds (as far as we know), to tell what is unwritten.
     baseline_state: RgbState,
     baseline_perkey: PerKeyMap,
-    /// A write was sent and its result is awaited.
-    awaiting_write: bool,
     /// What the last write sent; becomes the baseline when it succeeds.
-    sent: Option<(RgbState, std::collections::BTreeMap<usize, [u8; 3]>)>,
+    /// The colours only when they were sent too.
+    sent: Option<(RgbState, Option<PerKeyMap>)>,
     /// The effect to return to when leaving Per key.
     last_effect: u8,
     /// The colour painted with in Per key.
@@ -125,6 +124,7 @@ impl LightingTab {
             .and_then(parse_stored)
             .unwrap_or((DEFAULT_RGB_STATE, Vec::new()));
         let extras = stored.as_deref().map(parse_extras).unwrap_or_default();
+        let perkey: PerKeyMap = perkey.as_deref().and_then(parse_perkey).unwrap_or_default();
         Self {
             picker: PickerState::new([state.color.r, state.color.g, state.color.b]),
             brush: [state.color.r, state.color.g, state.color.b],
@@ -134,7 +134,8 @@ impl LightingTab {
             favourites,
             fav_name: String::new(),
             picking: false,
-            perkey: perkey.as_deref().and_then(parse_perkey).unwrap_or_default(),
+            baseline_perkey: extras.written.unwrap_or_else(|| perkey.clone()),
+            perkey,
             selection: HashSet::new(),
             need_read: state.mode == MODE_PER_KEY,
             perkey_loaded: false,
@@ -143,8 +144,6 @@ impl LightingTab {
             need_rgb: false,
             touched: false,
             baseline_state: state,
-            baseline_perkey: perkey.as_deref().and_then(parse_perkey).unwrap_or_default(),
-            awaiting_write: false,
             sent: None,
             last_effect: extras.last_effect,
             undo: Vec::new(),
@@ -170,9 +169,27 @@ impl LightingTab {
     }
 
     /// Something is changed here that the keyboard doesn't have yet.
-    fn unwritten(&self) -> bool {
+    pub fn unwritten(&self) -> bool {
         self.state != self.baseline_state
             || (self.state.mode == MODE_PER_KEY && self.perkey != self.baseline_perkey)
+    }
+
+    /// A profile with these colours would replace something that isn't on the
+    /// keyboard, also colours painted before switching to an effect.
+    pub fn replaced_by(&self, perkey: &PerKeyMap) -> bool {
+        self.unwritten() || (self.perkey != self.baseline_perkey && self.perkey != *perkey)
+    }
+
+    /// The result of a write.
+    pub fn on_done(&mut self, result: Result<(), String>) {
+        self.sending = false;
+        if let (Ok(()), Some((state, perkey))) = (&result, self.sent.take()) {
+            self.baseline_state = state;
+            if let Some(p) = perkey {
+                self.baseline_perkey = p;
+            }
+        }
+        self.status = Some(result);
     }
 
     /// Start an edit of the per-key colours; the undo step is recorded when it ends.
@@ -289,25 +306,34 @@ impl LightingTab {
         self.state = s;
     }
 
-    /// A profile was applied: the keyboard now holds exactly this.
-    pub fn on_profile(&mut self, s: RgbState, perkey: &PerKeyMap) {
-        self.state = s;
+    /// A profile was applied: the keyboard now holds exactly this. With `keep`,
+    /// what is unwritten here stays. Undo brings back the colours it replaces.
+    pub fn on_profile(&mut self, s: RgbState, perkey: &PerKeyMap, keep: bool) {
+        self.end_edit();
+        let keep_state = keep && self.unwritten();
+        let keep_colours = keep && self.replaced_by(perkey);
         self.baseline_state = s;
-        self.picker = PickerState::new([s.color.r, s.color.g, s.color.b]);
-        self.perkey = perkey.clone();
         self.baseline_perkey = perkey.clone();
-        self.undo.clear();
-        self.redo.clear();
-        self.edit_base = None;
         self.perkey_loaded = true;
-        self.perkey_edited = false;
-        self.touched = false;
         self.need_rgb = false;
-        self.awaiting_write = false;
         self.sending = false;
-        self.status = None;
-        if s.mode != MODE_PER_KEY {
-            self.last_effect = s.mode;
+        self.sent = None;
+        if !keep_colours {
+            if self.perkey != *perkey {
+                self.undo
+                    .push(std::mem::replace(&mut self.perkey, perkey.clone()));
+                self.redo.clear();
+            }
+            self.perkey_edited = false;
+        }
+        if !keep_state {
+            self.state = s;
+            self.picker = PickerState::new([s.color.r, s.color.g, s.color.b]);
+            self.touched = false;
+            self.status = None;
+            if s.mode != MODE_PER_KEY {
+                self.last_effect = s.mode;
+            }
         }
     }
 
@@ -362,6 +388,7 @@ impl LightingTab {
             }).collect::<Vec<_>>(),
             "recent": self.recent,
             "last_effect": self.last_effect,
+            "written": perkey_json(&self.baseline_perkey),
             "groups": self.groups.iter()
                 .map(|(n, s)| serde_json::json!({"name": n, "slots": s}))
                 .collect::<Vec<_>>(),
@@ -430,8 +457,7 @@ impl LightingTab {
         });
         if go {
             self.end_edit();
-            self.awaiting_write = true;
-            self.sent = Some((self.state, self.perkey.clone()));
+            self.sent = Some((self.state, per_key.then(|| self.perkey.clone())));
             self.sending = true;
             self.status = None;
             if per_key {
@@ -456,19 +482,6 @@ impl LightingTab {
         keymap: Option<&[KeyBinding]>,
         send: &dyn Fn(Cmd),
     ) {
-        if self.awaiting_write {
-            match &self.status {
-                Some(Ok(())) => {
-                    if let Some((st, pk)) = self.sent.take() {
-                        self.baseline_state = st;
-                        self.baseline_perkey = pk;
-                    }
-                    self.awaiting_write = false;
-                }
-                Some(Err(_)) => self.awaiting_write = false,
-                None => {}
-            }
-        }
         let valid = lighting_tools::all_keys(layout);
         self.selection.retain(|s| valid.contains(s));
 
@@ -1408,6 +1421,8 @@ struct Extras {
     recent: Vec<[u8; 3]>,
     groups: Vec<(String, Vec<usize>)>,
     last_effect: u8,
+    /// The per-key colours last written.
+    written: Option<PerKeyMap>,
 }
 
 fn parse_extras(s: &str) -> Extras {
@@ -1440,6 +1455,7 @@ fn parse_extras(s: &str) -> Extras {
         recent,
         groups,
         last_effect,
+        written: v.get("written").and_then(perkey_from_json),
     }
 }
 
@@ -1652,6 +1668,66 @@ mod tests {
             ..read
         }));
         assert!(t.need_read && t.state.mode == MODE_PER_KEY);
+    }
+
+    fn paint(t: &mut LightingTab, led: usize, c: [u8; 3]) {
+        t.begin_edit();
+        t.put(led, c);
+        t.end_edit();
+    }
+
+    #[test]
+    fn writing_an_effect_leaves_the_painting_unwritten() {
+        let mut t = LightingTab::new(None, None);
+        paint(&mut t, 2, [1, 2, 3]);
+        t.state.mode = 6;
+        t.sent = Some((t.state, None));
+        t.on_done(Ok(()));
+        assert!(!t.unwritten(), "the effect is written");
+        t.state.mode = MODE_PER_KEY;
+        // Also after a restart.
+        let mut t = LightingTab::new(Some(t.to_json()), Some(t.perkey_json()));
+        t.baseline_state = t.state;
+        assert!(t.unwritten());
+        t.on_connect();
+        t.sent = Some((t.state, Some(t.perkey.clone())));
+        t.on_done(Ok(()));
+        assert!(!t.unwritten());
+        let mut t = LightingTab::new(Some(t.to_json()), Some(t.perkey_json()));
+        t.baseline_state = t.state;
+        assert!(!t.unwritten());
+    }
+
+    #[test]
+    fn a_failed_write_stays_unwritten() {
+        let mut t = LightingTab::new(None, None);
+        t.state.mode = 6;
+        t.sent = Some((t.state, None));
+        t.on_done(Err("x".into()));
+        assert!(t.unwritten() && t.sent.is_none());
+    }
+
+    #[test]
+    fn a_profile_keeps_or_gives_back_what_it_would_replace() {
+        let new = PerKeyMap::from([(3, [4, 5, 6])]);
+        let per_key = RgbState {
+            mode: MODE_PER_KEY,
+            ..DEFAULT_RGB_STATE
+        };
+        let mut t = LightingTab::new(None, None);
+        t.state = per_key;
+        paint(&mut t, 2, [1, 2, 3]);
+        assert!(t.replaced_by(&new));
+        // By itself it only notes what the keyboard has.
+        t.on_profile(per_key, &new, true);
+        assert_eq!(t.perkey.get(&2), Some(&[1, 2, 3]));
+        assert!(t.unwritten());
+        // By hand it replaces, and Undo has the old colours.
+        t.on_profile(per_key, &new, false);
+        assert_eq!(t.perkey, new);
+        assert!(!t.unwritten());
+        t.undo_step();
+        assert_eq!(t.perkey.get(&2), Some(&[1, 2, 3]));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Keymap tab. Port of `KeymapView.tsx` + `IsoRemap.tsx`: click a key to pick
-//! what it does, confirm the exact bytes, write one slot, read back, undo.
+//! what it does; it is written at once, read back, and can be undone.
 
 use crate::actions;
 use crate::keyboard::Keyboard;
@@ -73,12 +73,10 @@ enum Pending {
     Change {
         layer: Layer,
         slot: usize,
-        to: KeyBinding,
+        to: [u8; 4],
     },
     Undo {
         layer: Layer,
-        /// The key the undone change was on; None after a reset.
-        slot: Option<usize>,
         before: Box<Layer9>,
     },
     /// Put changed base-layer keys back to stock: (slot, now, new).
@@ -119,22 +117,34 @@ impl Pending {
             Self::Load { layer, .. } => *layer,
         }
     }
-    fn slot(&self) -> Option<usize> {
-        match self {
-            Self::Change { slot, .. } => Some(*slot),
-            Self::Undo { slot, .. } => *slot,
-            Self::Reset { .. } | Self::Swap { .. } | Self::Rebind { .. } | Self::Load { .. } => {
-                None
-            }
-        }
+    /// Asks before it writes. One key, a swap and an undo don't.
+    fn asks(&self) -> bool {
+        matches!(
+            self,
+            Self::Reset { .. } | Self::Rebind { .. } | Self::Load { .. }
+        )
     }
 }
 
 enum WriteStatus {
     Idle,
     Busy(&'static str),
-    Ok(String),
     Error(String),
+}
+
+/// The last change written, shown above the board until the next one.
+struct Done {
+    lines: Vec<Line>,
+    layer: Layer,
+    before: Box<Layer9>,
+    after: Box<Layer9>,
+    can_undo: bool,
+}
+
+/// What happened, and for one key its bytes before and after.
+struct Line {
+    text: String,
+    bytes: Option<([u8; 4], [u8; 4])>,
 }
 
 struct Picker {
@@ -153,7 +163,7 @@ pub struct KeymapTab {
     picker: Option<Picker>,
     pending: Option<Pending>,
     write: WriteStatus,
-    undo: Option<(Layer, Option<usize>, Box<Layer9>)>,
+    done: Option<Done>,
     /// Open the picker for this slot once the read finishes.
     open_after_read: Option<usize>,
     catalog: Option<(LegendSet, Vec<CatalogGroup>)>,
@@ -162,6 +172,8 @@ pub struct KeymapTab {
     config_note: Option<(bool, String)>,
     /// A file dialog for Load config, running on its own thread.
     file_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    /// A write failed: read the keyboard on the next frame.
+    read_after_error: bool,
     /// Send the pending Load's next layer without asking again.
     load_next: bool,
     /// The file being picked is an official profile, not one of our configs.
@@ -268,12 +280,13 @@ impl KeymapTab {
             picker: None,
             pending: None,
             write: WriteStatus::Idle,
-            undo: None,
+            done: None,
             open_after_read: None,
             catalog: None,
             macros: Vec::new(),
             config_note: None,
             file_rx: None,
+            read_after_error: false,
             load_next: false,
             official_next: false,
             open_dialog: None,
@@ -304,8 +317,11 @@ impl KeymapTab {
     pub fn on_read(&mut self, r: Result<(Box<Layer9>, Box<Layer9>), String>) {
         match r {
             Ok((b, f)) => {
-                self.undo = None;
-                self.read = ReadState::Ok(Read::new(b, f));
+                let read = Read::new(b, f);
+                // Undo puts a whole layer back, so only while nothing else
+                // has changed it.
+                self.done = self.done.take().filter(|d| *read.raw(d.layer) == *d.after);
+                self.read = ReadState::Ok(read);
                 if let Some(slot) = self.open_after_read.take() {
                     self.open_picker(slot);
                 }
@@ -319,19 +335,80 @@ impl KeymapTab {
 
     /// Runs even when the Keymap tab is not shown: the second layer of a load.
     pub fn pump(&mut self, send: &dyn Fn(Cmd)) {
-        if self.load_next {
-            self.load_next = false;
-            if let (Some(Pending::Load { layer, target, .. }), ReadState::Ok(r)) =
-                (&self.pending, &self.read)
-            {
-                self.write = WriteStatus::Busy("Starting");
-                send(Cmd::Write {
-                    source: Source::Keymap,
-                    layer: *layer,
-                    expect: Box::new(*r.raw(*layer)),
-                    change: Change::Restore(target.clone()),
-                });
+        if std::mem::take(&mut self.load_next) {
+            if let Some(p) = self.pending.take() {
+                self.send_write(p, send);
             }
+        }
+        if std::mem::take(&mut self.read_after_error) {
+            self.start_read(send);
+        }
+    }
+
+    /// Backs the keymap up and writes. The result comes to `on_written`.
+    fn start_write(&mut self, p: Pending, send: &dyn Fn(Cmd)) {
+        let ReadState::Ok(r) = &self.read else {
+            return;
+        };
+        self.pending = None;
+        self.config_note = None;
+        let problems = raw_layer_problems(r.raw(p.layer()));
+        if !problems.is_empty() {
+            self.write = WriteStatus::Error(format!(
+                "Changes are off: the layer read looks wrong ({}).",
+                problems.join("; ")
+            ));
+        } else if let Err(e) = crate::config_file::auto_backup(&r.raw_base, &r.raw_fn) {
+            self.write = WriteStatus::Error(format!("Not writing: couldn't back up first ({e})."));
+        } else {
+            self.send_write(p, send);
+        }
+    }
+
+    fn send_write(&mut self, p: Pending, send: &dyn Fn(Cmd)) {
+        let ReadState::Ok(r) = &self.read else {
+            return;
+        };
+        let layer = p.layer();
+        let change = match &p {
+            Pending::Change { slot, to, .. } => Change::Slot {
+                slot: *slot,
+                bytes: *to,
+            },
+            Pending::Undo { before, .. } => Change::Restore(before.clone()),
+            Pending::Load { target, .. } => Change::Restore(target.clone()),
+            Pending::Reset { patches }
+            | Pending::Swap { patches, .. }
+            | Pending::Rebind { patches, .. } => {
+                Change::Slots(patches.iter().map(|(s, _, new)| (*s, *new)).collect())
+            }
+        };
+        self.write = WriteStatus::Busy("Starting");
+        send(Cmd::Write {
+            source: Source::Keymap,
+            layer,
+            expect: Box::new(*r.raw(layer)),
+            change,
+        });
+        self.pending = Some(p);
+    }
+
+    /// Writes one key, unless it already is that.
+    fn change_key(&mut self, slot: usize, to: [u8; 4], send: &dyn Fn(Cmd)) {
+        let ReadState::Ok(r) = &self.read else {
+            return;
+        };
+        if self.busy() || read_slot_bytes(r.raw(self.layer), slot) == to {
+            return;
+        }
+        let layer = self.layer;
+        self.start_write(Pending::Change { layer, slot, to }, send);
+    }
+
+    /// An error goes when something else is done; the last change stays.
+    fn clear_error(&mut self) {
+        if matches!(self.write, WriteStatus::Error(_)) {
+            self.write = WriteStatus::Idle;
         }
     }
 
@@ -345,94 +422,115 @@ impl KeymapTab {
         layout: &LayoutDef,
         legends: LegendSet,
     ) {
-        let Some(p) = self.pending.clone() else {
+        let Some(p) = self.pending.take() else {
             return;
         };
-        match r {
-            Err(e) => self.write = WriteStatus::Error(e),
-            Ok(w) => {
-                let mismatch = changed_slots(&w.target, &w.after);
-                if let ReadState::Ok(read) = &mut self.read {
-                    read.set(w.layer, w.after);
-                }
-                self.undo = match &p {
-                    Pending::Change { layer, slot, .. } => Some((*layer, Some(*slot), w.before)),
-                    Pending::Reset { .. } => Some((Layer::Base, None, w.before)),
-                    Pending::Swap { layer, .. } | Pending::Rebind { layer, .. } => {
-                        Some((*layer, None, w.before))
-                    }
-                    Pending::Undo { .. } | Pending::Load { .. } => None,
-                };
-                if mismatch.is_empty() {
-                    if let Pending::Load {
-                        file,
-                        next: Some((target, changed)),
-                        skipped,
-                        official,
-                        ..
-                    } = &p
-                    {
-                        self.pending = Some(Pending::Load {
-                            file: file.clone(),
-                            layer: Layer::Fn,
-                            target: target.clone(),
-                            changed: *changed,
-                            next: None,
-                            skipped: skipped.clone(),
-                            official: *official,
-                        });
-                        self.load_next = true;
-                        return;
-                    }
-                }
-                let name = layout
-                    .keys
-                    .iter()
-                    .find(|k| Some(k.slot) == p.slot())
-                    .map(|k| printed_legend(k, legends).label)
-                    .unwrap_or_default();
-                self.write = if !mismatch.is_empty() {
-                    WriteStatus::Error(format!(
-                        "Slot {} read back differently. Showing what the keyboard has.",
-                        mismatch
-                            .iter()
-                            .map(|s| s.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ))
-                } else {
-                    WriteStatus::Ok(match &p {
-                        Pending::Change { layer, to, .. } => format!(
-                            "{} layer: {name} is now {}.",
-                            layer_name(*layer),
-                            binding_label(to, legends)
-                        ),
-                        Pending::Undo { layer, .. } => {
-                            format!("{} layer restored.", layer_name(*layer))
-                        }
-                        Pending::Swap { layer, patches } => format!(
-                            "{} layer: {} and {} swapped.",
-                            layer_name(*layer),
-                            self.key_name(layout, legends, patches[0].0),
-                            self.key_name(layout, legends, patches[1].0)
-                        ),
-                        Pending::Reset { patches } => format!(
-                            "Base layer reset: {} key{} back to stock.",
-                            patches.len(),
-                            if patches.len() == 1 { "" } else { "s" }
-                        ),
-                        Pending::Rebind { layer, patches } => format!(
-                            "{} layer: {} macro key{} updated.",
-                            layer_name(*layer),
-                            patches.len(),
-                            if patches.len() == 1 { "" } else { "s" }
-                        ),
-                        Pending::Load { file, .. } => format!("Loaded {file}."),
-                    })
-                };
-                self.pending = None;
+        let w = match r {
+            Err(e) => {
+                self.write = WriteStatus::Error(e);
+                // Show the keys as they are on the keyboard now.
+                self.read_after_error = true;
+                return;
+            }
+            Ok(w) => w,
+        };
+        let mismatch = changed_slots(&w.target, &w.after);
+        if let ReadState::Ok(read) = &mut self.read {
+            read.set(w.layer, w.after.clone());
+        }
+        let wrong: Vec<String> = mismatch
+            .iter()
+            .map(|s| self.key_name(layout, legends, *s))
+            .collect();
+        let load = matches!(p, Pending::Load { .. });
+        if wrong.is_empty() {
+            if let Pending::Load {
+                file,
+                next: Some((target, changed)),
+                skipped,
+                official,
+                ..
+            } = p
+            {
+                self.pending = Some(Pending::Load {
+                    file,
+                    layer: Layer::Fn,
+                    target,
+                    changed,
+                    next: None,
+                    skipped,
+                    official,
+                });
+                self.load_next = true;
+                return;
             }
         }
+        self.write = if wrong.is_empty() {
+            WriteStatus::Idle
+        } else {
+            WriteStatus::Error(format!(
+                "{} read back differently. Showing what the keyboard has.",
+                wrong.join(", ")
+            ))
+        };
+        let changed = changed_slots(&w.before, &w.after);
+        let say = |text: String| vec![Line { text, bytes: None }];
+        let lines = match &p {
+            Pending::Load { file, .. } if wrong.is_empty() => say(format!("Loaded {file}.")),
+            Pending::Rebind { layer, patches } => say(format!(
+                "{} layer: {} macro key{} updated.",
+                layer_name(*layer),
+                patches.len(),
+                if patches.len() == 1 { "" } else { "s" }
+            )),
+            _ if changed.len() <= 2 => {
+                self.key_lines(layout, legends, w.layer, &w.before, &w.after)
+            }
+            Pending::Undo { layer, .. } => say(format!("{} layer restored.", layer_name(*layer))),
+            Pending::Reset { .. } => say(format!(
+                "Base layer reset: {} keys back to stock.",
+                changed.len()
+            )),
+            _ => say(format!("{} keys changed.", changed.len())),
+        };
+        self.done = Some(Done {
+            lines,
+            layer: w.layer,
+            before: w.before,
+            after: w.after,
+            can_undo: !load && !changed.is_empty() && !matches!(p, Pending::Undo { .. }),
+        });
+    }
+
+    /// "Q is now W" with the bytes, for every key that differs.
+    fn key_lines(
+        &self,
+        layout: &LayoutDef,
+        legends: LegendSet,
+        layer: Layer,
+        before: &Layer9,
+        after: &Layer9,
+    ) -> Vec<Line> {
+        changed_slots(before, after)
+            .into_iter()
+            .map(|slot| {
+                let (old, new) = (read_slot_bytes(before, slot), read_slot_bytes(after, slot));
+                let name = self.key_name(layout, legends, slot);
+                let b = nd75_protocol::keymap::decode_binding(new);
+                let now = match (is_unbound(&b), layer) {
+                    (false, _) => binding_label(&b, legends),
+                    (true, Layer::Base) => name.clone(),
+                    (true, Layer::Fn) => {
+                        fn_default(slot).map_or_else(|| "Default".into(), |d| d.name.to_string())
+                    }
+                };
+                let fn_ = if layer == Layer::Fn { "Fn+" } else { "" };
+                Line {
+                    text: format!("{fn_}{name} is now {now}"),
+                    bytes: Some((old, new)),
+                }
+            })
+            .collect()
     }
 
     fn key_name(&self, layout: &LayoutDef, legends: LegendSet, slot: usize) -> String {
@@ -444,8 +542,8 @@ impl KeymapTab {
             .unwrap_or_else(|| format!("slot {slot}"))
     }
 
-    /// A key was dragged onto another: ask before swapping them.
-    fn start_swap(&mut self, layout: &LayoutDef, a: usize, b: usize) {
+    /// A key was dragged onto another: they trade places.
+    fn start_swap(&mut self, layout: &LayoutDef, a: usize, b: usize, send: &dyn Fn(Cmd)) {
         if self.busy() || self.pending.is_some() {
             return;
         }
@@ -455,21 +553,14 @@ impl KeymapTab {
         self.selected = None;
         self.picker = None;
         self.config_note = None;
-        if !raw_layer_problems(r.raw(self.layer)).is_empty() {
-            self.write = WriteStatus::Error("Swapping is off: the layer read looks wrong.".into());
-            return;
-        }
+        self.write = WriteStatus::Idle;
         match swap_patches(layout, self.layer, r.raw(self.layer), a, b) {
             Some(patches) => {
-                self.write = WriteStatus::Idle;
-                self.pending = Some(Pending::Swap {
-                    layer: self.layer,
-                    patches,
-                });
+                let layer = self.layer;
+                self.start_write(Pending::Swap { layer, patches }, send);
             }
             None => {
-                self.write = WriteStatus::Ok("Those two keys already do the same thing.".into());
-                self.undo = None;
+                self.config_note = Some((true, "Those two keys already do the same thing.".into()));
             }
         }
     }
@@ -496,7 +587,7 @@ impl KeymapTab {
         }
         self.selected = Some(slot);
         self.pending = None;
-        self.write = WriteStatus::Idle;
+        self.clear_error();
         self.config_note = None;
         if self.layer == Layer::Fn && is_fn_locked(slot) {
             return;
@@ -586,22 +677,10 @@ impl KeymapTab {
             .count()
     }
 
-    /// Put one base-layer key back to stock (same confirm and write as Reset).
-    fn start_reset_key(&mut self, k: &nd75_data::layout::PhysicalKey) {
-        let ReadState::Ok(r) = &self.read else {
-            return;
-        };
-        let old = read_slot_bytes(&r.raw_base, k.slot);
-        let new = default_bytes(&k.default_base);
-        if old == new || old == [0; 4] {
-            return;
-        }
-        self.config_note = None;
+    /// Put one base-layer key back to stock.
+    fn start_reset_key(&mut self, k: &nd75_data::layout::PhysicalKey, send: &dyn Fn(Cmd)) {
         self.picker = None;
-        self.write = WriteStatus::Idle;
-        self.pending = Some(Pending::Reset {
-            patches: vec![(k.slot, old, new)],
-        });
+        self.change_key(k.slot, default_bytes(&k.default_base), send);
     }
 
     fn start_reset(&mut self, layout: &LayoutDef) {
@@ -610,12 +689,11 @@ impl KeymapTab {
         };
         let patches = reset_patches(layout, &r.raw_base);
         self.config_note = None;
+        self.clear_error();
         if patches.is_empty() {
-            self.write = WriteStatus::Ok("Nothing to reset.".into());
-            self.undo = None;
+            self.config_note = Some((true, "Nothing to reset.".into()));
         } else {
             self.picker = None;
-            self.write = WriteStatus::Idle;
             self.pending = Some(Pending::Reset { patches });
         }
     }
@@ -725,7 +803,7 @@ impl KeymapTab {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.write = WriteStatus::Idle;
+        self.clear_error();
         self.config_note = None;
         if !matches!(self.read, ReadState::Ok(_)) {
             return;
@@ -921,7 +999,7 @@ impl KeymapTab {
                 );
                 if theme::secondary(ui, "Update keys", true).clicked() {
                     self.picker = None;
-                    self.write = WriteStatus::Idle;
+                    self.clear_error();
                     self.pending = Some(Pending::Rebind {
                         layer: self.layer,
                         patches: stale,
@@ -929,32 +1007,7 @@ impl KeymapTab {
                 }
             });
         }
-        if self.pending.is_none() {
-            let mut undo_clicked = false;
-            match &self.write {
-                WriteStatus::Ok(m) | WriteStatus::Error(m) => {
-                    let good = matches!(self.write, WriteStatus::Ok(_));
-                    ui.horizontal_wrapped(|ui| {
-                        theme::note(ui, good, m);
-                        if self.undo.is_some() && theme::secondary(ui, "Undo", true).clicked() {
-                            undo_clicked = true;
-                        }
-                    });
-                }
-                _ => {}
-            }
-            if undo_clicked {
-                if let Some((layer, slot, before)) = self.undo.clone() {
-                    self.write = WriteStatus::Idle;
-                    self.config_note = None;
-                    self.pending = Some(Pending::Undo {
-                        layer,
-                        slot,
-                        before,
-                    });
-                }
-            }
-        }
+        self.done_ui(ui, send);
 
         ui.add_space(4.0);
 
@@ -1017,7 +1070,7 @@ impl KeymapTab {
             self.open_key(slot, send);
         }
         if let Some((a, b)) = swapped {
-            self.start_swap(layout, a, b);
+            self.start_swap(layout, a, b, send);
         }
 
         if let (Some(slot), None, None) = (self.selected, &self.pending, &self.picker) {
@@ -1025,13 +1078,51 @@ impl KeymapTab {
                 if let Some(k) = layout.keys.iter().find(|k| k.slot == slot) {
                     let k = k.clone();
                     ui.add_space(8.0);
-                    self.details(ui, &k, legends);
+                    self.details(ui, &k, legends, send);
                 }
             }
         }
 
-        self.picker_ui(ui.ctx(), layout, legends);
+        self.picker_ui(ui.ctx(), layout, legends, send);
         self.confirm_ui(ui.ctx(), layout, legends, send);
+    }
+
+    /// The last change with its Undo, an error, or the write in progress.
+    fn done_ui(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
+        // One line fits in the room above the board, which then stays put.
+        const FIT: f32 = -6.0;
+        match &self.write {
+            WriteStatus::Error(e) => theme::note(ui, false, e),
+            WriteStatus::Busy(step) if !self.pending.as_ref().is_some_and(Pending::asks) => {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(theme::CTL_H);
+                    ui.label(RichText::new(*step).color(MUTED));
+                });
+                ui.add_space(FIT);
+                return;
+            }
+            _ => {}
+        }
+        let Some(d) = &self.done else { return };
+        let idle = !self.busy();
+        let undo = ui.horizontal_wrapped(|ui| {
+            ui.set_min_height(theme::CTL_H);
+            for l in &d.lines {
+                ui.label(RichText::new(&l.text).color(TEXT_2));
+                if let Some((old, new)) = l.bytes {
+                    let t = format!("{} → {}", hex(old), hex(new));
+                    ui.label(RichText::new(t).monospace().size(12.5).color(MUTED));
+                }
+                ui.add_space(8.0);
+            }
+            d.can_undo && theme::secondary(ui, "Undo", idle).clicked()
+        });
+        ui.add_space(FIT);
+        if undo.inner {
+            let (layer, before) = (d.layer, d.before.clone());
+            self.picker = None;
+            self.start_write(Pending::Undo { layer, before }, send);
+        }
     }
 
     /// Follow the OS key events: which board keys are held, and which have
@@ -1140,7 +1231,7 @@ impl KeymapTab {
         }
     }
 
-    fn details(&mut self, ui: &mut Ui, k: &PhysicalKey, legends: LegendSet) {
+    fn details(&mut self, ui: &mut Ui, k: &PhysicalKey, legends: LegendSet, send: &dyn Fn(Cmd)) {
         let printed = printed_legend(k, legends);
         let read = match &self.read {
             ReadState::Ok(r) => Some(r),
@@ -1253,7 +1344,7 @@ impl KeymapTab {
             self.run = Some(RunEdit::new(k.slot, existing.as_ref()));
         }
         match run_do {
-            Do::Save => self.save_run(k.slot),
+            Do::Save => self.save_run(k.slot, send),
             Do::Export => self.export_run(),
             Do::Close => self.run = None,
             Do::Nothing => {}
@@ -1268,7 +1359,8 @@ impl KeymapTab {
         }
         if reset_key {
             self.run = None;
-            self.start_reset_key(k);
+            self.selected = None;
+            self.start_reset_key(k, send);
         }
     }
 
@@ -1303,7 +1395,7 @@ impl KeymapTab {
         }
     }
 
-    fn save_run(&mut self, slot: usize) {
+    fn save_run(&mut self, slot: usize, send: &dyn Fn(Cmd)) {
         let Some(edit) = self.run.as_ref() else {
             return;
         };
@@ -1322,15 +1414,9 @@ impl KeymapTab {
                 match actions::save(&list) {
                     Err(e) => (false, format!("Not saved: {e}")),
                     Ok(()) => {
-                        let now = self.binding_at(slot);
                         let to = KeyBinding::key(code);
-                        if now != Some(to) {
-                            self.pending = Some(Pending::Change {
-                                layer: self.layer,
-                                slot,
-                                to,
-                            });
-                            self.write = WriteStatus::Idle;
+                        if self.binding_at(slot) != Some(to) {
+                            self.change_key(slot, encode_binding(&to), send);
                             self.run = None;
                             self.selected = None;
                             return;
@@ -1360,7 +1446,13 @@ impl KeymapTab {
         }
     }
 
-    fn picker_ui(&mut self, ctx: &egui::Context, layout: &LayoutDef, legends: LegendSet) {
+    fn picker_ui(
+        &mut self,
+        ctx: &egui::Context,
+        layout: &LayoutDef,
+        legends: LegendSet,
+        send: &dyn Fn(Cmd),
+    ) {
         let Some(pk) = self.picker.as_mut() else {
             return;
         };
@@ -1603,12 +1695,7 @@ impl KeymapTab {
             close = true;
         }
         if let Some(to) = picked {
-            self.pending = Some(Pending::Change {
-                layer: self.layer,
-                slot: k.slot,
-                to,
-            });
-            self.write = WriteStatus::Idle;
+            self.change_key(k.slot, encode_binding(&to), send);
             close = true;
         }
         if close {
@@ -1616,7 +1703,7 @@ impl KeymapTab {
             self.selected = None;
         } else if reset_key {
             let k = k.clone();
-            self.start_reset_key(&k);
+            self.start_reset_key(&k, send);
             self.selected = None;
         } else if open_run {
             // The editor sits under the board, with the key's details.
@@ -1634,23 +1721,14 @@ impl KeymapTab {
         legends: LegendSet,
         send: &dyn Fn(Cmd),
     ) {
-        let Some(p) = self.pending.clone() else {
+        let Some(p) = self.pending.clone().filter(Pending::asks) else {
             return;
         };
         let ReadState::Ok(read) = &self.read else {
             self.pending = None;
             return;
         };
-        let key = p
-            .slot()
-            .and_then(|s| layout.keys.iter().find(|k| k.slot == s));
-        if p.slot().is_some() && key.is_none() {
-            self.pending = None;
-            return;
-        }
         let busy = matches!(self.write, WriteStatus::Busy(_));
-        let from = key.map(|k| read_slot_bytes(read.raw(p.layer()), k.slot));
-        let expect = Box::new(*read.raw(p.layer()));
         // What a Load changes on the layer being written: key, now, new.
         let load_rows: Vec<(String, String, String)> = match &p {
             Pending::Load { layer, target, .. } => {
@@ -1680,14 +1758,10 @@ impl KeymapTab {
         let mut cancel = false;
         let mut save = false;
         let title = match &p {
-            Pending::Change { .. } => "Change this key?",
-            Pending::Undo { .. } => "Undo the last change?",
-            Pending::Reset { patches } if patches.len() == 1 => "Reset this key?",
             Pending::Reset { .. } => "Reset the base layer?",
-            Pending::Swap { .. } => "Swap these keys?",
             Pending::Rebind { .. } => "Update the macro keys?",
             Pending::Load { official: true, .. } => "Import this profile?",
-            Pending::Load { .. } => "Load this config?",
+            _ => "Load this config?",
         };
         theme::dialog(ctx, "confirm-change", title, 460.0, |ui| {
             let layer = layer_name(p.layer());
@@ -1740,9 +1814,7 @@ impl KeymapTab {
                     ui.add_space(4.0);
                     ui.label("This can't be undone. Save the current config first.");
                 }
-                Pending::Reset { patches }
-                | Pending::Swap { patches, .. }
-                | Pending::Rebind { patches, .. } => {
+                Pending::Reset { patches } | Pending::Rebind { patches, .. } => {
                     ui.label(RichText::new(format!("{layer} layer")).color(TEXT_2));
                     let rows: Vec<Vec<String>> = patches
                         .iter()
@@ -1754,62 +1826,13 @@ impl KeymapTab {
                         .max_height(240.0)
                         .show(ui, |ui| theme::table(ui, &BYTES, &rows));
                 }
-                Pending::Change { .. } | Pending::Undo { .. } => {
-                    if let Some(k) = key {
-                        ui.label(
-                            RichText::new(format!(
-                                "{}, {layer} layer, slot {}",
-                                printed_legend(k, legends).label,
-                                k.slot
-                            ))
-                            .color(TEXT_2),
-                        );
-                    }
-                    let mut rows = Vec::new();
-                    if let Some(from) = from {
-                        let b = nd75_protocol::keymap::decode_binding(from);
-                        let sends = if is_unbound(&b) {
-                            "Default".into()
-                        } else {
-                            binding_label(&b, legends)
-                        };
-                        rows.push(vec!["Now".to_owned(), sends, hex(from)]);
-                    }
-                    match &p {
-                        Pending::Change { to, .. } => rows.push(vec![
-                            "New".to_owned(),
-                            binding_label(to, legends),
-                            hex(encode_binding(to)),
-                        ]),
-                        _ => {
-                            ui.label(format!(
-                                "The {layer} layer goes back to how it was before your last change."
-                            ));
-                            rows.clear();
-                        }
-                    }
-                    if !rows.is_empty() {
-                        theme::table(
-                            ui,
-                            &[
-                                ("", 0.5, false),
-                                ("Sends", 1.6, false),
-                                ("Bytes", 1.0, true),
-                            ],
-                            &rows,
-                        );
-                    }
-                }
-            }
-            match &self.write {
-                WriteStatus::Busy(step) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new(*step).color(MUTED));
-                    });
-                }
-                WriteStatus::Error(e) => theme::note(ui, false, e),
                 _ => {}
+            }
+            if let WriteStatus::Busy(step) = &self.write {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(*step).color(MUTED));
+                });
             }
             if let Some((ok, t)) = &self.config_note {
                 theme::note(ui, *ok, t);
@@ -1831,37 +1854,9 @@ impl KeymapTab {
         }
         if cancel {
             self.pending = None;
-            self.write = WriteStatus::Idle;
         }
         if confirm {
-            if let ReadState::Ok(r) = &self.read {
-                if let Err(e) = crate::config_file::auto_backup(&r.raw_base, &r.raw_fn) {
-                    self.write =
-                        WriteStatus::Error(format!("Not writing: couldn't back up first ({e})."));
-                    return;
-                }
-            }
-            self.write = WriteStatus::Busy("Starting");
-            let layer = p.layer();
-            let change = match p {
-                Pending::Change { slot, to, .. } => Change::Slot {
-                    slot,
-                    bytes: encode_binding(&to),
-                },
-                Pending::Undo { before, .. } => Change::Restore(before),
-                Pending::Load { target, .. } => Change::Restore(target),
-                Pending::Reset { patches }
-                | Pending::Swap { patches, .. }
-                | Pending::Rebind { patches, .. } => {
-                    Change::Slots(patches.into_iter().map(|(s, _, new)| (s, new)).collect())
-                }
-            };
-            send(Cmd::Write {
-                source: Source::Keymap,
-                layer,
-                expect,
-                change,
-            });
+            self.start_write(p, send);
         }
     }
 }
@@ -2004,6 +1999,104 @@ mod tests {
 
     fn slot_of(l: &LayoutDef, label: &str) -> usize {
         l.keys.iter().find(|k| k.label == label).unwrap().slot
+    }
+
+    /// The tab with a default keymap read, and the commands it sent.
+    fn read_tab() -> KeymapTab {
+        let mut t = KeymapTab::new();
+        let l = Box::new(default_base_layer());
+        t.on_read(Ok((l.clone(), l)));
+        t
+    }
+
+    /// Writes `p` and answers with what the keyboard then holds.
+    fn write(t: &mut KeymapTab, l: &LayoutDef, p: Pending, spoil: bool) {
+        t.send_write(p, &|_| {});
+        assert!(t.writing());
+        let (Some(p), ReadState::Ok(r)) = (&t.pending, &t.read) else {
+            panic!("nothing in flight")
+        };
+        let before = *r.raw(p.layer());
+        let target = match p {
+            Pending::Change { slot, to, .. } => patch_slot(&before, *slot, *to),
+            Pending::Swap { patches, .. } => apply(&before, patches),
+            Pending::Undo { before, .. } => **before,
+            _ => panic!("not used here"),
+        };
+        let after = if spoil { before } else { target };
+        let w = Written {
+            layer: p.layer(),
+            before: Box::new(before),
+            target: Box::new(target),
+            after: Box::new(after),
+        };
+        t.on_written(Ok(w), l, LegendSet::Us);
+    }
+
+    fn texts(t: &KeymapTab) -> Vec<&str> {
+        let d = t.done.as_ref().unwrap();
+        d.lines.iter().map(|l| l.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_change_can_be_undone_until_the_next_one() {
+        let l = layout(Variant::Iso);
+        let (q, a) = (slot_of(&l, "Q"), slot_of(&l, "A"));
+        let mut t = read_tab();
+        let (layer, to) = (Layer::Base, [2, 0, 0x1a, 0]);
+        write(&mut t, &l, Pending::Change { layer, slot: q, to }, false);
+        assert_eq!(texts(&t), ["Q is now W"]);
+        let d = t.done.as_ref().unwrap();
+        assert_eq!(d.lines[0].bytes, Some(([2, 0, 0x14, 0], to)));
+        // Clicking keys doesn't take it away, and neither does a read that
+        // finds the same keymap.
+        t.open_key(a, &|_| {});
+        assert!(t.done.as_ref().unwrap().can_undo);
+        let ReadState::Ok(r) = &t.read else { panic!() };
+        let now = (r.raw_base.clone(), r.raw_fn.clone());
+        t.on_read(Ok(now.clone()));
+        assert!(t.done.is_some());
+        let before = t.done.as_ref().unwrap().before.clone();
+        write(&mut t, &l, Pending::Undo { layer, before }, false);
+        assert_eq!(texts(&t), ["Q is now Q"]);
+        assert!(!t.done.as_ref().unwrap().can_undo);
+        // Something else changed the layer: undoing would take that back too.
+        t.on_read(Ok(now));
+        assert!(t.done.is_none());
+    }
+
+    #[test]
+    fn a_swap_names_both_keys() {
+        let l = layout(Variant::Iso);
+        let (a, b) = (slot_of(&l, "A"), slot_of(&l, "B"));
+        let mut t = read_tab();
+        let layer = Layer::Base;
+        let patches = swap_patches(&l, layer, &default_base_layer(), a, b).unwrap();
+        write(&mut t, &l, Pending::Swap { layer, patches }, false);
+        assert_eq!(texts(&t), ["A is now B", "B is now A"]);
+    }
+
+    #[test]
+    fn a_failed_write_says_so_and_reads_the_keyboard() {
+        let l = layout(Variant::Iso);
+        let q = slot_of(&l, "Q");
+        let mut t = read_tab();
+        let change = Pending::Change {
+            layer: Layer::Base,
+            slot: q,
+            to: [2, 0, 0x1a, 0],
+        };
+        t.send_write(change.clone(), &|_| {});
+        t.on_written(Err("USB error".into()), &l, LegendSet::Us);
+        assert!(matches!(&t.write, WriteStatus::Error(e) if e == "USB error"));
+        let reads = std::cell::Cell::new(0);
+        t.pump(&|c| reads.set(reads.get() + usize::from(matches!(c, Cmd::ReadBoth))));
+        assert_eq!(reads.get(), 1);
+        // Written, but not what was read back.
+        let mut t = read_tab();
+        write(&mut t, &l, change, true);
+        assert!(matches!(&t.write, WriteStatus::Error(e) if e.starts_with("Q read back")));
+        assert!(!t.done.as_ref().unwrap().can_undo);
     }
 
     #[test]

@@ -233,6 +233,10 @@ pub struct MacrosTab {
     /// Message about space, import and export.
     io_note: Option<(bool, String)>,
     import_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    /// The list and the selected macro before each change, newest last.
+    undo: Vec<(Vec<Macro>, usize)>,
+    /// The list as it was when the last change was finished.
+    settled: (Vec<Macro>, usize),
     reset: reset::ResetBox,
 }
 
@@ -240,6 +244,8 @@ impl MacrosTab {
     pub fn new(saved: Option<String>) -> Self {
         let list = saved.as_deref().map(from_json).unwrap_or_default();
         Self {
+            undo: Vec::new(),
+            settled: (list.clone(), 0),
             list,
             selected: 0,
             recording: None,
@@ -269,7 +275,7 @@ impl MacrosTab {
     }
 
     /// Result of a profile write (the reset button sends one).
-    pub fn on_applied(&mut self, r: &Result<String, String>) {
+    pub fn on_applied(&mut self, r: Result<(), String>) {
         self.reset.on_applied(r);
     }
 
@@ -277,13 +283,71 @@ impl MacrosTab {
         list_to_json(&self.list).to_string()
     }
 
-    /// A profile was applied: the keyboard now holds these macros.
-    pub fn on_profile(&mut self, list: Vec<Macro>) {
-        self.written = Some(list.iter().map(|m| m.steps.clone()).collect());
-        self.list = list;
-        self.selected = self.selected.min(self.list.len().saturating_sub(1));
+    /// A profile was applied: the keyboard now holds these macros. After an
+    /// automatic one, `before` is what it held until then: a list here that
+    /// has unwritten changes stays.
+    pub fn on_profile(&mut self, list: Vec<Macro>, before: Option<&[Vec<MacroStep>]>) {
+        self.settle();
+        let steps = steps_of(&list);
+        let known = self.written.as_deref().or(before);
+        let keep = before.is_some()
+            && (self.recording.is_some()
+                || steps_of(&self.list) != steps && known != Some(&steps_of(&self.list)[..]));
+        self.written = Some(steps);
         self.pending = None;
         self.status = None;
+        if !keep {
+            self.recording = None;
+            self.list = list;
+            self.selected = self.selected.min(self.list.len().saturating_sub(1));
+            self.settle();
+        }
+    }
+
+    /// The keyboard is behind the list here, or a recording is on.
+    pub fn unwritten(&self) -> bool {
+        self.recording.is_some() || self.behind()
+    }
+
+    fn behind(&self) -> bool {
+        self.written
+            .as_ref()
+            .is_some_and(|w| *w != steps_of(&self.list))
+    }
+
+    /// These macros would replace some that may not be on the keyboard.
+    pub fn replaced_by(&self, list: &[Macro]) -> bool {
+        let here = steps_of(&self.list);
+        !here.is_empty()
+            && here != steps_of(list)
+            && self.written.as_ref().is_none_or(|w| *w != here)
+    }
+
+    pub fn stop_recording(&mut self) {
+        self.recording = None;
+    }
+
+    /// The change since the last call becomes one undo step.
+    fn settle(&mut self) {
+        if self.list != self.settled.0 {
+            let now = (self.list.clone(), self.selected);
+            self.undo.push(std::mem::replace(&mut self.settled, now));
+            if self.undo.len() > 60 {
+                self.undo.remove(0);
+            }
+        }
+        self.settled.1 = self.selected;
+    }
+
+    fn undo_step(&mut self) {
+        self.settle();
+        if let Some(prev) = self.undo.pop() {
+            self.settled = prev;
+            (self.list, self.selected) = self.settled.clone();
+            self.step_sel = None;
+            self.io_note = None;
+            self.name_note = None;
+        }
     }
 
     /// (name, mode, count) for the Keymap picker.
@@ -333,6 +397,7 @@ impl MacrosTab {
     /// Replace the list. Names, run modes and counts stay when the number of
     /// macros is the same (the keyboard stores none of them).
     fn load(&mut self, steps: Vec<Vec<MacroStep>>) {
+        self.settle();
         let list = merge_read(&self.list, steps);
         self.written = Some(list.iter().map(|m| m.steps.clone()).collect());
         self.read_note = Some(Ok(()));
@@ -344,10 +409,11 @@ impl MacrosTab {
 
     /// Reading and writing the whole set.
     pub fn toolbar(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
-        let behind = self
-            .written
-            .as_ref()
-            .is_some_and(|w| *w != steps_of(&self.list));
+        let undo = !self.undo.is_empty() || self.list != self.settled.0;
+        if theme::secondary(ui, "Undo", undo && self.recording.is_none()).clicked() {
+            self.undo_step();
+        }
+        let behind = self.behind();
         let state = if self.reading {
             Some("Reading".to_owned())
         } else if self.sending {
@@ -431,6 +497,14 @@ impl MacrosTab {
 
         self.confirm_ui(ui.ctx(), send);
         self.replace_ui(ui.ctx());
+
+        // A drag, a name being typed and a recording are one change each.
+        let busy = self.recording.is_some()
+            || ui.input(|i| i.pointer.any_down())
+            || ui.memory(|m| m.focused().is_some());
+        if !busy {
+            self.settle();
+        }
     }
 
     /// Insert above or below the selected step: the text from "Type text"
@@ -1583,6 +1657,56 @@ mod tests {
         let blank =
             r#"{"format":"nd75-macros/1","macros":[{"name":" ","mode":0,"count":1,"steps":[]}]}"#;
         assert_eq!(import_json(blank).unwrap()[0].name, "Macro 1");
+    }
+
+    #[test]
+    fn every_change_can_be_undone() {
+        let mut t = MacrosTab::new(None);
+        t.list = vec![macro_of(2), macro_of(4)];
+        t.selected = 1;
+        t.settle();
+        // Delete.
+        t.list.remove(1);
+        t.selected = 0;
+        t.settle();
+        // Clear, then a recording on top.
+        t.list[0].steps.clear();
+        t.settle();
+        t.list[0].steps.push(step(9, true));
+        t.undo_step();
+        assert!(t.list[0].steps.is_empty());
+        t.undo_step();
+        assert_eq!(t.list, [macro_of(2)]);
+        t.undo_step();
+        assert_eq!(t.list, [macro_of(2), macro_of(4)]);
+        assert_eq!(t.selected, 1);
+        t.undo_step();
+        assert!(t.list.is_empty() && t.undo.is_empty());
+        t.undo_step();
+        assert!(t.list.is_empty());
+    }
+
+    #[test]
+    fn an_automatic_profile_leaves_unwritten_macros_alone() {
+        let new = vec![macro_of(6)];
+        let on_board = [macro_of(2).steps];
+        // Never read, but the same as on the keyboard: replaced.
+        let mut t = MacrosTab::new(None);
+        t.list = vec![macro_of(2)];
+        t.on_profile(new.clone(), Some(&on_board));
+        assert_eq!(t.list, new);
+        assert!(!t.unwritten());
+        // Not what the keyboard had: kept.
+        let mut t = MacrosTab::new(None);
+        t.list = vec![macro_of(4)];
+        t.on_profile(new.clone(), Some(&on_board));
+        assert_eq!(t.list, [macro_of(4)]);
+        assert!(t.unwritten() && t.replaced_by(&new[..0]));
+        // By hand it replaces, and Undo has the old ones.
+        t.on_profile(new.clone(), None);
+        assert_eq!(t.list, new);
+        t.undo_step();
+        assert_eq!(t.list, [macro_of(4)]);
     }
 
     #[test]

@@ -42,10 +42,10 @@ pub struct ResetBox {
 
 impl ResetBox {
     /// The result of any profile apply; only ours is shown here.
-    pub fn on_applied(&mut self, r: &Result<String, String>) {
+    pub fn on_applied(&mut self, r: Result<(), String>) {
         if self.busy {
             self.busy = false;
-            self.status = Some(r.clone().map(|_| ()));
+            self.status = Some(r);
         }
     }
 
@@ -89,7 +89,10 @@ impl ResetBox {
         if go {
             self.confirm = false;
             self.busy = true;
-            send(Cmd::ApplyProfile(Box::new(factory_profile())));
+            send(Cmd::ApplyProfile {
+                profile: Box::new(factory_profile()),
+                auto: false,
+            });
         }
     }
 }
@@ -145,7 +148,7 @@ mod tests {
             Ok(std::path::PathBuf::new())
         };
         let msg = apply_profile(&mut d, &factory_profile(), &backup).unwrap();
-        assert_eq!(msg, "Applied Reset.");
+        assert_eq!(msg.text, "Applied Reset.");
         assert_eq!(backups.get(), 1, "keymap backed up before writing");
         let mut got = capture_profile(&mut d).unwrap();
         got.name = NAME.into();
@@ -158,10 +161,10 @@ mod tests {
     #[test]
     fn only_our_apply_is_reported() {
         let mut r = ResetBox::default();
-        r.on_applied(&Ok("x".into()));
+        r.on_applied(Ok(()));
         assert!(r.status.is_none());
         r.busy = true;
-        r.on_applied(&Err("Reset: keymap failed. x".into()));
+        r.on_applied(Err("Reset: keymap failed. x".into()));
         assert!(!r.busy && matches!(r.status, Some(Err(_))));
     }
 }

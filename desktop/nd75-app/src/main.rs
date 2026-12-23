@@ -18,9 +18,11 @@ mod effect_icon;
 mod emulator;
 mod fw_preview;
 mod global_keys;
+mod instance;
 mod key_tester;
 mod keyboard;
 mod keymap;
+mod leave;
 mod light_preview;
 mod lighting;
 mod lighting_tools;
@@ -123,8 +125,13 @@ struct App {
     install_rx: Option<Receiver<Result<(), String>>>,
     tray: Option<tray::Tray>,
     close: settings::CloseAction,
-    /// Quit from the tray menu: let the close request through.
+    instance: instance::Instance,
+    /// On the way out: writes are being finished.
     quitting: bool,
+    /// Everything is written and saved; the window may close.
+    left: bool,
+    /// The window had the focus on the last frame.
+    focused: bool,
     seen: receiver::Seen,
     seen_at: Option<std::time::Instant>,
 }
@@ -153,11 +160,13 @@ const K_SCREEN: &str = "screen";
 const K_AUDIO_SOURCE: &str = "audio-source";
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, tray: Option<tray::Tray>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        tray: Option<tray::Tray>,
+        instance: instance::Instance,
+    ) -> Self {
         theme::install(&cc.egui_ctx);
-        if let Some(t) = &tray {
-            t.set_ctx(&cc.egui_ctx);
-        }
+        instance.set_ctx(&cc.egui_ctx);
         let get = |k: &str| cc.storage.and_then(|s| s.get_string(k));
         let variant = match get(K_VARIANT).as_deref() {
             Some("ansi") => Variant::Ansi,
@@ -175,7 +184,7 @@ impl App {
             _ => Tab::Keymap,
         };
         audio_source::set_chosen(get(K_AUDIO_SOURCE));
-        let want_fake = std::env::var_os("ND75_FAKE").is_some_and(|v| v != "0");
+        let want_fake = want_fake();
         // The background helper holds the keyboard while the window is
         // closed; stop it and carry on with what it was showing.
         let mut screen = screen::ScreenTab::new();
@@ -194,6 +203,9 @@ impl App {
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.send(Cmd::Connect { fake: want_fake });
         autoswitch::spawn(worker.handle());
+        if let Some(t) = &tray {
+            t.set_app(&cc.egui_ctx, worker.handle());
+        }
         Self {
             worker,
             conn: Conn::Connecting,
@@ -230,7 +242,10 @@ impl App {
             install_rx: None,
             tray,
             close: settings::CloseAction::from_key(&get(K_CLOSE).unwrap_or_default()),
+            instance,
             quitting: false,
+            left: false,
+            focused: true,
             seen: receiver::Seen::default(),
             seen_at: None,
         }
@@ -249,6 +264,7 @@ impl App {
                         fake,
                         radio,
                     };
+                    self.macros.stop_recording();
                     self.battery = None;
                     self.keymap = keymap::KeymapTab::new();
                     self.screen.forget_kept();
@@ -279,6 +295,7 @@ impl App {
                     );
                     self.screen.forget_kept();
                     self.lighting.live.stop();
+                    self.macros.stop_recording();
                 }
                 Event::Disconnected => {
                     self.battery = None;
@@ -287,6 +304,7 @@ impl App {
                     self.conn = Conn::Disconnected;
                     self.screen.forget_kept();
                     self.lighting.live.stop();
+                    self.macros.stop_recording();
                 }
                 Event::Read(r) => self.keymap.on_read(r),
                 Event::Step(worker::Source::Keymap, s) => self.keymap.on_step(s),
@@ -300,18 +318,28 @@ impl App {
                 } => self.screen.on_done(result),
                 Event::MacrosRead(r) => self.macros.on_read(r),
                 Event::Captured(r) => self.profiles.on_captured(r, &self.macros.list),
-                Event::Applied(r, p) => {
-                    if r.is_ok() {
+                Event::Applied {
+                    result,
+                    profile: p,
+                    auto,
+                } => {
+                    if let Ok(a) = &result {
                         self.settings.on_debounce(false, Ok(p.debounce));
                         self.settings.on_sleep(false, Ok(p.sleep));
                         self.settings.on_flags(false, Ok(p.flags));
-                        self.lighting.on_profile(p.rgb, &p.perkey);
-                        self.macros.on_profile(p.macros);
+                        // The automatic switching never takes away work
+                        // that was started while it was writing.
+                        self.lighting.on_profile(p.rgb, &p.perkey, auto);
+                        let before = auto.then_some(a.macros_before.as_slice());
+                        self.macros.on_profile(p.macros, before);
                         let worker = &self.worker;
                         self.keymap.start_read(&|c| worker.send(c));
                     }
-                    self.macros.on_applied(&r);
-                    self.profiles.on_applied(r);
+                    if !auto {
+                        let r = result.as_ref().map(|_| ()).map_err(Clone::clone);
+                        self.macros.on_applied(r);
+                    }
+                    self.profiles.on_applied(result.map(|a| a.text));
                 }
                 Event::Done {
                     what: "macros",
@@ -320,10 +348,7 @@ impl App {
                 Event::Done {
                     what: "lighting",
                     result,
-                } => {
-                    self.lighting.sending = false;
-                    self.lighting.status = Some(result);
-                }
+                } => self.lighting.on_done(result),
                 Event::Done {
                     what: "live",
                     result,
@@ -475,7 +500,11 @@ impl App {
                         self.music = None;
                         self.worker.send(Cmd::Disconnect);
                     }
-                    if self.keymap.writing() || self.lighting.sending || self.macros.sending {
+                    if self.quitting
+                        || self.keymap.writing()
+                        || self.lighting.sending
+                        || self.macros.sending
+                    {
                         ui.add_space(16.0);
                         ui.label(
                             RichText::new("Writing, don't unplug")
@@ -564,6 +593,13 @@ impl App {
                 ui.label(RichText::new(c).color(TEXT_2).size(12.5));
             }
             theme::at_right(ui, |ui| {
+                if let Some(name) = autoswitch::held_back() {
+                    ui.label(
+                        RichText::new(format!("{name} not applied, changes aren't written"))
+                            .color(TEXT_2)
+                            .size(12.5),
+                    );
+                }
                 if let Some(label) = self.screen.keeping_label() {
                     let stop = ui.add(
                         egui::Label::new(RichText::new("Stop").underline().size(12.5))
@@ -855,9 +891,61 @@ fn header_key(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 impl App {
+    /// What the background helper goes on with after the app is closed.
+    fn background_job(&self) -> Option<screen::Job> {
+        if self.want_fake || self.machine.is_some() {
+            return None;
+        }
+        self.screen.background_job()
+    }
+
+    /// Something here isn't on the keyboard yet, or is being recorded.
+    fn unwritten(&self) -> bool {
+        self.lighting.unwritten() || self.macros.unwritten()
+    }
+
+    /// Finishes the writes, saves, and then lets the window close.
+    fn quit(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.left {
+            return;
+        }
+        worker::hurry();
+        // A config is written one layer at a time, so there may be more to send.
+        if !self.keymap.writing() {
+            self.worker.send(Cmd::Quit);
+        }
+        if !self.worker.done() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        }
+        self.handle_events();
+        if let Some(s) = frame.storage_mut() {
+            eframe::App::save(self, s);
+            s.flush();
+        }
+        self.finish();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// The worker has let go of the keyboard.
+    fn finish(&mut self) {
+        self.left = true;
+        leave::frame(self.background_job());
+        // Saves what the emulated keyboard has stored.
+        self.machine = None;
+        leave::hand_over();
+    }
+
+    fn show_window(ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
     /// Minimise, and with a tray icon also take it off the screen. Wayland
     /// ignores hiding, so the minimise is what counts there.
-    fn hide_window(&self, ctx: &egui::Context) {
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.macros.stop_recording();
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         if self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -866,32 +954,39 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.handle_events();
+        leave::frame(self.background_job());
+        let focused = ctx.input(|i| i.focused);
+        if !focused && std::mem::replace(&mut self.focused, focused) {
+            // A hidden window may never be drawn again before the app quits.
+            if let Some(s) = frame.storage_mut() {
+                eframe::App::save(self, s);
+                s.flush();
+            }
+        }
+        self.focused = focused;
+        if self.instance.asked_to_show() {
+            Self::show_window(ctx);
+        }
         if std::mem::take(&mut self.start_hidden) {
             self.hide_window(ctx);
         }
         let events = self.tray.as_ref().map(|t| t.poll()).unwrap_or_default();
         for e in events {
             match e {
-                tray::TrayEvent::Show => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                tray::TrayEvent::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                tray::TrayEvent::Show => Self::show_window(ctx),
+                tray::TrayEvent::Quit => self.quitting = true,
             }
         }
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.tray.is_some()
-            && self.close == settings::CloseAction::Tray
-            && !self.quitting
-        {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.left {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_window(ctx);
+            let to_tray = self.tray.is_some() && self.close == settings::CloseAction::Tray;
+            if to_tray && !self.quitting {
+                self.hide_window(ctx);
+            } else {
+                self.quitting = true;
+            }
         }
         if let Some(rx) = &self.install_rx {
             if let Ok(result) = rx.try_recv() {
@@ -911,6 +1006,13 @@ impl eframe::App for App {
             self.screen.tick(ctx, &|c| worker.send(c));
             self.keymap.pump(&|c| worker.send(c));
         }
+        if self.quitting {
+            self.quit(ctx, frame);
+        }
+        if self.tab != Tab::Macros {
+            self.macros.stop_recording();
+        }
+        autoswitch::hold(self.unwritten());
         if self.tab != Tab::Emulator {
             if let Some(m) = &mut self.machine {
                 m.release();
@@ -940,7 +1042,12 @@ impl eframe::App for App {
                             .fill(theme::SURFACE)
                             .inner_margin(egui::Margin::symmetric(MARGIN_X, 8)),
                     )
-                    .show(ctx, |ui| self.toolbar(ui));
+                    .show(ctx, |ui| {
+                        if self.quitting {
+                            ui.disable();
+                        }
+                        self.toolbar(ui)
+                    });
             }
         }
 
@@ -955,6 +1062,9 @@ impl eframe::App for App {
                     }),
             )
             .show(ctx, |ui| {
+                if self.quitting {
+                    ui.disable();
+                }
                 // The bar floats over the page and shows only when the page
                 // is taller than the window. It takes no width, so the page
                 // column, and the board in it, sit in the same place on every
@@ -1062,7 +1172,17 @@ impl eframe::App for App {
                                                     self.profiles.login_row(ui);
                                                 },
                                             );
-                                            self.profiles.ui(ui, connected, &send);
+                                            let replaces = |p: &profiles::Profile| {
+                                                let mut what = Vec::new();
+                                                if self.macros.replaced_by(&p.macros) {
+                                                    what.push("macros");
+                                                }
+                                                if self.lighting.replaced_by(&p.perkey) {
+                                                    what.push("lighting");
+                                                }
+                                                (!what.is_empty()).then(|| what.join(" and "))
+                                            };
+                                            self.profiles.ui(ui, connected, &replaces, &send);
                                             settings::section(ui, "Reset", |ui| {
                                                 self.macros.reset_ui(ui, &send);
                                             });
@@ -1083,17 +1203,16 @@ impl eframe::App for App {
         if let Some(t) = &self.tray {
             t.shutdown();
         }
-        if self.want_fake || self.machine.is_some() {
-            // Saves what the emulated keyboard has stored.
-            self.machine = None;
+        if self.left {
             return;
         }
-        if let Some(job) = self.screen.background_job() {
-            self.worker.send(Cmd::Disconnect);
-            if background::save_job(&job).is_ok() {
-                let _ = background::spawn();
-            }
+        // Closed without a close request.
+        worker::hurry();
+        self.worker.send(Cmd::Quit);
+        while !self.worker.done() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        self.finish();
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1131,6 +1250,11 @@ impl eframe::App for App {
     }
 }
 
+/// Runs against a pretend keyboard.
+fn want_fake() -> bool {
+    std::env::var_os("ND75_FAKE").is_some_and(|v| v != "0")
+}
+
 fn main() -> eframe::Result {
     if std::env::args().any(|a| a == "--helper") {
         actions::run_helper();
@@ -1140,6 +1264,11 @@ fn main() -> eframe::Result {
         background::run();
         return Ok(());
     }
+    let name = if want_fake() { "pretend" } else { "window" };
+    let hidden = std::env::args().any(|a| a == "--hide");
+    let Some(instance) = instance::claim(name, hidden) else {
+        return Ok(());
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ND75")
@@ -1157,6 +1286,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "ND75",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, tray)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, tray, instance)))),
     )
 }

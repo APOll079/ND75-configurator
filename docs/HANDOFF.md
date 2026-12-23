@@ -33,7 +33,8 @@ Stated explicitly by the owner (Linux + Hyprland, fish) and still in force:
    ever read, never run. Custom firmware was discussed and parked (section 10).
 2. **No need to warn before keymap writes.** The app backs up the keymap
    automatically before each one (`~/Documents/ND75 configs/backups/`, newest 10
-   kept) and shows a change table first. Macro, settings and screen writes are
+   kept). Changing or swapping keys writes at once and shows the bytes after; only
+   Load config, Reset base layer and Update keys ask. Macro, settings and screen writes are
    not backed up.
 3. **Design:** short UI copy and docs; the owner hates wordy text and
    explanations of things that explain themselves. No emoji, decorative icons,
@@ -81,7 +82,7 @@ Stated explicitly by the owner (Linux + Hyprland, fish) and still in force:
 cd desktop
 cargo run --release              # needs the udev rule for real hardware
 ND75_FAKE=1 cargo run            # pretend keyboard, no hardware needed
-cargo test                       # 244 tests, all passing
+cargo test
 cargo clippy --all-targets       # clean
 cargo fmt
 ```
@@ -152,7 +153,7 @@ desktop/
     worker.rs                the ONE thread that talks USB; Cmd/Event;
                              Keeper (Keep updated scheduler)
     keyboard.rs              draws the board; CaseColor; brushed aluminium texture
-    keymap.rs                Keymap tab: read, picker, confirm modal, write,
+    keymap.rs                Keymap tab: read, picker, write, confirm modal (whole layers),
                              undo, reset base layer, save/load config
     config_file.rs           ~/Documents/ND75 configs/*.json, named presets,
                              auto backups (format
@@ -170,6 +171,9 @@ desktop/
     key_tester.rs            egui key -> HID usage, board slots for a usage
     udev_install.rs          one-click udev rule install via pkexec
     theme.rs                 colours, fonts (IBM Plex), shared widgets and their rules
+    instance.rs              one window at a time: lock + local port in state_dir();
+                             a second start shows the first (niri, Hyprland, Sway IPC)
+    leave.rs                 Quit from the tray when the window gets no frames
     background.rs            `nd75 --background` helper (screen updates
                              after the window closes); unix + Windows
     paths.rs                 data_dir()/state_dir() via `directories`

@@ -2,6 +2,7 @@
 //! only; elsewhere, and when no tray host is running, `start` gives `None`
 //! and the window behaves as before.
 
+use crate::worker::Handle;
 use eframe::egui;
 use std::sync::mpsc::Receiver;
 
@@ -23,11 +24,13 @@ impl Tray {
         self.rx.try_iter().collect()
     }
 
-    /// Lets the tray wake the UI once the window exists.
-    pub fn set_ctx(&self, _ctx: &egui::Context) {
+    /// Lets the tray wake the UI once the window exists, and wait for the
+    /// writes when quitting.
+    pub fn set_app(&self, _ctx: &egui::Context, _usb: Handle) {
         #[cfg(target_os = "linux")]
         {
-            *self.inner.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(_ctx.clone());
+            let mut app = self.inner.app.lock().unwrap_or_else(|e| e.into_inner());
+            *app = Some((_ctx.clone(), _usb));
         }
     }
 
@@ -46,32 +49,35 @@ mod linux {
     use ksni::menu::StandardItem;
     use std::sync::mpsc::{channel, Sender};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
-    type SharedCtx = Arc<Mutex<Option<egui::Context>>>;
+    type SharedApp = Arc<Mutex<Option<(egui::Context, Handle)>>>;
 
     pub struct Inner {
         pub handle: ksni::blocking::Handle<NdTray>,
-        pub ctx: SharedCtx,
+        pub app: SharedApp,
     }
 
     pub struct NdTray {
         tx: Sender<TrayEvent>,
-        ctx: SharedCtx,
+        app: SharedApp,
     }
 
     impl NdTray {
         fn send(&self, e: TrayEvent) {
             let _ = self.tx.send(e);
-            if let Some(c) = self.ctx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                c.request_repaint();
+            let app = self.app.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((ctx, _)) = &app {
+                ctx.request_repaint();
             }
-            if e == TrayEvent::Quit {
-                // A hidden window may never get the frame that handles Quit.
-                std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_secs(3));
-                    std::process::exit(0);
-                });
+            match e {
+                TrayEvent::Show => {
+                    std::thread::spawn(crate::instance::raise);
+                }
+                TrayEvent::Quit => {
+                    // At once, so that a new start waits for this one to go.
+                    crate::worker::hurry();
+                    std::thread::spawn(|| crate::leave::watch(app.map(|a| a.1)));
+                }
             }
         }
     }
@@ -109,16 +115,16 @@ mod linux {
 
     pub fn start() -> Option<Tray> {
         let (tx, rx) = channel();
-        let ctx: SharedCtx = Arc::default();
+        let app: SharedApp = Arc::default();
         let handle = NdTray {
             tx,
-            ctx: ctx.clone(),
+            app: app.clone(),
         }
         .spawn()
         .ok()?;
         Some(Tray {
             rx,
-            inner: Inner { handle, ctx },
+            inner: Inner { handle, app },
         })
     }
 }

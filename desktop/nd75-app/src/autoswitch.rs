@@ -8,6 +8,7 @@
 
 use crate::paths;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// A class must stay active this long before it counts.
@@ -130,6 +131,70 @@ impl Debounce {
     pub fn applied(&mut self, now: Instant) {
         self.last_apply = Some(now);
     }
+}
+
+/// Which profile goes on the keyboard next.
+#[derive(Default)]
+pub struct Switcher {
+    db: Debounce,
+    applied: Option<String>,
+    /// Waits until nothing is held back.
+    next: Option<String>,
+}
+
+impl Switcher {
+    pub fn changed(&mut self, class: &str, now: Instant) {
+        self.db.changed(class, now);
+    }
+
+    /// The profile to apply now. `held` keeps it for later.
+    pub fn step(&mut self, now: Instant, cfg: &dyn Fn() -> Config, held: bool) -> Option<String> {
+        if let Some(class) = self.db.due(now) {
+            let cfg = cfg();
+            self.next = cfg
+                .profile_for(&class)
+                .filter(|n| cfg.enabled && self.applied.as_deref() != Some(n))
+                .map(str::to_owned);
+        }
+        if held || self.next.is_none() || !cfg().enabled {
+            return None;
+        }
+        let name = self.next.take();
+        self.applied.clone_from(&name);
+        self.db.applied(now);
+        name
+    }
+
+    /// The profile couldn't be loaded.
+    pub fn failed(&mut self) {
+        self.applied = None;
+    }
+
+    pub fn waiting(&self) -> Option<&str> {
+        self.next.as_deref()
+    }
+}
+
+/// Whether something in the app would be lost or mixed up by a profile, and
+/// the profile that was held back because of it.
+static HELD: Mutex<(bool, Option<String>)> = Mutex::new((false, None));
+
+fn held() -> std::sync::MutexGuard<'static, (bool, Option<String>)> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Called every frame: true while something is unwritten or recording.
+pub fn hold(on: bool) {
+    let mut h = held();
+    h.0 = on;
+    if !on {
+        h.1 = None;
+    }
+}
+
+/// The profile that isn't applied because of [`hold`].
+pub fn held_back() -> Option<String> {
+    held().1.clone()
 }
 
 /// Where the active window comes from.
@@ -444,30 +509,26 @@ pub fn spawn(send: crate::worker::Handle) {
             let _ = std::thread::Builder::new()
                 .name("nd75-windows-src".into())
                 .spawn(move || watch::read(backend, &tx));
-            let mut db = Debounce::default();
-            let mut applied: Option<String> = None;
+            let mut sw = Switcher::default();
             loop {
                 match rx.recv_timeout(Duration::from_millis(500)) {
-                    Ok(c) => db.changed(&c, Instant::now()),
+                    Ok(c) => sw.changed(&c, Instant::now()),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
-                let now = Instant::now();
-                let Some(class) = db.due(now) else { continue };
-                let cfg = load();
-                if !cfg.enabled {
-                    continue;
+                let mut h = held();
+                let name = sw.step(Instant::now(), &load, h.0);
+                if h.0 && sw.waiting().is_some() {
+                    h.1 = sw.waiting().map(str::to_owned);
                 }
-                let Some(name) = cfg.profile_for(&class) else {
-                    continue;
-                };
-                if applied.as_deref() == Some(name) {
-                    continue;
-                }
-                if let Some(p) = crate::profiles::load(name) {
-                    applied = Some(name.to_owned());
-                    db.applied(now);
-                    send.send(crate::worker::Cmd::ApplyProfile(Box::new(p)));
+                drop(h);
+                let Some(name) = name else { continue };
+                match crate::profiles::load(&name) {
+                    Some(p) => send.send(crate::worker::Cmd::ApplyProfile {
+                        profile: Box::new(p),
+                        auto: true,
+                    }),
+                    None => sw.failed(),
                 }
             }
             std::thread::sleep(Duration::from_secs(5));
@@ -640,6 +701,34 @@ mod tests {
         assert_eq!(d.due(s(7)), None); // settled, but under 10 s since the apply
         assert_eq!(d.due(s(13)), Some("c".into()));
         assert_eq!(d.due(s(30)), None);
+    }
+
+    #[test]
+    fn a_held_profile_waits_until_it_may_go() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let cfg = || Config {
+            enabled: true,
+            rules: vec![
+                ("firefox".into(), "Web".into()),
+                ("foot".into(), "Term".into()),
+            ],
+        };
+        let mut w = Switcher::default();
+        w.changed("firefox", s(0));
+        assert_eq!(w.step(s(2), &cfg, true), None);
+        assert_eq!(w.waiting(), Some("Web"));
+        // Another program took over while it waited.
+        w.changed("foot", s(3));
+        assert_eq!(w.step(s(5), &cfg, true), None);
+        assert_eq!(w.step(s(6), &cfg, false), Some("Term".into()));
+        assert_eq!(w.step(s(7), &cfg, false), None);
+        // A program without a profile leaves nothing waiting.
+        w.changed("firefox", s(20));
+        assert_eq!(w.step(s(22), &cfg, true), None);
+        w.changed("nd75", s(23));
+        assert_eq!(w.step(s(25), &cfg, true), None);
+        assert_eq!(w.step(s(26), &cfg, false), None);
     }
 
     #[test]

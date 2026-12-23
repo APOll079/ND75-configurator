@@ -2,7 +2,7 @@
 //! [`Event`]s back, so the window never freezes on USB.
 //!
 //! Nothing here flashes firmware. Keymap writes only happen through
-//! [`Cmd::Write`], which the UI sends after the user confirms the exact bytes.
+//! [`Cmd::Write`] and [`Cmd::ApplyProfile`].
 
 use crate::config_file;
 use crate::profiles::Profile;
@@ -96,12 +96,51 @@ pub enum Cmd {
     /// Read everything a profile holds (read-only).
     CaptureProfile,
     /// Put a profile on the keyboard, step by step; stops at the first error.
-    ApplyProfile(Box<Profile>),
+    ApplyProfile {
+        profile: Box<Profile>,
+        /// Sent by the automatic switching, not by the user.
+        auto: bool,
+    },
     /// One live frame (opcode 0x20): `(LED slot, RGB)`. Ignored unless live
     /// lighting was switched on in the UI ([`set_live_armed`]).
     LiveFrame(Vec<(usize, [u8; 3])>),
     /// Stop streaming (nothing more is sent; the keyboard reverts by itself).
     LiveStop,
+    /// Let go of the keyboard and end the thread, after everything sent before.
+    Quit,
+}
+
+impl Cmd {
+    /// Whether it still has to happen when the app is quitting.
+    fn matters_at_quit(&self) -> bool {
+        matches!(
+            self,
+            Self::Write { .. }
+                | Self::SetRgb(_)
+                | Self::Config { .. }
+                | Self::WriteMacros(_)
+                | Self::SetDebounce(_)
+                | Self::SetSleep(_)
+                | Self::SetFlag(..)
+                | Self::WritePerKey { .. }
+                | Self::ApplyProfile { auto: false, .. }
+                | Self::Quit
+        )
+    }
+}
+
+/// The app is quitting: writes are finished, everything else is dropped.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// Drop what isn't a write (reads, pictures, live frames), so that a
+/// [`Cmd::Quit`] is reached soon.
+pub fn hurry() {
+    set_live_armed(false);
+    QUITTING.store(true, Ordering::SeqCst);
+}
+
+pub fn quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
 }
 
 /// Live lighting is off until the owner switches it on in the UI.
@@ -165,6 +204,15 @@ pub struct Written {
     pub after: Box<Layer9>,
 }
 
+/// A profile is on the keyboard.
+#[derive(Debug)]
+pub struct Applied {
+    /// One line for the user.
+    pub text: String,
+    /// The macros the keyboard held before.
+    pub macros_before: Vec<Vec<MacroStep>>,
+}
+
 pub enum Event {
     Connected {
         firmware: String,
@@ -212,8 +260,12 @@ pub enum Event {
     MacrosRead(Result<Vec<Vec<MacroStep>>, String>),
     /// The keyboard's setup, from `Cmd::CaptureProfile` (the name is empty).
     Captured(Result<Box<Profile>, String>),
-    /// A profile was applied: a one-line result, and the profile.
-    Applied(Result<String, String>, Box<Profile>),
+    /// The result of `Cmd::ApplyProfile`, and the profile.
+    Applied {
+        result: Result<Applied, String>,
+        profile: Box<Profile>,
+        auto: bool,
+    },
 }
 
 pub struct Worker {
@@ -221,18 +273,34 @@ pub struct Worker {
     /// Commands sent and not yet picked up; a background upload gives way to them.
     pending: Arc<AtomicUsize>,
     rx: Receiver<Event>,
+    done: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
 pub struct Handle {
     tx: Sender<Cmd>,
     pending: Arc<AtomicUsize>,
+    done: Arc<AtomicBool>,
 }
 
 impl Handle {
     pub fn send(&self, cmd: Cmd) {
         self.pending.fetch_add(1, Ordering::SeqCst);
         let _ = self.tx.send(cmd);
+    }
+
+    /// The thread has ended; nothing is being written.
+    pub fn done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+}
+
+/// Marks the thread as ended, also after a panic.
+struct Ended(Arc<AtomicBool>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -248,11 +316,21 @@ impl Worker {
                 pending: pending.clone(),
             });
         }
+        let done = Arc::new(AtomicBool::new(false));
+        let ended = Ended(done.clone());
         thread::Builder::new()
             .name("nd75-usb".into())
-            .spawn(move || run(cmd_rx, ev_tx, ctx, p))
+            .spawn(move || {
+                let _ended = ended;
+                run(cmd_rx, ev_tx, ctx, p)
+            })
             .expect("spawn USB thread");
-        Self { tx, pending, rx }
+        Self {
+            tx,
+            pending,
+            rx,
+            done,
+        }
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -265,7 +343,12 @@ impl Worker {
         Handle {
             tx: self.tx.clone(),
             pending: self.pending.clone(),
+            done: self.done.clone(),
         }
+    }
+
+    pub fn done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
     }
 
     pub fn poll(&self) -> Vec<Event> {
@@ -336,7 +419,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
         if cmd.is_some() {
             pending.fetch_sub(1, Ordering::SeqCst);
         }
-        let mut cmd = cmd;
+        if matches!(cmd, Some(Cmd::Quit)) {
+            break;
+        }
+        let mut cmd = cmd.filter(|c| !quitting() || c.matters_at_quit());
         let streaming = dev.as_ref().is_some_and(|d| d.live_active());
         if !streaming && cmd.is_none() && watch_due.is_some_and(|t| Instant::now() >= t) {
             watch_due = Some(Instant::now() + WATCH_EVERY);
@@ -450,8 +536,12 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
         }
         if let (Some(d), Some(t)) = (dev.as_mut(), battery_due) {
             if !streaming && Instant::now() >= t {
-                emit(Event::Battery(d.battery_level().unwrap_or(None)));
-                battery_due = Some(Instant::now() + BATTERY_EVERY);
+                battery_due = Some(if d.recovering() {
+                    Instant::now() + Duration::from_secs(5)
+                } else {
+                    emit(Event::Battery(d.battery_level().unwrap_or(None)));
+                    Instant::now() + BATTERY_EVERY
+                });
             }
         }
     }
@@ -582,9 +672,12 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
             } => {
                 let result = match dev.as_mut() {
                     Some(d) => d
-                        .upload_image(&rgb565, &frame_delays, &mut |sent, total| {
-                            emit(Event::UploadProgress(sent, total))
-                        })
+                        .upload_image_cancel(
+                            &rgb565,
+                            &frame_delays,
+                            &mut |sent, total| emit(Event::UploadProgress(sent, total)),
+                            &quitting,
+                        )
                         .map_err(|e| e.to_string()),
                     None => Err("Not connected".into()),
                 };
@@ -684,13 +777,19 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 };
                 emit(Event::Captured(r));
             }
-            Cmd::ApplyProfile(p) => {
-                let r = match dev.as_mut() {
-                    Some(d) => apply_profile(d, &p, &config_file::auto_backup),
+            Cmd::ApplyProfile { profile, auto } => {
+                let result = match dev.as_mut() {
+                    Some(d) => apply_profile(d, &profile, &config_file::auto_backup),
                     None => Err("Not connected".into()),
                 };
-                emit(Event::Applied(r, p));
+                emit(Event::Applied {
+                    result,
+                    profile,
+                    auto,
+                });
             }
+            // Ends the loop before it gets here.
+            Cmd::Quit => {}
             Cmd::WriteMacros(packets) => {
                 let result = match dev.as_mut() {
                     Some(d) => d.write_macros(&packets).map_err(|e| e.to_string()),
@@ -888,7 +987,7 @@ fn write(
     let fresh = d.read_keymap_raw(layer).map_err(e)?;
     if !changed_slots(expect, &fresh).is_empty() {
         return Err(
-            "The keyboard changed since your last read. Click Read again, then try again.".into(),
+            "The keyboard changed since your last read. Nothing was written, try again.".into(),
         );
     }
     let problems = raw_layer_problems(&fresh);
@@ -970,20 +1069,19 @@ pub(crate) fn capture_profile(d: &mut Nd75Device) -> Result<Profile, String> {
 
 /// Puts `p` on the keyboard: macros, keymap (backed up first), lighting, then
 /// the settings. Only what differs is written, and the first error stops it.
-/// Returns the one-line result.
 pub(crate) fn apply_profile(
     d: &mut Nd75Device,
     p: &Profile,
     backup: &dyn Fn(&Layer9, &Layer9) -> std::io::Result<std::path::PathBuf>,
-) -> Result<String, String> {
+) -> Result<Applied, String> {
     let e = |e: nd75_protocol::Error| e.to_string();
     let fail = |what: &str, m: String| format!("{}: {what} failed. {m}", p.name);
     let mut changes = 0usize;
 
     let steps: Vec<Vec<MacroStep>> = p.macros.iter().map(|m| m.steps.clone()).collect();
-    let now = decode_macros(&d.read_macros().map_err(e).map_err(|m| fail("macros", m))?)
+    let macros_before = decode_macros(&d.read_macros().map_err(e).map_err(|m| fail("macros", m))?)
         .map_err(|x| fail("macros", x.to_string()))?;
-    if now != steps {
+    if macros_before != steps {
         let packets = encode_macros(&steps).map_err(|x| fail("macros", x.to_string()))?;
         d.write_macros(&packets)
             .map_err(e)
@@ -1006,8 +1104,13 @@ pub(crate) fn apply_profile(
             (Layer::Fn, &cur_fn, &p.fn_layer),
         ] {
             if cur != target {
-                write(d, layer, cur, Change::Restore(Box::new(*target)), &|_| {})
+                let w = write(d, layer, cur, Change::Restore(Box::new(*target)), &|_| {})
                     .map_err(|m| fail("keymap", m))?;
+                let wrong = changed_slots(&w.target, &w.after).len();
+                if wrong > 0 {
+                    let keys = if wrong == 1 { "key" } else { "keys" };
+                    return Err(fail("keymap", format!("{wrong} {keys} read back wrong.")));
+                }
                 changes += 1;
             }
         }
@@ -1061,10 +1164,13 @@ pub(crate) fn apply_profile(
             changes += 1;
         }
     }
-    Ok(if changes == 0 {
-        format!("{} is already on the keyboard.", p.name)
-    } else {
-        format!("Applied {}.", p.name)
+    Ok(Applied {
+        text: if changes == 0 {
+            format!("{} is already on the keyboard.", p.name)
+        } else {
+            format!("Applied {}.", p.name)
+        },
+        macros_before,
     })
 }
 
@@ -1222,7 +1328,8 @@ mod tests {
         b.flags = [true, true, false, true];
 
         let msg = apply_profile(&mut d, &b, &backup).unwrap();
-        assert_eq!(msg, "Applied B.");
+        assert_eq!(msg.text, "Applied B.");
+        assert!(msg.macros_before.is_empty());
         assert_eq!(calls.get(), 1, "keymap backed up once");
         let mut got = capture_profile(&mut d).unwrap();
         got.name = "B".into();
@@ -1240,16 +1347,67 @@ mod tests {
         let writes = state.lock().unwrap().writes_fn;
         assert!(apply_profile(&mut d, &b, &backup)
             .unwrap()
+            .text
             .contains("already"));
         assert_eq!(calls.get(), 1);
         assert_eq!(state.lock().unwrap().writes_fn, writes);
 
         // And back to A.
-        assert_eq!(apply_profile(&mut d, &a, &backup).unwrap(), "Applied A.");
+        assert_eq!(
+            apply_profile(&mut d, &a, &backup).unwrap().text,
+            "Applied A."
+        );
         let mut back = capture_profile(&mut d).unwrap();
         back.name = "A".into();
         assert_eq!(back, a);
         assert!(state.lock().unwrap().violations.is_empty());
+    }
+
+    #[test]
+    fn profile_apply_checks_the_keymap_it_wrote() {
+        use nd75_protocol::fake::Fault;
+        let (mut d, state) = device();
+        let mut p = capture_profile(&mut d).unwrap();
+        p.name = "Web".into();
+        p.base = patch_slot(&p.base, 65, [2, 0, 0x68, 0]);
+        state.lock().unwrap().faults.push_back(Fault::Garble(2));
+        let r = apply_profile(&mut d, &p, &|_, _| Ok(std::path::PathBuf::new()));
+        assert_eq!(r.unwrap_err(), "Web: keymap failed. 1 key read back wrong.");
+    }
+
+    #[test]
+    fn quitting_finishes_the_writes_sent_before() {
+        let w = Worker::spawn(egui::Context::default());
+        w.send(Cmd::Connect { fake: true });
+        w.send(Cmd::ReadBoth);
+        let read = loop {
+            let r = w.rx.recv().unwrap();
+            if let Event::Read(r) = r {
+                break r.unwrap().0;
+            }
+        };
+        w.send(Cmd::Write {
+            source: Source::Keymap,
+            layer: Layer::Base,
+            expect: read,
+            change: Change::Slot {
+                slot: 65,
+                bytes: [2, 0, 0x68, 0],
+            },
+        });
+        w.send(Cmd::Quit);
+        assert!(!w.done());
+        let mut wrote = false;
+        // Ends when the thread is gone.
+        while let Ok(e) = w.rx.recv() {
+            if let Event::Wrote(_, r) = e {
+                wrote = read_slot_bytes(&r.unwrap().after, 65) == [2, 0, 0x68, 0];
+            }
+        }
+        assert!(wrote);
+        while !w.done() {
+            thread::yield_now();
+        }
     }
 
     #[test]

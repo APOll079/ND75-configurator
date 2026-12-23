@@ -55,7 +55,7 @@ This puts `nd75` in `~/.cargo/bin`, which must be on your `PATH`.
 ## Safety
 
 - The app never flashes firmware.
-- Before a keymap write, the app shows the bytes that will change and checks the keyboard hasn't changed since the last read. After writing, it reads the layer back. Undo restores the previous layer.
+- Changing or swapping keys writes at once. The app first backs the keymap up and checks the keyboard hasn't changed since the last read, then reads the layer back and shows the old and new bytes. Undo restores the previous layer. Loading a config and resetting the base layer ask first.
 - Writing macros replaces all macros on the keyboard. "Read from keyboard" loads what is on it first, and the app caps a write at the size that is safe.
 - Save config writes both layers to `~/Documents/ND75 configs/`.
 

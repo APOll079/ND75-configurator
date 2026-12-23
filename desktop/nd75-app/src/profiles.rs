@@ -112,8 +112,33 @@ pub fn dir() -> PathBuf {
     config_file::folder().join("profiles")
 }
 
+fn read(path: &Path) -> Option<Profile> {
+    Profile::from_json(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// The file that holds the profile called `name`. Two names can make the same
+/// file name, so the name inside the file counts.
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    let usual = dir.join(format!("{}.json", config_file::file_stem(name).ok()?));
+    let others = std::fs::read_dir(dir).ok()?;
+    std::iter::once(usual)
+        .chain(others.filter_map(|e| Some(e.ok()?.path())))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .find(|p| read(p).is_some_and(|p| p.name == name))
+}
+
+/// Where to save `name`: the file it has, or a free one.
 fn path_for(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
-    Ok(dir.join(format!("{}.json", config_file::file_stem(name)?)))
+    let stem = config_file::file_stem(name)?;
+    Ok(find(dir, name).unwrap_or_else(|| {
+        let mut path = dir.join(format!("{stem}.json"));
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{stem} ({n}).json"));
+            n += 1;
+        }
+        path
+    }))
 }
 
 /// All valid profiles in `dir`, by name.
@@ -125,7 +150,7 @@ pub fn list_in(dir: &Path) -> Vec<Profile> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .filter_map(|p| Profile::from_json(&std::fs::read_to_string(p).ok()?).ok())
+        .filter_map(|p| read(&p))
         .collect();
     out.sort_by_key(|p| p.name.to_lowercase());
     out
@@ -137,28 +162,30 @@ pub fn list() -> Vec<Profile> {
 
 /// A saved profile by its name.
 pub fn load_in(dir: &Path, name: &str) -> Option<Profile> {
-    let text = std::fs::read_to_string(path_for(dir, name).ok()?).ok()?;
-    Profile::from_json(&text).ok().filter(|p| p.name == name)
+    read(&find(dir, name)?)
 }
 
 pub fn load(name: &str) -> Option<Profile> {
     load_in(&dir(), name)
 }
 
-/// Saves under the profile's name, replacing a profile of that name.
-pub fn save_in(dir: &Path, p: &Profile) -> std::io::Result<()> {
+/// Saves under the profile's name. Returns the profile of that name it replaced.
+pub fn save_in(dir: &Path, p: &Profile) -> std::io::Result<Option<Profile>> {
     let path = path_for(dir, &p.name)?;
+    let old = read(&path);
     std::fs::create_dir_all(dir)?;
     let text = serde_json::to_string_pretty(&p.to_json()).map_err(std::io::Error::other)?;
-    std::fs::write(path, text)
+    std::fs::write(path, text)?;
+    Ok(old)
 }
 
-pub fn save(p: &Profile) -> std::io::Result<()> {
+pub fn save(p: &Profile) -> std::io::Result<Option<Profile>> {
     save_in(&dir(), p)
 }
 
 pub fn delete_in(dir: &Path, name: &str) -> std::io::Result<()> {
-    std::fs::remove_file(path_for(dir, name)?)
+    let path = find(dir, name).ok_or(std::io::ErrorKind::NotFound)?;
+    std::fs::remove_file(path)
 }
 
 pub fn rename_in(dir: &Path, old: &str, new: &str) -> Result<(), String> {
@@ -181,12 +208,13 @@ pub fn export(p: &Profile, to: &Path) -> std::io::Result<()> {
     std::fs::write(to, text)
 }
 
-/// Reads a profile file from anywhere and saves it. Returns its name.
-pub fn import_in(dir: &Path, from: &Path) -> Result<String, String> {
+/// Reads a profile file from anywhere and saves it. Returns its name and the
+/// profile it replaced.
+pub fn import_in(dir: &Path, from: &Path) -> Result<(String, Option<Profile>), String> {
     let text = std::fs::read_to_string(from).map_err(|e| e.to_string())?;
     let p = Profile::from_json(&text)?;
-    save_in(dir, &p).map_err(|e| e.to_string())?;
-    Ok(p.name)
+    let old = save_in(dir, &p).map_err(|e| e.to_string())?;
+    Ok((p.name, old))
 }
 
 #[cfg(test)]
@@ -235,14 +263,50 @@ mod tests {
         office.name = "Office".into();
         assert_eq!(load_in(&d, "Office").unwrap(), office);
 
-        let out = d.join("out.json");
+        let out = d.join("out.txt");
         export(&office, &out).unwrap();
         delete_in(&d, "Office").unwrap();
-        assert_eq!(import_in(&d, &out).unwrap(), "Office");
+        assert_eq!(import_in(&d, &out).unwrap(), ("Office".into(), None));
         assert_eq!(load_in(&d, "Office").unwrap(), office);
         assert!(import_in(&d, &d.join("Game.json")).is_ok());
         std::fs::write(d.join("bad.json"), "{}").unwrap();
         assert!(import_in(&d, &d.join("bad.json")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn names_that_make_the_same_file_name_stay_apart() {
+        let d = tmp("same");
+        let mut slash = sample("A/B");
+        slash.debounce = 5;
+        let dash = sample("A-B");
+        assert_eq!(save_in(&d, &slash).unwrap(), None);
+        assert_eq!(save_in(&d, &dash).unwrap(), None);
+        assert_eq!(load_in(&d, "A/B").unwrap(), slash);
+        assert_eq!(load_in(&d, "A-B").unwrap(), dash);
+        // The one with the plain file name goes; the other is still found.
+        delete_in(&d, "A/B").unwrap();
+        assert_eq!(load_in(&d, "A-B").unwrap(), dash);
+        assert_eq!(list_in(&d).len(), 1);
+        // Saving it again doesn't make a second one.
+        assert_eq!(save_in(&d, &dash).unwrap(), Some(dash.clone()));
+        assert_eq!(list_in(&d).len(), 1);
+        assert!(delete_in(&d, "A/B").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn saving_over_a_profile_gives_the_old_one_back() {
+        let d = tmp("over");
+        let old = sample("Work");
+        let mut new = old.clone();
+        new.debounce = 5;
+        save_in(&d, &old).unwrap();
+        assert_eq!(save_in(&d, &new).unwrap(), Some(old.clone()));
+        let out = d.join("out.txt");
+        export(&old, &out).unwrap();
+        assert_eq!(import_in(&d, &out).unwrap(), ("Work".into(), Some(new)));
+        assert_eq!(load_in(&d, "Work").unwrap(), old);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

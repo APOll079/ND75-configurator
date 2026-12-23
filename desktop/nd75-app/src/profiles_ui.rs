@@ -9,6 +9,24 @@ use crate::{autostart, autoswitch};
 use eframe::egui::{self, Ui};
 use nd75_protocol::macros::MacroStep;
 
+/// A profile that was deleted or replaced, to put back.
+struct Gone {
+    text: String,
+    profile: Profile,
+    /// The programs it went with, if it was deleted.
+    rules: Vec<(String, String)>,
+}
+
+impl Gone {
+    fn replaced(profile: Profile) -> Self {
+        Self {
+            text: format!("Replaced the old {}.", profile.name),
+            profile,
+            rules: Vec::new(),
+        }
+    }
+}
+
 pub struct ProfilesPanel {
     list: Vec<Profile>,
     name: String,
@@ -17,6 +35,9 @@ pub struct ProfilesPanel {
     applying: bool,
     rename: Option<(String, String)>,
     status: Option<Result<String, String>>,
+    undo: Option<Gone>,
+    /// Waiting for the OK: the profile, and what it replaces in the app.
+    ask: Option<(Profile, String)>,
     auto: autoswitch::Config,
     class: String,
     rule_profile: usize,
@@ -32,6 +53,8 @@ impl ProfilesPanel {
             applying: false,
             rename: None,
             status: None,
+            undo: None,
+            ask: None,
             auto: autoswitch::load(),
             class: String::new(),
             rule_profile: 0,
@@ -52,8 +75,9 @@ impl ProfilesPanel {
                 let steps: Vec<Vec<MacroStep>> = p.macros.iter().map(|m| m.steps.clone()).collect();
                 p.macros = crate::macros::named_from_read(local, steps);
                 match profiles::save(&p) {
-                    Ok(()) => {
+                    Ok(old) => {
                         self.name.clear();
+                        self.undo = old.map(Gone::replaced).or(self.undo.take());
                         Ok(format!("Saved {name}."))
                     }
                     Err(e) => Err(format!("Couldn't save: {e}")),
@@ -68,12 +92,84 @@ impl ProfilesPanel {
         self.status = Some(r);
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, connected: bool, send: &dyn Fn(Cmd)) {
-        settings::section(ui, "Profiles", |ui| self.list_ui(ui, connected, send));
+    /// `replaces` names what is in the app, not on the keyboard, and would be
+    /// replaced by a profile.
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        connected: bool,
+        replaces: &dyn Fn(&Profile) -> Option<String>,
+        send: &dyn Fn(Cmd),
+    ) {
+        settings::section(ui, "Profiles", |ui| {
+            self.list_ui(ui, connected, replaces, send)
+        });
+        self.ask_ui(ui.ctx(), connected, send);
         settings::section(ui, "Profile per program", |ui| self.programs_ui(ui));
     }
 
-    fn list_ui(&mut self, ui: &mut Ui, connected: bool, send: &dyn Fn(Cmd)) {
+    fn apply(&mut self, p: Profile, send: &dyn Fn(Cmd)) {
+        self.applying = true;
+        self.status = None;
+        send(Cmd::ApplyProfile {
+            profile: Box::new(p),
+            auto: false,
+        });
+    }
+
+    fn ask_ui(&mut self, ctx: &egui::Context, connected: bool, send: &dyn Fn(Cmd)) {
+        let Some((p, what)) = &self.ask else {
+            return;
+        };
+        let (mut yes, mut no) = (false, !connected);
+        let title = format!("Apply {}?", p.name);
+        theme::dialog(ctx, "apply-profile", &title, 420.0, |ui| {
+            ui.label(format!(
+                "Replaces the {what} here, including what isn't written."
+            ));
+            theme::dialog_buttons(ui, |ui| {
+                yes = theme::primary(ui, "Apply", true).clicked();
+                no |= theme::secondary(ui, "Cancel", true).clicked();
+            });
+        });
+        if yes || no {
+            if let Some((p, _)) = self.ask.take().filter(|_| yes) {
+                self.apply(p, send);
+            }
+        }
+    }
+
+    /// Puts the deleted or replaced profile back. One that has its name now is
+    /// kept the same way.
+    fn put_back(&mut self) {
+        let Some(gone) = self.undo.take() else {
+            return;
+        };
+        self.status = Some(match profiles::save(&gone.profile) {
+            Err(e) => {
+                let e = format!("Couldn't save: {e}");
+                self.undo = Some(gone);
+                Err(e)
+            }
+            Ok(old) => {
+                self.undo = old.map(Gone::replaced);
+                let known: Vec<_> = self.auto.rules.iter().map(|r| r.0.clone()).collect();
+                let back = gone.rules.into_iter().filter(|r| !known.contains(&r.0));
+                self.auto.rules.extend(back);
+                self.save_auto();
+                Ok(format!("{} is back.", gone.profile.name))
+            }
+        });
+        self.list = profiles::list();
+    }
+
+    fn list_ui(
+        &mut self,
+        ui: &mut Ui,
+        connected: bool,
+        replaces: &dyn Fn(&Profile) -> Option<String>,
+        send: &dyn Fn(Cmd),
+    ) {
         let free = connected && self.saving.is_none() && !self.applying;
         ui.horizontal(|ui| {
             ui.add(
@@ -118,7 +214,7 @@ impl ProfilesPanel {
                 theme::at_right(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     if theme::quiet(ui, "Delete", true).clicked() {
-                        delete = Some(p.name.clone());
+                        delete = Some(p.clone());
                     }
                     if theme::quiet(ui, "Export", true).clicked() {
                         export = Some(p.clone());
@@ -153,21 +249,31 @@ impl ProfilesPanel {
             self.list = profiles::list();
         }
         if let Some(p) = apply {
-            self.applying = true;
-            self.status = None;
-            send(Cmd::ApplyProfile(Box::new(p)));
+            match replaces(&p) {
+                Some(what) => self.ask = Some((p, what)),
+                None => self.apply(p, send),
+            }
         }
         if let Some(p) = export {
             self.status = self.export(&p);
         }
-        if let Some(n) = delete {
-            self.status = Some(
-                profiles::delete_in(&profiles::dir(), &n)
-                    .map(|_| format!("Deleted {n}."))
-                    .map_err(|e| e.to_string()),
-            );
-            self.auto.rules.retain(|r| r.1 != n);
-            self.save_auto();
+        if let Some(p) = delete {
+            self.status = match profiles::delete_in(&profiles::dir(), &p.name) {
+                Err(e) => Some(Err(e.to_string())),
+                Ok(()) => {
+                    let (rules, rest) = std::mem::take(&mut self.auto.rules)
+                        .into_iter()
+                        .partition(|r| r.1 == p.name);
+                    self.auto.rules = rest;
+                    self.save_auto();
+                    self.undo = Some(Gone {
+                        text: format!("Deleted {}.", p.name),
+                        profile: p,
+                        rules,
+                    });
+                    None
+                }
+            };
             self.list = profiles::list();
         }
         if self.saving.is_some() {
@@ -179,6 +285,15 @@ impl ProfilesPanel {
             Some(Ok(t)) => theme::note(ui, true, t),
             Some(Err(e)) => theme::note(ui, false, e),
             None => {}
+        }
+        if let Some(gone) = &self.undo {
+            let back = ui.horizontal(|ui| {
+                theme::note(ui, true, &gone.text);
+                theme::secondary(ui, "Undo", true).clicked()
+            });
+            if back.inner {
+                self.put_back();
+            }
         }
     }
 
@@ -279,8 +394,12 @@ impl ProfilesPanel {
         else {
             return;
         };
-        self.status =
-            Some(profiles::import_in(&profiles::dir(), &path).map(|n| format!("Imported {n}.")));
+        self.status = Some(
+            profiles::import_in(&profiles::dir(), &path).map(|(name, old)| {
+                self.undo = old.map(Gone::replaced).or(self.undo.take());
+                format!("Imported {name}.")
+            }),
+        );
         self.list = profiles::list();
     }
 
