@@ -4,6 +4,7 @@
 use crate::cpu::Bus;
 use crate::devices::{FlashChip, I2c, Lcd};
 use crate::pictures;
+use crate::radio::Radio;
 use std::collections::VecDeque;
 
 pub const FLASH: usize = 0x4_0000;
@@ -22,6 +23,8 @@ const USB: u32 = 0x4005_C000;
 const FMC: u32 = 0x4006_2000;
 /// One UART byte: 10 bits at 115,385 baud.
 const UART_BYTE: u64 = 4160;
+/// Quiet between two frames to the MCU, which ends one after 1 ms.
+const UART_GAP: u64 = 24 * UART_BYTE;
 /// The scan timer's 256 steps of 0.5 us.
 const SCAN: u64 = 6144;
 
@@ -48,6 +51,8 @@ struct Uart {
     rx: VecDeque<u8>,
     rx_at: u64,
     rx_byte: Option<u8>,
+    /// No new frame starts before this.
+    idle_at: u64,
 }
 
 pub struct Board {
@@ -74,9 +79,9 @@ pub struct Board {
     dma: Option<(u64, usize, usize)>,
     second_at: u64,
     uart: Uart,
-    /// Frames the firmware sent to the radio module.
-    pub radio: Vec<Vec<u8>>,
-    radio_later: Option<(u64, [u8; 3])>,
+    pub radio: Radio,
+    /// In deep sleep the UART has no clock: what arrives is lost.
+    pub sleeping: bool,
     pub usb_ram: [u8; 512],
     pub usb_status: u32,
     /// Endpoint 0 to 6 control.
@@ -139,8 +144,8 @@ impl Board {
             dma: None,
             second_at: HZ,
             uart: Uart::default(),
-            radio: Vec::new(),
-            radio_later: None,
+            radio: Radio::default(),
+            sleeping: false,
             usb_ram: [0; 512],
             usb_status: 0,
             usb_ep: [0; 7],
@@ -221,11 +226,11 @@ impl Board {
             self.dma.map_or(NEVER, |d| d.0),
             self.uart.shift.map_or(NEVER, |s| s.1),
             if self.uart.rx.is_empty() {
-                NEVER
+                self.radio.next_frame().max(self.uart.idle_at).max(now + 1)
             } else {
                 self.uart.rx_at.max(now + 1)
             },
-            self.radio_later.map_or(NEVER, |r| r.0),
+            self.radio.next_timer().max(now + 1),
         ]
         .into_iter()
         .min()
@@ -243,44 +248,28 @@ impl Board {
             } else {
                 self.uart.done_irq = true;
                 let f = std::mem::take(&mut self.uart.frame);
-                self.radio_frame(f);
+                self.radio.mcu_frame(now, f);
             }
             self.set_pending(IRQ_UART);
         }
-        if self.radio_later.is_some_and(|r| now >= r.0) {
-            if let Some((_, f)) = self.radio_later.take() {
+        self.radio.tick(now);
+        if self.uart.rx.is_empty() && now >= self.uart.idle_at {
+            if let Some(f) = self.radio.take_due(now) {
                 self.uart.rx.extend(f);
-                self.uart.rx_at = self.uart.rx_at.max(now);
+                self.uart.rx_at = now;
             }
         }
         if self.uart.rx_byte.is_none() && now >= self.uart.rx_at {
             if let Some(b) = self.uart.rx.pop_front() {
-                self.uart.rx_byte = Some(b);
-                // A pause after each three-byte frame, so it is seen as one.
-                let gap = if self.uart.rx.len().is_multiple_of(3) {
-                    24
-                } else {
-                    1
-                };
-                self.uart.rx_at = now + gap * UART_BYTE;
-                self.set_pending(IRQ_UART);
+                self.uart.rx_at = now + UART_BYTE;
+                if self.uart.rx.is_empty() {
+                    self.uart.idle_at = now + UART_GAP;
+                }
+                if !self.sleeping {
+                    self.uart.rx_byte = Some(b);
+                    self.set_pending(IRQ_UART);
+                }
             }
-        }
-    }
-
-    /// The radio module: acknowledges, and links up when told to.
-    fn radio_frame(&mut self, f: Vec<u8>) {
-        if f == [0x61, 0x0D, 0x0A] {
-            return;
-        }
-        self.uart.rx.extend([0x61, 0x0D, 0x0A]);
-        self.uart.rx_at = self.now + 14_000;
-        if let [0xA6, 0x30..=0x35, ..] = f[..] {
-            self.radio_later = Some((self.now + HZ, [0x5B, 0x32, 0x8D]));
-        }
-        self.radio.push(f);
-        if self.radio.len() > 64 {
-            self.radio.remove(0);
         }
     }
 

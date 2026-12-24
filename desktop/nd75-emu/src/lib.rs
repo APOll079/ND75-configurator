@@ -6,10 +6,12 @@ pub mod board;
 pub mod cpu;
 pub mod devices;
 mod pictures;
+pub mod radio;
 mod transport;
 pub mod usb;
 
 pub use devices::{Time, LCD_H, LCD_W};
+pub use radio::{Conditions, DongleInterface, Status};
 pub use transport::{Emulator, Interface};
 
 use board::{Board, FLASH, HZ};
@@ -108,6 +110,7 @@ impl Emu {
         b.i2c.time = self.board.i2c.time;
         b.i2c.battery = self.board.i2c.battery;
         b.charging = self.board.charging;
+        b.radio = std::mem::take(&mut self.board.radio).restarted();
         self.board = b;
         self.host = Host::default();
         self.fault = None;
@@ -234,6 +237,7 @@ impl Emu {
             }
             if cpu.ipsr == 0 && b.exception_waits() {
                 cpu.waiting = false;
+                b.sleeping = false;
                 if !cpu.primask {
                     if let Some(n) = b.take_exception() {
                         b.now += u64::from(cpu.exception(b, n)?);
@@ -241,6 +245,7 @@ impl Emu {
                 }
             }
             if cpu.waiting {
+                b.sleeping = true;
                 b.now = b.next.clamp(b.now + 1, stop);
                 continue;
             }
@@ -309,7 +314,7 @@ impl Emu {
 
     /// Frames the firmware handed to the radio module.
     pub fn radio_frames(&self) -> &[Vec<u8>] {
-        &self.board.radio
+        &self.board.radio.log
     }
 }
 
