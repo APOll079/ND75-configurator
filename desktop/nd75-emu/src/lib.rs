@@ -10,6 +10,7 @@ mod transport;
 pub mod usb;
 
 pub use devices::{Time, LCD_H, LCD_W};
+pub use pictures::DumpError;
 pub use transport::{Emulator, Interface};
 
 use board::{Board, FLASH, HZ};
@@ -70,6 +71,8 @@ pub struct Emu {
     fault: Option<Fault>,
     /// Matrix position of every key slot, 255 for none.
     slots: [u8; 256],
+    /// The user's own read of the picture chip, if one is loaded.
+    dump: Option<Vec<u8>>,
 }
 
 impl Emu {
@@ -90,6 +93,7 @@ impl Emu {
             host: Host::default(),
             fault: None,
             slots,
+            dump: None,
         };
         e.reset();
         e
@@ -118,7 +122,7 @@ impl Emu {
     /// Only what differs from a new keyboard, so none of the firmware.
     pub fn memory(&self) -> Vec<u8> {
         let mut out = SAVED.to_vec();
-        let new_chip = pictures::chip().mem;
+        let new_chip = self.new_chip().mem;
         let mut flash = self.board.flash.clone();
         // The real keyboard stores what it is doing when it goes to sleep, and
         // its battery bridges the rest. By now it has read the last state.
@@ -154,7 +158,7 @@ impl Emu {
             return false;
         };
         let mut flash = self.image.clone();
-        let mut chip = pictures::chip();
+        let mut chip = self.new_chip();
         for r in pages.chunks(RECORD) {
             let [part @ 0..=1, a, b, c, d, bytes @ ..] = r else {
                 return false;
@@ -302,7 +306,8 @@ impl Emu {
         self.board.ram8(0xDE)
     }
 
-    /// The whole of the picture flash chip.
+    /// The whole of the picture flash chip as it is now, for saving to a file.
+    /// With a dump loaded it holds vendor pictures: the user's own copy.
     pub fn flash_chip(&self) -> &[u8] {
         &self.board.chip.mem
     }
