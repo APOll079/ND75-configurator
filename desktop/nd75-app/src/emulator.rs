@@ -228,6 +228,8 @@ struct Seen {
     usb_ready: bool,
     /// Long enough on to have read its stored mode.
     booted: bool,
+    /// Asleep it doesn't hear the dongle.
+    asleep: bool,
 }
 
 impl Seen {
@@ -239,6 +241,7 @@ impl Seen {
             cable: e.cable_plugged(),
             usb_ready,
             booted: e.millis() >= 1500,
+            asleep: e.asleep(),
         }
     }
 }
@@ -254,7 +257,9 @@ fn reach(was: Option<Wire>, s: Seen) -> Option<Wire> {
     }
     match s.mode {
         0 if was == Some(Wire::Usb) || s.usb_ready => Some(Wire::Usb),
-        2 if was == Some(Wire::Dongle) || s.status == Status::Linked => Some(Wire::Dongle),
+        2 if was == Some(Wire::Dongle) || (s.status == Status::Linked && !s.asleep) => {
+            Some(Wire::Dongle)
+        }
         _ => None,
     }
 }
@@ -664,10 +669,13 @@ impl Machine {
             "The firmware stopped. See the Emulator tab."
         } else if e.powered_off() {
             "Its battery is empty. Plug in the USB cable on the Emulator tab."
+        } else if e.restarts() > 0 {
+            "The firmware restarted itself. See the Emulator tab."
         } else {
             match e.link_mode() {
                 0 if !e.cable_plugged() => "Its USB cable is out.",
                 1 => "It is in Bluetooth mode, which has no settings, like a real one. Press Fn+T or Fn+R on it.",
+                2 if e.asleep() => "It is asleep. Press a key on it.",
                 2 => "It is in 2.4G mode and not linked.",
                 _ => "Not connected.",
             }
@@ -1056,12 +1064,12 @@ impl Machine {
         theme::check(ui, &mut p.out_of_range, "Radio out of range");
         theme::check(ui, &mut p.never_links, "Radio never links");
         let mut loss = f32::from(p.loss);
-        theme::slider(ui, "Lost frames", &mut loss, 0.0..=100.0, &|v| {
+        theme::slider(ui, "Radio loss", &mut loss, 0.0..=100.0, &|v| {
             format!("{v:.0}%")
         });
         p.loss = loss.round() as u8;
         let mut delay = f32::from(p.reply_ms);
-        theme::slider(ui, "Slow replies", &mut delay, 0.0..=1000.0, &|v| {
+        theme::slider(ui, "Radio delay", &mut delay, 0.0..=1000.0, &|v| {
             format!("{v:.0} ms")
         });
         p.reply_ms = delay.round() as u16;
@@ -1155,6 +1163,7 @@ mod tests {
             cable: true,
             usb_ready: true,
             booted: true,
+            asleep: false,
         }
     }
 
@@ -1167,6 +1176,13 @@ mod tests {
         // A lost link keeps the connection, so writes fail as they would.
         assert_eq!(reach(dongle, seen(2, Status::Lost)), dongle);
         assert_eq!(reach(None, seen(2, Status::Lost)), None);
+        // Asleep it wouldn't answer; the app connects once a key wakes it.
+        let asleep = Seen {
+            asleep: true,
+            ..seen(2, Status::Linked)
+        };
+        assert_eq!(reach(None, asleep), None);
+        assert_eq!(reach(dongle, asleep), dongle);
         assert_eq!(reach(dongle, seen(1, Status::Linked)), None);
         assert_eq!(reach(dongle, seen(0, Status::Off)), usb);
         let unplugged = Seen {
