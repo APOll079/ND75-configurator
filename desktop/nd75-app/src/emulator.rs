@@ -1195,6 +1195,9 @@ mod tests {
     #[test]
     fn problems_are_off_to_begin_with() {
         let p = Problems::default();
+        assert!(!p.drain && !p.out_of_range && !p.never_links);
+        assert!(p.stuck.is_none() && p.chatter.is_none());
+        assert_eq!((p.bounce_ms, p.loss, p.reply_ms), (0, 0, 0));
         assert!(!p.any());
         assert!(!Problems { speed: 600, ..p }.any());
         assert!(Problems { loss: 1, ..p }.any());
