@@ -12,12 +12,15 @@ pub mod usb;
 pub use devices::{Time, LCD_H, LCD_W};
 pub use transport::{Emulator, Interface};
 
+pub use board::{Access, ResetReason};
 use board::{Board, FLASH, HZ};
 use cpu::{Cpu, Fault};
 use usb::Host;
 
 /// Cycles between two looks at the USB bus (125 us).
 const BUS: u64 = HZ / 8000;
+/// The chip's boot ROM.
+const BOOT_ROM: u32 = 0x1FFF_0000;
 /// Sum of the image's 16-bit words.
 const SUM: u16 = 0x25FD;
 /// Stack and start address, the first bytes of the image.
@@ -61,6 +64,16 @@ const STATE_RAM: [usize; 16] = [
 const LINK: usize = 10;
 const RECORD: usize = 5 + PAGE;
 
+/// A reset the chip did to itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restart {
+    pub reason: ResetReason,
+    /// Emulated time since power-on.
+    pub millis: u64,
+    /// The crash that led to it, if one did.
+    pub fault: Option<Fault>,
+}
+
 pub struct Emu {
     /// The firmware as it came.
     image: Vec<u8>,
@@ -68,6 +81,11 @@ pub struct Emu {
     board: Board,
     pub host: Host,
     fault: Option<Fault>,
+    hard_fault: Option<Fault>,
+    restarts: u64,
+    last_restart: Option<Restart>,
+    /// The cycle the chip last started at.
+    started: u64,
     /// Matrix position of every key slot, 255 for none.
     slots: [u8; 256],
 }
@@ -89,6 +107,10 @@ impl Emu {
             image: firmware,
             host: Host::default(),
             fault: None,
+            hard_fault: None,
+            restarts: 0,
+            last_restart: None,
+            started: 0,
             slots,
         };
         e.reset();
@@ -111,6 +133,10 @@ impl Emu {
         self.board = b;
         self.host = Host::default();
         self.fault = None;
+        self.hard_fault = None;
+        self.restarts = 0;
+        self.last_restart = None;
+        self.started = 0;
         self.reset();
     }
 
@@ -122,7 +148,7 @@ impl Emu {
         let mut flash = self.board.flash.clone();
         // The real keyboard stores what it is doing when it goes to sleep, and
         // its battery bridges the rest. By now it has read the last state.
-        if self.millis() > 3000 && flash[STATE] == 0xA5 {
+        if (self.board.now - self.started) / (HZ / 1000) > 3000 && flash[STATE] == 0xA5 {
             for (i, a) in STATE_RAM.iter().enumerate() {
                 flash[STATE + 1 + i] = self.board.ram8(*a);
             }
@@ -227,26 +253,96 @@ impl Emu {
     }
 
     fn run_to(&mut self, stop: u64) -> Result<(), Fault> {
-        let (cpu, b) = (&mut self.cpu, &mut self.board);
-        while b.now < stop {
+        while self.board.now < stop {
+            let (cpu, b) = (&mut self.cpu, &mut self.board);
             if b.now >= b.next {
                 b.events();
+                if let Some(reason) = b.reset {
+                    self.restart(reason);
+                    continue;
+                }
             }
-            if cpu.ipsr == 0 && b.exception_waits() {
-                cpu.waiting = false;
-                if !cpu.primask {
-                    if let Some(n) = b.take_exception() {
-                        b.now += u64::from(cpu.exception(b, n)?);
+            if b.exception_waits() {
+                match cpu.take_exception(b) {
+                    Ok(cycles) => b.now += u64::from(cycles),
+                    Err(f) => {
+                        self.crash(f)?;
+                        continue;
                     }
                 }
             }
-            if cpu.waiting {
+            if cpu.waiting || cpu.locked {
                 b.now = b.next.clamp(b.now + 1, stop);
                 continue;
             }
-            b.now += u64::from(cpu.step(b)?);
+            match cpu.step(b) {
+                Ok(cycles) => b.now += u64::from(cycles),
+                Err(f) => self.crash(f)?,
+            }
         }
         Ok(())
+    }
+
+    /// A fault: HardFault, or lockup if it can't be taken. An error stops the
+    /// emulator, for what nothing would recover from.
+    #[cold]
+    fn crash(&mut self, mut f: Fault) -> Result<(), Fault> {
+        if (BOOT_ROM..BOOT_ROM + 0x1000).contains(&f.pc) {
+            f.what = "entered the boot ROM, which is not emulated".into();
+            return Err(f);
+        }
+        match self.cpu.hard_fault(&mut self.board) {
+            Ok(cycles) => {
+                self.board.now += u64::from(cycles);
+                self.hard_fault = Some(f);
+                Ok(())
+            }
+            Err(_) => {
+                self.cpu.locked = true;
+                self.hard_fault = Some(f.clone());
+                // Only the watchdog gets a real chip out of this.
+                if self.board.watchdog_running() {
+                    Ok(())
+                } else {
+                    f.what = format!("locked up: {}", f.what);
+                    Err(f)
+                }
+            }
+        }
+    }
+
+    fn restart(&mut self, reason: ResetReason) {
+        self.restarts += 1;
+        self.last_restart = Some(Restart {
+            reason,
+            millis: self.millis(),
+            fault: self.hard_fault.take(),
+        });
+        self.board.reset_chip();
+        self.started = self.board.now;
+        self.reset();
+    }
+
+    /// How often the chip has reset itself since power-on.
+    pub fn restarts(&self) -> u64 {
+        self.restarts
+    }
+
+    /// The last time the chip reset itself, and why.
+    pub fn last_restart(&self) -> Option<&Restart> {
+        self.last_restart.as_ref()
+    }
+
+    /// A crash since the chip last started that the firmware's HardFault
+    /// handler was given.
+    pub fn hard_fault(&self) -> Option<&Fault> {
+        self.hard_fault.as_ref()
+    }
+
+    /// Peripheral registers the firmware used that the emulator only stores:
+    /// what they would do on the keyboard does not happen here.
+    pub fn unmodeled(&self) -> Vec<Access> {
+        self.board.unmodeled().copied().collect()
     }
 
     /// Press or release a key by its slot in the key map.
