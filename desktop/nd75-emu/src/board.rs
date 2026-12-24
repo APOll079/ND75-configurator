@@ -3,7 +3,10 @@
 
 use crate::cpu::Bus;
 use crate::devices::{FlashChip, I2c, Lcd};
+use crate::leds::{self, Leds};
+use crate::matrix::Matrix;
 use crate::pictures;
+use crate::power::Load;
 use std::collections::VecDeque;
 
 pub const FLASH: usize = 0x4_0000;
@@ -32,8 +35,11 @@ const IRQ_SCAN: u32 = 19;
 /// Port 0, 1 and 3 edges; armed for waking up.
 const IRQ_PINS: [u32; 3] = [31, 30, 28];
 
-/// The column the scan is at.
-const COLUMN: usize = 0x17E;
+/// The screen backlight, P0.16: high is on (the firmware sets it after
+/// turning the display on).
+const BACKLIGHT: u32 = 16;
+/// How often the battery is looked at.
+const POWER: u64 = HZ / 10;
 /// Row inputs: port and pin.
 const ROWS: [(u32, u32); 6] = [(P1, 14), (P1, 15), (P1, 19), (P3, 19), (P0, 19), (P0, 18)];
 
@@ -62,9 +68,9 @@ pub struct Board {
     pub lcd: Lcd,
     pub chip: FlashChip,
     pub i2c: I2c,
-    /// Pressed matrix positions, column * 8 + row.
-    pub pressed: Vec<u8>,
-    pub charging: bool,
+    pub matrix: Matrix,
+    pub leds: Leds,
+    power_at: u64,
     enabled: u32,
     pending: u32,
     pub tick_pending: bool,
@@ -127,9 +133,10 @@ impl Board {
             regs: Regs::default(),
             lcd: Lcd::default(),
             chip: pictures::chip(),
-            i2c: I2c::new(80),
-            pressed: Vec::new(),
-            charging: false,
+            i2c: I2c::default(),
+            matrix: Matrix::default(),
+            leds: Leds::default(),
+            power_at: POWER,
             enabled: 0,
             pending: 0,
             tick_pending: false,
@@ -157,6 +164,38 @@ impl Board {
 
     pub fn usb_pull_up(&self) -> bool {
         self.reg(USB + 0x10) >> 29 & 1 != 0
+    }
+
+    pub fn backlight(&self) -> bool {
+        self.pin(P0, BACKLIGHT)
+    }
+
+    fn power_step(&mut self) {
+        self.power_at += POWER;
+        let load = Load {
+            // The firmware stops the system timer before it sleeps.
+            asleep: self.tick_at == NEVER,
+            led_duty: self.leds.total(self.now),
+            backlight: self.backlight(),
+            link: self.ram[0xDE],
+        };
+        self.i2c.power.step(POWER as f64 / HZ as f64, load);
+        if self.i2c.power.off {
+            // Nothing is lit or shown without power.
+            self.leds = Leds::default();
+            self.lcd.lose_power();
+            *self.regs.slot(P0) &= !(1 << BACKLIGHT);
+        }
+    }
+
+    /// Time passing with the battery empty: only the charger and the clock
+    /// chip (assumed to have power still) carry on.
+    pub fn run_off(&mut self, end: u64) {
+        while self.second_at <= end {
+            self.second_at += HZ;
+            self.i2c.time.tick();
+        }
+        self.now = self.now.max(end);
     }
 
     fn reg(&self, a: u32) -> u32 {
@@ -210,6 +249,9 @@ impl Board {
             self.second_at += HZ;
             self.i2c.time.tick();
         }
+        if now >= self.power_at {
+            self.power_step();
+        }
         if self.dma.is_some_and(|d| now >= d.0) {
             self.picture_done();
         }
@@ -218,6 +260,7 @@ impl Board {
             self.tick_at,
             self.scan_at,
             self.second_at,
+            self.power_at,
             self.dma.map_or(NEVER, |d| d.0),
             self.uart.shift.map_or(NEVER, |s| s.1),
             if self.uart.rx.is_empty() {
@@ -313,12 +356,12 @@ impl Board {
 
     fn port_in(&self, port: u32) -> u32 {
         let mut v = self.reg(port);
-        let col = self.ram[COLUMN];
-        for (r, (p, bit)) in ROWS.iter().enumerate() {
-            if *p == port {
-                v &= !(1 << bit);
-                if self.pressed.contains(&(col * 8 + r as u8)) {
-                    v |= 1 << bit;
+        let driven = |p: u32, bit: u32| self.pin(p, bit) && self.reg(p + 4) >> bit & 1 != 0;
+        if ROWS.iter().any(|r| r.0 == port) {
+            let high = self.matrix.rows(self.now, driven);
+            for (r, (p, bit)) in ROWS.iter().enumerate() {
+                if *p == port {
+                    v = v & !(1 << bit) | u32::from(high >> r & 1) << bit;
                 }
             }
         }
@@ -326,19 +369,25 @@ impl Board {
             v = v & !(1 << 15) | (self.i2c.data() as u32) << 15;
         }
         if port == P1 {
-            v = v & !(3 << 16) | (self.charging as u32) << 16 | (self.charging as u32) << 17;
-            if self.i2c.battery < 100 {
-                v &= !(1 << 16);
-            }
+            let (cable, full) = self.i2c.power.pins();
+            v = v & !(3 << 16) | u32::from(full) << 16 | u32::from(cable) << 17;
         }
         v
     }
 
     fn port_changed(&mut self, port: u32, old: u32) {
+        let rose = self.reg(port) & !old & leds::row_mask(port);
+        if rose != 0 {
+            let regs = &self.regs;
+            self.leds.rows_on(port, rose, self.now, |a| regs.get(a));
+        }
         if port != P0 {
             return;
         }
         let v = self.reg(P0);
+        if (old ^ v) >> BACKLIGHT & 1 != 0 {
+            self.lcd.generation += 1;
+        }
         match (old >> 13 & 1, v >> 13 & 1) {
             (1, 0) => self.chip.select(),
             (0, 1) => self.chip.deselect(),

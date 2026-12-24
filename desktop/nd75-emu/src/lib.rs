@@ -5,17 +5,23 @@
 pub mod board;
 pub mod cpu;
 pub mod devices;
+mod leds;
+mod matrix;
 mod pictures;
+mod power;
 mod transport;
 pub mod usb;
 
 pub use devices::{Time, LCD_H, LCD_W};
+pub use power::{Battery, CAPACITY_MAH};
 pub use transport::{Emulator, Interface};
 
 use board::{Board, FLASH, HZ};
 use cpu::{Cpu, Fault};
 use usb::Host;
 
+/// A screen with its light off.
+static BLACK: [u16; LCD_W * LCD_H] = [0; LCD_W * LCD_H];
 /// Cycles between two looks at the USB bus (125 us).
 const BUS: u64 = HZ / 8000;
 /// Sum of the image's 16-bit words.
@@ -101,13 +107,16 @@ impl Emu {
         self.cpu.reset(w(0), w(4));
     }
 
-    /// Off and on again: what is in flash stays.
+    /// Off and on again: what is in flash stays. The battery, the clock and
+    /// the switches stay as they are.
     pub fn power_cycle(&mut self) {
         let mut b = Board::new(std::mem::take(&mut self.board.flash));
         b.chip = std::mem::take(&mut self.board.chip);
         b.i2c.time = self.board.i2c.time;
-        b.i2c.battery = self.board.i2c.battery;
-        b.charging = self.board.charging;
+        b.i2c.power = std::mem::take(&mut self.board.i2c.power);
+        b.i2c.power.off = false;
+        b.matrix = std::mem::take(&mut self.board.matrix);
+        b.matrix.restart();
         self.board = b;
         self.host = Host::default();
         self.fault = None;
@@ -122,7 +131,7 @@ impl Emu {
         let mut flash = self.board.flash.clone();
         // The real keyboard stores what it is doing when it goes to sleep, and
         // its battery bridges the rest. By now it has read the last state.
-        if self.millis() > 3000 && flash[STATE] == 0xA5 {
+        if self.millis() > 3000 && flash[STATE] == 0xA5 && !self.powered_off() {
             for (i, a) in STATE_RAM.iter().enumerate() {
                 flash[STATE + 1 + i] = self.board.ram8(*a);
             }
@@ -190,9 +199,44 @@ impl Emu {
         self.board.i2c.time
     }
 
+    /// The battery's level, as the keyboard shows it, and whether the charger
+    /// cable is in. The level stays there unless [`Self::set_battery_drain`]
+    /// is on.
     pub fn set_battery(&mut self, percent: u8, charging: bool) {
-        self.board.i2c.battery = percent.min(100);
-        self.board.charging = charging;
+        self.board.i2c.power.set_percent(percent);
+        self.board.i2c.power.charging = charging;
+    }
+
+    /// Lets the level fall with what the keyboard draws, or rise while the
+    /// cable is in. When it is empty without the cable the keyboard is off
+    /// until the cable is back.
+    pub fn set_battery_drain(&mut self, on: bool) {
+        self.board.i2c.power.drain = on;
+    }
+
+    /// How many seconds the battery lives through in one of the keyboard's.
+    pub fn set_battery_speed(&mut self, times: f64) {
+        self.board.i2c.power.speed = times.max(0.0);
+    }
+
+    /// Level, voltage and current.
+    pub fn battery(&self) -> Battery {
+        self.board.i2c.power.battery()
+    }
+
+    /// What the gauge says the cell's temperature is.
+    pub fn set_temperature(&mut self, celsius: f64) {
+        self.board.i2c.power.celsius = celsius;
+    }
+
+    /// Fault: the battery gauge does not answer.
+    pub fn set_gauge_missing(&mut self, missing: bool) {
+        self.board.i2c.power.gauge_missing = missing;
+    }
+
+    /// The battery ran out.
+    pub fn powered_off(&self) -> bool {
+        self.board.i2c.power.off
     }
 
     /// Why it stopped, if it did.
@@ -213,9 +257,23 @@ impl Emu {
         self.run(ms * HZ / 1000);
     }
 
+    /// As [`Self::run_ms`], for finer timing.
+    pub fn run_us(&mut self, us: u64) {
+        self.run(us * HZ / 1_000_000);
+    }
+
     fn run(&mut self, cycles: u64) {
-        let end = self.board.now + cycles;
+        let mut end = self.board.now + cycles;
+        if self.powered_off() && self.board.i2c.power.charging {
+            // The cable is back: it starts afresh, and time with it.
+            self.power_cycle();
+            end = cycles;
+        }
         while self.board.now < end && self.fault.is_none() {
+            if self.powered_off() {
+                self.board.run_off(end);
+                break;
+            }
             if self.cpu.ipsr == 0 && !self.board.exception_waits() {
                 self.host.poll(&mut self.board);
             }
@@ -251,24 +309,51 @@ impl Emu {
 
     /// Press or release a key by its slot in the key map.
     pub fn key(&mut self, slot: usize, down: bool) {
-        let p = self.slots.get(slot).copied().unwrap_or(255);
-        if p == 255 {
+        let Some(p) = self.position(slot) else {
             return;
-        }
-        self.board.pressed.retain(|q| *q != p);
-        if down {
-            self.board.pressed.push(p);
-        }
+        };
+        self.board.matrix.key(p, down, self.board.now);
+        self.wake();
+    }
+
+    pub fn release_all(&mut self) {
+        self.board.matrix.release_all();
+    }
+
+    fn wake(&mut self) {
         if self.cpu.waiting {
             self.board.keys_changed();
         }
     }
 
-    pub fn release_all(&mut self) {
-        self.board.pressed.clear();
+    /// Makes every contact bounce for `ms` as it closes and opens; 0 for none.
+    /// The same seed bounces the same way.
+    pub fn set_bounce(&mut self, ms: f64, seed: u64) {
+        let cycles = (ms.max(0.0) * HZ as f64 / 1000.0) as u64;
+        self.board.matrix.set_bounce(cycles, seed);
     }
 
-    /// The colour of a key's light, by its slot in the per-key page.
+    /// Fault: a key that stays down.
+    pub fn set_stuck(&mut self, slot: usize, stuck: bool) {
+        if let Some(p) = self.position(slot) {
+            self.board.matrix.stick(p, stuck, self.board.now);
+            self.wake();
+        }
+    }
+
+    /// Fault: a worn switch that loses contact while it is held.
+    pub fn set_chatter(&mut self, slot: usize, chatters: bool) {
+        if let Some(p) = self.position(slot) {
+            self.board.matrix.chatter(p, chatters);
+        }
+    }
+
+    fn position(&self, slot: usize) -> Option<u8> {
+        self.slots.get(slot).copied().filter(|p| *p != 255)
+    }
+
+    /// The colour of a key's light, by its slot in the per-key page: how long
+    /// its three PWM outputs are on, 255 being all of its turn.
     pub fn light(&self, slot: usize) -> [u8; 3] {
         let led = self
             .board
@@ -276,15 +361,24 @@ impl Emu {
             .get(0x15120 + slot)
             .map_or(255, |l| usize::from(*l));
         // 108 means no light; the tables hold 147.
-        if led == 108 || led >= 147 || self.asleep() {
+        if led == 108 || led >= 147 {
             return [0; 3];
         }
-        [0x179C, 0x18C2, 0x19E8].map(|a| self.board.ram16(a + 2 * led).min(255) as u8)
+        self.board.leds.colour(led, self.board.now)
     }
 
-    /// The screen as RGB565, row by row.
+    /// Whether the screen's light is on.
+    pub fn backlight(&self) -> bool {
+        self.board.backlight()
+    }
+
+    /// The screen as RGB565, row by row; black while it is off.
     pub fn screen(&self) -> &[u16] {
-        &self.board.lcd.fb
+        if self.board.backlight() && self.board.lcd.visible() {
+            &self.board.lcd.fb
+        } else {
+            &BLACK
+        }
     }
 
     /// Changes whenever the screen does.
