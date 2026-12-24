@@ -2,8 +2,8 @@
 //! 9b). 32-byte frames: `[0]` command, `[1]` length, `[2]` chunk, `[3..30]`
 //! data, `[31]` sum of bytes 0..30. Only the two read commands the Windows
 //! driver uses are here: device info (0x02) and battery percent (0x20).
-use crate::{Error, Result};
-use hidapi::{HidApi, HidDevice};
+use crate::{Error, Result, Transport};
+use hidapi::HidApi;
 use std::time::Duration;
 
 /// (vendor, product) pairs seen: the driver's dongle and the Microdia one.
@@ -122,7 +122,7 @@ pub fn music_frame(lit: u8, rest: u8, levels: &[u8; MUSIC_COLUMNS]) -> [u8; 33] 
     f
 }
 
-/// A frame with report id 0 in front, ready for `HidDevice::write`.
+/// A frame with report id 0 in front, as hidapi writes it.
 pub fn frame(cmd: u8, len: u8) -> [u8; 33] {
     let mut f = [0u8; 33];
     f[1] = cmd;
@@ -163,7 +163,7 @@ fn resend<T>(
 }
 
 pub struct Dongle {
-    dev: HidDevice,
+    dev: Box<dyn Transport>,
     /// When the keyboard last answered. Its idle timer (60 s at the shortest)
     /// is reset by every command frame except battery and music bars.
     last_contact: std::time::Instant,
@@ -197,18 +197,25 @@ impl Dongle {
                     && d.interface_number() == INTERFACE
             })
             .ok_or(Error::NotFound)?;
-        let dev = info.open_device(&api).map_err(|e| {
-            let m = e.to_string();
-            if m.to_lowercase().contains("permission denied") {
-                Error::Permission
-            } else {
-                Error::Io(m)
-            }
-        })?;
-        Ok(Self {
+        Ok(Self::over(crate::hid::open(info, &api)?))
+    }
+
+    /// A dongle behind an already open config interface.
+    pub fn over(dev: Box<dyn Transport>) -> Self {
+        Self {
             dev,
             last_contact: std::time::Instant::now(),
-        })
+        }
+    }
+
+    /// Sends one frame; the report id in front is hidapi's business.
+    fn send(&mut self, f: &[u8; 33]) -> Result<()> {
+        self.dev.send_output(&f[1..])
+    }
+
+    /// The next report that comes in within `ms`.
+    fn receive(&mut self, ms: u64) -> Result<Option<Vec<u8>>> {
+        self.dev.read_input(Duration::from_millis(ms))
     }
 
     /// Before a write: if the keyboard hasn't answered for a while, ask once
@@ -243,20 +250,16 @@ impl Dongle {
     /// Writes one command and waits for its echo, as the driver does: up to
     /// 20 reads, 10 ms apart. Returns the 32-byte reply.
     fn ask(&mut self, cmd: u8, len: u8) -> Result<[u8; 32]> {
-        self.dev
-            .write(&frame(cmd, len))
-            .map_err(|e| Error::Io(e.to_string()))?;
+        self.send(&frame(cmd, len))?;
         for _ in 0..20 {
-            let mut buf = [0u8; 64];
-            match self.dev.read_timeout(&mut buf, 10) {
-                Ok(n) if n >= 32 && reply_ok(&buf[..n], cmd, len) => {
+            match self.receive(10)? {
+                Some(buf) if reply_ok(&buf, cmd, len) => {
                     let mut r = [0u8; 32];
                     r.copy_from_slice(&buf[..32]);
                     self.last_contact = std::time::Instant::now();
                     return Ok(r);
                 }
-                Ok(_) => {}
-                Err(e) => return Err(Error::Io(e.to_string())),
+                _ => {}
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -272,17 +275,15 @@ impl Dongle {
         f[2] = 1;
         f[4..32].copy_from_slice(&page[..28]);
         f[32] = f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b));
-        self.dev.write(&f).map_err(|e| Error::Io(e.to_string()))?;
+        self.send(&f)?;
         for _ in 0..20 {
-            let mut buf = [0u8; 64];
-            match self.dev.read_timeout(&mut buf, 10) {
-                Ok(n) if n >= 32 && buf[0] == CMD_RGB => {
+            match self.receive(10)? {
+                Some(buf) if buf.len() >= 32 && buf[0] == CMD_RGB => {
                     let mut r = [0u8; 32];
                     r.copy_from_slice(&buf[..32]);
                     return Ok(r);
                 }
-                Ok(_) => {}
-                Err(e) => return Err(Error::Io(e.to_string())),
+                _ => {}
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -293,17 +294,16 @@ impl Dongle {
     /// bytes, as the driver does: `tries` reads, 10 ms apart (frames that
     /// erase flash need many). On failure the message says what came back.
     fn send_acked(&mut self, f: &[u8; 33], tries: usize, what: &str) -> Result<()> {
-        self.dev.write(f).map_err(|e| Error::Io(e.to_string()))?;
+        self.send(f)?;
         let mut seen: Vec<String> = Vec::new();
         for _ in 0..tries {
-            let mut buf = [0u8; 64];
-            match self.dev.read_timeout(&mut buf, 10) {
-                Ok(n) if n >= 32 && buf[..3] == f[1..4] => {
+            match self.receive(10)? {
+                Some(buf) if buf.len() >= 32 && buf[..3] == f[1..4] => {
                     self.last_contact = std::time::Instant::now();
                     return Ok(());
                 }
-                Ok(n) if n > 0 => {
-                    let h: String = buf[..6.min(n)]
+                Some(buf) => {
+                    let h: String = buf[..6.min(buf.len())]
                         .iter()
                         .map(|b| format!("{b:02x} "))
                         .collect();
@@ -311,8 +311,7 @@ impl Dongle {
                         seen.push(h);
                     }
                 }
-                Ok(_) => {}
-                Err(e) => return Err(Error::Io(e.to_string())),
+                _ => {}
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -386,11 +385,8 @@ impl Dongle {
     /// One bars frame. The reply (an echo) is read if it is there but not
     /// waited for. Returns an error only when the write itself fails.
     pub fn write_music(&mut self, lit: u8, rest: u8, levels: &[u8; MUSIC_COLUMNS]) -> Result<()> {
-        self.dev
-            .write(&music_frame(lit, rest, levels))
-            .map_err(|e| Error::Io(e.to_string()))?;
-        let mut buf = [0u8; 64];
-        let _ = self.dev.read_timeout(&mut buf, 5);
+        self.send(&music_frame(lit, rest, levels))?;
+        let _ = self.receive(5);
         Ok(())
     }
 

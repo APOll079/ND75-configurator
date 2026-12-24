@@ -2,10 +2,13 @@
 //! `ND75_FIRMWARE` set and `-- --include-ignored`.
 
 use nd75_emu::{find_firmware, Conditions, Emu, Emulator, Status};
-use nd75_protocol::dongle::{self, page_frames, reply_ok};
+use nd75_protocol::dongle::{self, page_frames, reply_ok, Dongle};
 use nd75_protocol::input::parse_report;
 use nd75_protocol::keymap::{encode_binding, patch_slot, read_slot_bytes};
+use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep, StepKind};
+use nd75_protocol::rgb::{RgbState, DEFAULT_RGB_STATE};
 use nd75_protocol::settings_page::{sleep_preset, with_debounce, with_sleep};
+use nd75_protocol::shadow::Shadow;
 use nd75_protocol::{KeyBinding, Layer, Nd75Device, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -579,4 +582,52 @@ fn a_sleeping_keyboard_does_not_hear_the_dongle() {
     b.emu.dongle_write(&info).unwrap();
     b.emu.run_ms(100);
     assert!(b.emu.dongle_read().is_some());
+}
+
+/// The app's own way over 2.4G: writes over the dongle, the reads of the
+/// same pages from the copy saved over USB.
+#[test]
+#[ignore = "needs ND75_FIRMWARE"]
+fn the_apps_2_4g_device_writes_every_page() {
+    let path = std::env::temp_dir().join(format!("nd75-emu-shadow-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let b = board();
+    let firmware = b.firmware.clone();
+    let k = Running::new(b.emu);
+    let (control, screen) = k.emu.open();
+    let mut usb = Nd75Device::new(control, Some(screen));
+    usb.set_shadow(Shadow::load(path.clone()));
+    usb.firmware_version().unwrap();
+    let base = usb.read_keymap_raw(Layer::Base).unwrap();
+    usb.read_settings_page().unwrap();
+
+    k.chord(&firmware, R);
+    let link = Dongle::over(k.emu.open_dongle());
+    let mut air = Nd75Device::new_radio(link, Shadow::load(path.clone()));
+    assert!(air.firmware_version().is_ok());
+    assert!(air.radio_battery_percent().unwrap().is_some());
+    let a = slot(&firmware, A);
+    let map = patch_slot(&base, a, encode_binding(&KeyBinding::key(5)));
+    air.write_keymap_raw(Layer::Base, &map).unwrap();
+    let state = RgbState {
+        brightness: 2,
+        ..DEFAULT_RGB_STATE
+    };
+    air.set_rgb_state(&state).unwrap();
+    let step = |down| MacroStep {
+        kind: StepKind::Key,
+        usage: 4,
+        down,
+        delay: 2,
+    };
+    let macros = encode_macros(&[vec![step(true), step(false)]]).unwrap();
+    air.write_macros(&macros).unwrap();
+
+    k.chord(&firmware, T);
+    k.run(2000);
+    assert_eq!(usb.read_keymap_raw(Layer::Base).unwrap(), map);
+    assert_eq!(usb.read_rgb_state().unwrap().brightness, 2);
+    let back = decode_macros(&usb.read_macros().unwrap()).unwrap();
+    assert_eq!(back, decode_macros(&macros).unwrap());
+    let _ = std::fs::remove_file(&path);
 }

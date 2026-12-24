@@ -64,6 +64,11 @@ impl Transport for HidTransport {
     }
 }
 
+pub(crate) fn open(info: &DeviceInfo, api: &HidApi) -> Result<Box<dyn Transport>> {
+    let dev = info.open_device(api).map_err(map_err)?;
+    Ok(Box::new(HidTransport { dev }))
+}
+
 fn pick<'a>(infos: &[&'a DeviceInfo], page: u16, usage: u16) -> Option<&'a DeviceInfo> {
     infos
         .iter()
