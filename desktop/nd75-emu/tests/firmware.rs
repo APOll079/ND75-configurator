@@ -1,5 +1,5 @@
 //! Runs the real firmware. Set `ND75_FIRMWARE` to the V1.03 image (or the
-//! updater that carries it); without it these tests do nothing.
+//! updater that carries it) and run with `-- --include-ignored`.
 
 use nd75_emu::{find_firmware, Emu, Emulator, LCD_H, LCD_W};
 use nd75_protocol::config::{time_sync_payload, ClockTime};
@@ -43,8 +43,8 @@ struct Board {
     firmware: Vec<u8>,
 }
 
-fn board() -> Option<Board> {
-    let path = std::env::var_os("ND75_FIRMWARE")?;
+fn board() -> Board {
+    let path = std::env::var_os("ND75_FIRMWARE").expect("set ND75_FIRMWARE");
     let file = std::fs::read(path).expect("ND75_FIRMWARE cannot be read");
     let firmware = find_firmware(&file).expect("no V1.03 image in ND75_FIRMWARE");
     let mut emu = Emu::new(firmware.clone());
@@ -52,7 +52,7 @@ fn board() -> Option<Board> {
     let mut b = Board { emu, firmware };
     b.drain();
     b.ok();
-    Some(b)
+    b
 }
 
 fn slot(firmware: &[u8], (column, row): (usize, usize)) -> usize {
@@ -66,6 +66,7 @@ impl Board {
 
     fn ok(&self) {
         assert_eq!(self.emu.stopped(), None);
+        assert_eq!(self.emu.restarts(), 0);
     }
 
     fn drain(&mut self) {
@@ -172,8 +173,9 @@ fn boot_report(modifiers: u8, keys: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn key_presses_reach_the_computer() {
-    let Some(mut b) = board() else { return };
+    let mut b = board();
     b.press(A);
     assert_eq!(b.reports(1), [boot_report(0, &[4])]);
     b.release(A);
@@ -196,8 +198,9 @@ fn key_presses_reach_the_computer() {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn many_keys_at_once() {
-    let Some(mut b) = board() else { return };
+    let mut b = board();
     for k in TOP {
         b.press(k);
     }
@@ -223,8 +226,9 @@ fn many_keys_at_once() {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn device_info_and_keymap() {
-    let Some(b) = board() else { return };
+    let b = board();
     let mut l = b.live();
     let info = l.device.firmware_version().unwrap();
     assert_eq!(
@@ -246,8 +250,9 @@ fn device_info_and_keymap() {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn lighting_and_per_key_colours() {
-    let Some(b) = board() else { return };
+    let b = board();
     let mut l = b.live();
     let green = RgbState {
         mode: 0,
@@ -301,8 +306,9 @@ fn step(usage: u8, down: bool) -> MacroStep {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn macros() {
-    let Some(b) = board() else { return };
+    let b = board();
     let mut l = b.live();
     let typed = vec![
         step(11, true),
@@ -334,8 +340,9 @@ fn macros() {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn settings_clock_and_power_cycle() {
-    let Some(b) = board() else { return };
+    let b = board();
     let mut l = b.live();
     assert_eq!(l.device.set_debounce(4).unwrap(), 4);
     assert_eq!(l.device.set_sleep(1).unwrap(), 1);
@@ -387,8 +394,9 @@ fn settings_clock_and_power_cycle() {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn a_new_keyboard_takes_over_the_memory() {
-    let Some(b) = board() else { return };
+    let b = board();
     let mut l = b.live();
     let green = RgbState {
         mode: 0,
@@ -432,8 +440,9 @@ fn shows(l: &Live, want: &[u16]) -> bool {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn screen_upload() {
-    let Some(b) = board() else { return };
+    let b = board();
     let mut l = b.live();
     let (bytes, one) = frame(0);
     assert_eq!(bytes.len(), FRAME_BYTES);
@@ -463,8 +472,9 @@ fn screen_upload() {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn the_radio_link() {
-    let Some(mut b) = board() else { return };
+    let mut b = board();
     b.press(FN);
     b.press(R);
     b.release(R);
@@ -503,8 +513,9 @@ fn the_radio_link() {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn every_effect_runs() {
-    let Some(b) = board() else { return };
+    let b = board();
     let mut l = b.live();
     for mode in 0..20 {
         let state = RgbState {
@@ -525,8 +536,9 @@ fn every_effect_runs() {
 }
 
 #[test]
+#[ignore = "needs ND75_FIRMWARE"]
 fn a_minute_of_random_keys() {
-    let Some(mut b) = board() else { return };
+    let mut b = board();
     let start = b.emu.millis();
     let mut seed = 0x1234_5678_u32;
     let mut random = |n: u32| {

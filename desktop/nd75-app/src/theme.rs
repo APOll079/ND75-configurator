@@ -805,7 +805,9 @@ pub fn slider(
     let mut changed = false;
     ui.horizontal(|ui| {
         label_cell(ui, label);
-        let (rect, r) = ui.allocate_exact_size(Vec2::new(200.0, CTL_H), Sense::click_and_drag());
+        // Shorter in a narrow panel, to leave room for the value.
+        let w = (ui.available_width() - 64.0).clamp(80.0, 200.0);
+        let (rect, r) = ui.allocate_exact_size(Vec2::new(w, CTL_H), Sense::click_and_drag());
         let (x0, x1) = (rect.left() + 7.0, rect.right() - 7.0);
         if let Some(p) = r.interact_pointer_pos() {
             let v = lo + ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0) * (hi - lo);

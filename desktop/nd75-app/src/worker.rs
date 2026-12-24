@@ -47,8 +47,12 @@ pub enum Cmd {
     Connect {
         fake: bool,
     },
-    /// Use an emulated keyboard.
+    /// Use an emulated keyboard over its cable.
     ConnectEmulator(nd75_emu::Emulator),
+    /// Use an emulated keyboard through its emulated dongle.
+    ConnectEmulatorRadio(nd75_emu::Emulator),
+    /// The emulated keyboard can't be reached just now; it is still in use.
+    EmulatorAway,
     /// Link through the 2.4G dongle: writes go over the radio, reads come
     /// from the saved copy the USB sessions keep.
     ConnectRadio,
@@ -222,6 +226,8 @@ pub enum Event {
     },
     ConnectFailed(String),
     Disconnected,
+    /// Answer to `Cmd::EmulatorAway`.
+    Away,
     /// The keyboard was unplugged; the worker reconnects by itself when it is back.
     Lost,
     Read(Result<(Box<Layer9>, Box<Layer9>), String>),
@@ -369,6 +375,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
     // The 2.4G dongle is read every DONGLE_EVERY, whether or not the keyboard is on USB.
     let mut dongle_due = Some(Instant::now());
     let mut dongle_seen = false;
+    // An emulated keyboard is in use: no real dongle is opened then.
+    let mut emulating = false;
     // Watching a real keyboard: when to look again, and whether it went away.
     let mut watch_due: Option<Instant> = None;
     let mut lost = false;
@@ -449,15 +457,29 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
         if let Some(cmd) = cmd {
             let connecting = matches!(
                 cmd,
-                Cmd::Connect { .. } | Cmd::ConnectRadio | Cmd::ConnectEmulator(_)
+                Cmd::Connect { .. }
+                    | Cmd::ConnectRadio
+                    | Cmd::ConnectEmulator(_)
+                    | Cmd::ConnectEmulatorRadio(_)
             );
+            match &cmd {
+                Cmd::ConnectEmulator(_) | Cmd::ConnectEmulatorRadio(_) | Cmd::EmulatorAway => {
+                    emulating = true;
+                }
+                Cmd::Connect { .. } | Cmd::ConnectRadio | Cmd::Disconnect => emulating = false,
+                _ => {}
+            }
             match &cmd {
                 Cmd::Connect { fake } => {
                     lost = false;
                     watch_due = (!fake).then(|| Instant::now() + WATCH_EVERY);
                 }
                 // The USB presence watch doesn't apply to these.
-                Cmd::ConnectRadio | Cmd::ConnectEmulator(_) | Cmd::Disconnect => {
+                Cmd::ConnectRadio
+                | Cmd::ConnectEmulator(_)
+                | Cmd::ConnectEmulatorRadio(_)
+                | Cmd::EmulatorAway
+                | Cmd::Disconnect => {
                     lost = false;
                     watch_due = None;
                 }
@@ -520,6 +542,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
             // interleaves with a page write from a second handle.
             let read = match dev.as_mut().filter(|d| d.is_radio()) {
                 Some(d) => d.radio_battery_percent(),
+                None if emulating => Err(nd75_protocol::Error::NotFound),
                 None => nd75_protocol::dongle::Dongle::open().and_then(|mut g| g.battery_percent()),
             };
             match read {
@@ -576,31 +599,33 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                     Err(e) => emit(Event::ConnectFailed(e)),
                 }
             }
-            // No saved copy for 2.4G here: that one is of the real keyboard.
+            // Its own saved copy for 2.4G, never the real keyboard's.
             Cmd::ConnectEmulator(e) => {
                 *dev = None;
                 keep.forget_sent();
                 let (control, screen) = e.open();
-                connected(Nd75Device::new(control, Some(screen)), false, dev, emit);
+                let mut d = Nd75Device::new(control, Some(screen));
+                d.set_shadow(Shadow::load(emulator_shadow_path()));
+                connected(d, false, dev, emit);
+            }
+            Cmd::ConnectEmulatorRadio(e) => {
+                *dev = None;
+                keep.forget_sent();
+                let g = nd75_protocol::dongle::Dongle::over(e.open_dongle());
+                let d = Nd75Device::new_radio(g, Shadow::load(emulator_shadow_path()));
+                // Just after linking the first frame can go unanswered.
+                connected_radio(d, 3, dev, emit);
+            }
+            Cmd::EmulatorAway => {
+                *dev = None;
+                keep.forget_sent();
+                emit(Event::Away);
             }
             Cmd::ConnectRadio => {
                 *dev = None;
                 keep.forget_sent();
                 match open_radio() {
-                    Ok(mut d) => match d.firmware_version() {
-                        Ok(info) => {
-                            *dev = Some(d);
-                            emit(Event::Connected {
-                                firmware: info.version,
-                                fake: false,
-                                radio: true,
-                            });
-                        }
-                        Err(nd75_protocol::Error::Timeout(_)) => emit(Event::ConnectFailed(
-                            "The dongle didn't answer. Switch the keyboard to 2.4G with Fn+R and wake it with a key press.".into(),
-                        )),
-                        Err(e) => emit(Event::ConnectFailed(e.to_string())),
-                    },
+                    Ok(d) => connected_radio(d, 1, dev, emit),
                     Err(e) => emit(Event::ConnectFailed(e)),
                 }
             }
@@ -945,6 +970,36 @@ fn connected(mut d: Nd75Device, fake: bool, dev: &mut Option<Nd75Device>, emit: 
     }
 }
 
+/// Keeps a device behind a dongle that answers.
+fn connected_radio(
+    mut d: Nd75Device,
+    tries: usize,
+    dev: &mut Option<Nd75Device>,
+    emit: &dyn Fn(Event),
+) {
+    let mut answer = d.firmware_version();
+    for _ in 1..tries {
+        if answer.is_ok() {
+            break;
+        }
+        answer = d.firmware_version();
+    }
+    match answer {
+        Ok(info) => {
+            *dev = Some(d);
+            emit(Event::Connected {
+                firmware: info.version,
+                fake: false,
+                radio: true,
+            });
+        }
+        Err(nd75_protocol::Error::Timeout(_)) => emit(Event::ConnectFailed(
+            "The dongle didn't answer. Switch the keyboard to 2.4G with Fn+R and wake it with a key press.".into(),
+        )),
+        Err(e) => emit(Event::ConnectFailed(e.to_string())),
+    }
+}
+
 fn open(fake: bool) -> Result<Nd75Device, String> {
     if fake {
         let (control, screen, _state) = nd75_protocol::fake::FakeNd75::with_live();
@@ -959,6 +1014,11 @@ fn open(fake: bool) -> Result<Nd75Device, String> {
 /// The saved copy of the keyboard's pages, read over 2.4G.
 pub fn shadow_path() -> std::path::PathBuf {
     crate::paths::data_dir().join("radio_shadow.bin")
+}
+
+/// The same for the emulated keyboard.
+pub fn emulator_shadow_path() -> std::path::PathBuf {
+    crate::paths::data_dir().join("emulator_shadow.bin")
 }
 
 fn open_radio() -> Result<Nd75Device, String> {

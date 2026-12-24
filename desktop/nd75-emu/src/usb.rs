@@ -65,6 +65,8 @@ pub enum UsbFault {
     /// The keyboard answers the command with this opcode, but the answer is
     /// lost on the way.
     LoseReply(u8),
+    /// The same for the next write command, whichever it is.
+    LoseWriteReply,
     /// Data packet `n` of a write never reaches the keyboard.
     LoseData(usize),
     /// Data packet `n` of a write arrives with its first byte inverted.
@@ -281,7 +283,10 @@ impl Host {
         }
         let command = self.command;
         let lose = self
-            .take_fault(|f| (*f == UsbFault::LoseReply(command)).then_some(()))
+            .take_fault(|f| {
+                let write = *f == UsbFault::LoseWriteReply && WRITES.contains(&command);
+                (write || *f == UsbFault::LoseReply(command)).then_some(())
+            })
             .is_some();
         let id = self.control([0xA1, 1, 0, 3, CONTROL_IFACE, 0, 64, 0], None);
         if let Some(j) = self.jobs.back_mut() {
@@ -710,6 +715,11 @@ impl Emu {
     /// Make a USB transfer to come fail. See [`UsbFault`].
     pub fn arm_usb_fault(&mut self, fault: UsbFault) {
         self.host.faults.push_back(fault);
+    }
+
+    /// Forgets the armed faults that have not happened yet.
+    pub fn clear_usb_faults(&mut self) {
+        self.host.faults.clear();
     }
 
     /// Armed faults that have not happened yet.

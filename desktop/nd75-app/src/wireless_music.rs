@@ -53,7 +53,9 @@ pub struct WirelessMusic {
 }
 
 impl WirelessMusic {
-    pub fn start(lit: u8, rest: u8) -> Self {
+    /// Through the emulated keyboard's dongle when `emulator` is given, else
+    /// the real one.
+    pub fn start(lit: u8, rest: u8, emulator: Option<nd75_emu::Emulator>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let colours = Arc::new(Mutex::new((lit, rest)));
         let error = Arc::new(Mutex::new(None));
@@ -61,7 +63,7 @@ impl WirelessMusic {
         let handle = std::thread::Builder::new()
             .name("nd75-wmusic".into())
             .spawn(move || {
-                if let Err(e) = run(&st, &co) {
+                if let Err(e) = run(&st, &co, emulator) {
                     if let Ok(mut g) = er.lock() {
                         *g = Some(e);
                     }
@@ -101,10 +103,17 @@ impl Drop for WirelessMusic {
 /// How often the idle timer is reset while the bars run.
 const KEEP_AWAKE_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
-fn run(stop: &AtomicBool, colours: &Mutex<(u8, u8)>) -> Result<(), String> {
+fn run(
+    stop: &AtomicBool,
+    colours: &Mutex<(u8, u8)>,
+    emulator: Option<nd75_emu::Emulator>,
+) -> Result<(), String> {
     let shared: SharedSpectrum = Arc::new(Mutex::new(Spectrum::default()));
     let mut capture = Capture::start(shared.clone())?;
-    let mut dongle = Dongle::open().map_err(|e| e.to_string())?;
+    let mut dongle = match emulator {
+        Some(e) => Dongle::over(e.open_dongle()),
+        None => Dongle::open().map_err(|e| e.to_string())?,
+    };
     let mut fails = 0u32;
     // Music frames don't reset the keyboard's idle timer, so ask it now and
     // then or it falls asleep after its sleep time (1 minute at the shortest).

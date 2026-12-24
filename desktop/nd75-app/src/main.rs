@@ -266,6 +266,9 @@ impl App {
                     };
                     self.macros.stop_recording();
                     self.battery = None;
+                    if self.machine.is_some() && !radio {
+                        self.dongle = None;
+                    }
                     self.keymap = keymap::KeymapTab::new();
                     self.screen.forget_kept();
                     self.screen.wireless = radio;
@@ -301,6 +304,16 @@ impl App {
                     self.battery = None;
                     self.music = None;
                     self.machine = None;
+                    self.conn = Conn::Disconnected;
+                    self.screen.forget_kept();
+                    self.lighting.live.stop();
+                    self.macros.stop_recording();
+                }
+                // The emulated keyboard is still there, out of reach.
+                Event::Away => {
+                    self.battery = None;
+                    self.dongle = None;
+                    self.music = None;
                     self.conn = Conn::Disconnected;
                     self.screen.forget_kept();
                     self.lighting.live.stop();
@@ -361,7 +374,7 @@ impl App {
     }
 
     /// Runs the chosen firmware; the other tabs then work on it.
-    fn start_emulator(&mut self) {
+    fn start_emulator(&mut self, ctx: &egui::Context) {
         let before = match self.conn {
             Conn::Connected { radio: true, .. } => Some(Link::Dongle),
             Conn::Connected { .. } => Some(Link::Usb),
@@ -382,8 +395,11 @@ impl App {
         // Saves what the last one stored before the next one reads it.
         self.machine = None;
         self.music = None;
-        let m = emulator::Machine::with_memory(image);
+        let m = emulator::Machine::with_memory(image, ctx.clone());
         self.conn = Conn::Connecting;
+        // Readings of the real keyboard are not the emulated one's.
+        self.battery = None;
+        self.dongle = None;
         self.worker.send(Cmd::ConnectEmulator(m.emu.clone()));
         self.machine = Some(m);
     }
@@ -395,8 +411,59 @@ impl App {
         self.connect(link);
     }
 
+    /// Connects to the emulated keyboard the way it can be reached now.
+    fn follow_emulator(&mut self) {
+        let Some(m) = &mut self.machine else { return };
+        let wire = m.wire();
+        if m.followed == Some(wire) {
+            return;
+        }
+        m.followed = Some(wire);
+        let e = m.emu.clone();
+        self.music = None;
+        let cmd = match wire {
+            Some(emulator::Wire::Usb) => Cmd::ConnectEmulator(e),
+            Some(emulator::Wire::Dongle) => Cmd::ConnectEmulatorRadio(e),
+            None => Cmd::EmulatorAway,
+        };
+        self.conn = match wire {
+            Some(_) => Conn::Connecting,
+            None => Conn::Disconnected,
+        };
+        self.worker.send(cmd);
+    }
+
+    /// In place of the other tabs while the emulated keyboard is out of reach.
+    fn away_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(20.0);
+        ui.set_max_width(ui.available_width().min(480.0));
+        theme::panel(ui, |ui| {
+            theme::heading(ui, "Emulator");
+            let Some(m) = &mut self.machine else { return };
+            match &self.conn {
+                Conn::Connecting => {
+                    ui.label("Connecting.");
+                }
+                Conn::Failed(e) => {
+                    theme::note(ui, false, e);
+                    if theme::secondary(ui, "Try again", true).clicked() {
+                        m.followed = None;
+                        ui.ctx().request_repaint();
+                    }
+                }
+                _ => {
+                    ui.label(m.why_away());
+                }
+            }
+            if theme::primary(ui, "Open Emulator", true).clicked() {
+                self.tab = Tab::Emulator;
+            }
+        });
+    }
+
     fn connect(&mut self, link: Option<Link>) {
         self.machine = None;
+        self.music = None;
         self.conn = Conn::Connecting;
         self.worker.send(match link {
             Some(Link::Dongle) => Cmd::ConnectRadio,
@@ -436,13 +503,12 @@ impl App {
             });
         }
         match ask {
-            Some(Ask::Load) => self.start_emulator(),
+            Some(Ask::Load) => self.start_emulator(ui.ctx()),
             Some(Ask::Stop) => self.stop_emulator(),
             // If the firmware never answered before, it gets another chance.
             Some(Ask::Restarted) if !matches!(self.conn, Conn::Connected { .. }) => {
-                if let Some(m) = &self.machine {
-                    self.conn = Conn::Connecting;
-                    self.worker.send(Cmd::ConnectEmulator(m.emu.clone()));
+                if let Some(m) = &mut self.machine {
+                    m.followed = None;
                 }
             }
             _ => {}
@@ -471,7 +537,7 @@ impl App {
                 };
                 ui.label(RichText::new(name).font(semibold(15.0)).color(HEADER_TEXT));
                 ui.add_space(16.0);
-                if !connected {
+                if !connected && self.machine.is_none() {
                     // Any other tab shows the connect page.
                     if self.tab_button(ui, self.tab != Tab::Emulator, "Connect", H) {
                         self.tab = Tab::Keymap;
@@ -496,7 +562,7 @@ impl App {
                 }
                 tabs_end = ui.cursor().left();
                 theme::at_right(ui, |ui| {
-                    if header_key(ui, "Disconnect").clicked() {
+                    if connected && header_key(ui, "Disconnect").clicked() {
                         self.music = None;
                         self.worker.send(Cmd::Disconnect);
                     }
@@ -563,16 +629,23 @@ impl App {
             ui.spacing_mut().interact_size.y = 18.0;
             let radio = self.radio();
             let mut cells = Vec::new();
+            if self.machine.is_some() {
+                cells.push("Emulator".to_owned());
+                cells.push(
+                    match self.conn {
+                        Conn::Connected { radio: true, .. } => "2.4G dongle",
+                        Conn::Connected { .. } => "USB",
+                        _ => "Not connected",
+                    }
+                    .to_owned(),
+                );
+            }
             if let Conn::Connected { firmware, fake, .. } = &self.conn {
-                cells.push(if *fake {
-                    "Pretend keyboard".to_owned()
-                } else if self.machine.is_some() {
-                    "Emulator".to_owned()
-                } else if radio {
-                    "2.4G dongle".to_owned()
-                } else {
-                    "USB".to_owned()
-                });
+                if *fake {
+                    cells.push("Pretend keyboard".to_owned());
+                } else if self.machine.is_none() {
+                    cells.push(if radio { "2.4G dongle" } else { "USB" }.to_owned());
+                }
                 cells.push(format!("Firmware {firmware}"));
                 if let Some(b) = self.battery {
                     cells.push(format!("Battery {b}/5"));
@@ -634,12 +707,21 @@ impl App {
     fn radio_note(&self, ui: &mut egui::Ui) {
         theme::small(
             ui,
-            if worker::shadow_path().exists() {
+            if self.saved_copy().exists() {
                 "Last saved copy. The keyboard can't be read over 2.4G."
             } else {
                 "No saved copy yet. Connect once with the cable."
             },
         );
+    }
+
+    /// The saved copy that 2.4G reads come from.
+    fn saved_copy(&self) -> std::path::PathBuf {
+        if self.machine.is_some() {
+            worker::emulator_shadow_path()
+        } else {
+            worker::shadow_path()
+        }
     }
 
     fn wireless_music_ui(&mut self, ui: &mut egui::Ui) {
@@ -684,6 +766,7 @@ impl App {
                 Some(wireless_music::WirelessMusic::start(
                     self.music_lit,
                     self.music_rest,
+                    self.machine.as_ref().map(|m| m.emu.clone()),
                 ))
             };
         }
@@ -956,6 +1039,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.handle_events();
+        self.follow_emulator();
         leave::frame(self.background_job());
         let focused = ctx.input(|i| i.focused);
         if !focused && std::mem::replace(&mut self.focused, focused) {
@@ -1027,7 +1111,7 @@ impl eframe::App for App {
             )
             .show_separator_line(false)
             .show(ctx, |ui| self.header(ui));
-        if connected {
+        if connected || self.machine.is_some() {
             egui::TopBottomPanel::bottom("status")
                 .frame(
                     egui::Frame::new()
@@ -1035,6 +1119,8 @@ impl eframe::App for App {
                         .inner_margin(egui::Margin::symmetric(MARGIN_X, 4)),
                 )
                 .show(ctx, |ui| self.status_bar(ui));
+        }
+        if connected {
             if !matches!(self.tab, Tab::Settings | Tab::Screen | Tab::Emulator) {
                 egui::TopBottomPanel::top("toolbar")
                     .frame(
@@ -1108,7 +1194,11 @@ impl eframe::App for App {
                                     return;
                                 }
                                 if !connected {
-                                    self.connect_screen(ui);
+                                    if self.machine.is_some() {
+                                        self.away_page(ui);
+                                    } else {
+                                        self.connect_screen(ui);
+                                    }
                                     return;
                                 }
                                 self.keymap.macros = self.macros.summary();
