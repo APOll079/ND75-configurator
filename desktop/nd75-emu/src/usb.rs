@@ -108,6 +108,15 @@ impl Host {
         self.out.clear();
     }
 
+    /// The keyboard lost power: transfers under way fail, and it is set up
+    /// again when it comes back. Times start over.
+    pub(crate) fn unplug(&mut self) {
+        self.detach();
+        self.reports.iter_mut().for_each(VecDeque::clear);
+        self.polled = [0; 7];
+        self.free_at = 0;
+    }
+
     /// One look at the bus. The firmware is not in an interrupt.
     pub fn poll(&mut self, b: &mut Board) {
         // One event at a time, as on the wire.

@@ -4,6 +4,7 @@
 use crate::cpu::Bus;
 use crate::devices::{FlashChip, I2c, Lcd};
 use crate::pictures;
+use crate::storage::{Armed, Fmc};
 use std::collections::VecDeque;
 
 pub const FLASH: usize = 0x4_0000;
@@ -81,6 +82,11 @@ pub struct Board {
     pub usb_status: u32,
     /// Endpoint 0 to 6 control.
     pub usb_ep: [u32; 7],
+    pub(crate) fmc: Fmc,
+    /// A power cut that is waiting.
+    pub(crate) cut: Armed,
+    /// The power has gone; [`crate::Emu`] starts the board again.
+    pub(crate) dead: bool,
 }
 
 /// Plain registers: the first 256 bytes of every 8 KB block, and the
@@ -144,6 +150,9 @@ impl Board {
             usb_ram: [0; 512],
             usb_status: 0,
             usb_ep: [0; 7],
+            fmc: Fmc::default(),
+            cut: None,
+            dead: false,
         }
     }
 
@@ -214,6 +223,7 @@ impl Board {
             self.picture_done();
         }
         self.uart_events();
+        self.storage_events();
         self.next = [
             self.tick_at,
             self.scan_at,
@@ -226,10 +236,36 @@ impl Board {
                 self.uart.rx_at.max(now + 1)
             },
             self.radio_later.map_or(NEVER, |r| r.0),
+            self.fmc.op.as_ref().map_or(NEVER, |o| o.until()),
+            self.chip.op.as_ref().map_or(NEVER, |o| o.until()),
         ]
         .into_iter()
         .min()
         .unwrap_or(NEVER);
+    }
+
+    /// Erases and writes whose time is up.
+    fn storage_events(&mut self) {
+        if let Some(op) = self.fmc.op.take_if(|o| self.now >= o.until()) {
+            op.finish(&mut self.flash);
+            self.flash_writes += 1;
+            self.dead |= op.cut;
+        }
+        self.dead |= self.chip.finish(self.now);
+    }
+
+    /// The processor stands still: its flash is busy, or the power has gone.
+    pub(crate) fn halted(&self) -> bool {
+        self.dead || self.fmc.op.is_some()
+    }
+
+    /// The power goes: what is being written is left half done.
+    pub(crate) fn power_off(&mut self) {
+        if let Some(op) = self.fmc.op.take() {
+            op.interrupt(&mut self.flash, self.now);
+            self.flash_writes += 1;
+        }
+        self.chip.power_off(self.now);
     }
 
     fn uart_events(&mut self) {
@@ -341,7 +377,10 @@ impl Board {
         let v = self.reg(P0);
         match (old >> 13 & 1, v >> 13 & 1) {
             (1, 0) => self.chip.select(),
-            (0, 1) => self.chip.deselect(),
+            (0, 1) => {
+                self.chip.deselect(self.now, &mut self.cut);
+                self.next = 0;
+            }
             _ => {}
         }
         self.i2c_wires();
@@ -371,7 +410,8 @@ impl Board {
             // The clocks are always ready.
             0x4006_0008 => u32::MAX,
             0x4006_000C => (self.reg(a) & 7) << 4,
-            _ if a == FMC + 4 => 0,
+            // STATUS: busy and error.
+            _ if a == FMC + 4 => u32::from(self.fmc.op.is_some()) | u32::from(self.fmc.error) << 2,
             _ if a == UART => self.uart.rx_byte.take().map_or(0, u32::from),
             _ if a == UART + 8 => {
                 // Why it interrupts: received, may send the next, all sent.
@@ -500,28 +540,26 @@ impl Board {
         }
     }
 
-    /// The controller of the processor's own flash: words and 1 KB pages.
+    /// The registers of the processor's own flash (see [`Fmc`]).
     fn internal_flash(&mut self, reg: u32, v: u32) {
-        let at = self.reg(FMC + 0x10) as usize;
-        self.flash_writes += u64::from(reg == 0x0C || reg == 8);
         match reg {
-            0x0C => {
-                if let Some(w) = self.flash.get_mut(at & !3..(at & !3) + 4) {
-                    for (b, n) in w.iter_mut().zip(v.to_le_bytes()) {
-                        *b &= n;
-                    }
-                }
-                self.regs.insert(FMC + 0x10, at as u32 + 4);
-            }
+            // ERR is cleared by writing 0, as the firmware does.
+            4 => self.fmc.error &= v & 4 != 0,
             8 => {
-                self.regs.insert(FMC + 8, v);
-                if v & 0x42 == 0x42 {
-                    if let Some(p) = self.flash.get_mut(at & !0x3FF..(at & !0x3FF) + 0x400) {
-                        p.fill(0xFF);
-                    }
+                // START clears itself.
+                self.regs.insert(FMC + 8, v & !0x40);
+                if v & 0x40 != 0 {
+                    let at = self.reg(FMC + 0x10) as usize;
+                    self.fmc.start(v, at, &self.flash, self.now, &mut self.cut);
+                    // The processor stops at once.
+                    self.next = 0;
                 }
             }
+            0x0C => self.fmc.data(v),
             _ => {
+                if reg == 0x10 {
+                    self.fmc.address();
+                }
                 self.regs.insert(FMC + reg, v);
             }
         }

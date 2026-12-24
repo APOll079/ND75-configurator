@@ -6,10 +6,12 @@ pub mod board;
 pub mod cpu;
 pub mod devices;
 mod pictures;
+mod storage;
 mod transport;
 pub mod usb;
 
 pub use devices::{Time, LCD_H, LCD_W};
+pub use storage::Memory;
 pub use transport::{Emulator, Interface};
 
 use board::{Board, FLASH, HZ};
@@ -68,6 +70,8 @@ pub struct Emu {
     board: Board,
     pub host: Host,
     fault: Option<Fault>,
+    /// Armed power cuts that have struck.
+    cuts: u64,
     /// Matrix position of every key slot, 255 for none.
     slots: [u8; 256],
 }
@@ -89,6 +93,7 @@ impl Emu {
             image: firmware,
             host: Host::default(),
             fault: None,
+            cuts: 0,
             slots,
         };
         e.reset();
@@ -101,21 +106,47 @@ impl Emu {
         self.cpu.reset(w(0), w(4));
     }
 
-    /// Off and on again: what is in flash stays.
+    /// Cut the power and switch on again: what is in flash stays. An erase or
+    /// write under way is left half done.
     pub fn power_cycle(&mut self) {
+        self.board.power_off();
         let mut b = Board::new(std::mem::take(&mut self.board.flash));
         b.chip = std::mem::take(&mut self.board.chip);
         b.i2c.time = self.board.i2c.time;
         b.i2c.battery = self.board.i2c.battery;
         b.charging = self.board.charging;
+        b.flash_writes = self.board.flash_writes;
+        b.cut = self.board.cut;
         self.board = b;
-        self.host = Host::default();
+        self.host.unplug();
         self.fault = None;
         self.reset();
     }
 
+    /// Cut the power in the middle of a later erase or write: once `bytes`
+    /// more bytes of that memory have been erased or programmed. An erase
+    /// counts its whole size. The keyboard starts again by itself.
+    pub fn arm_power_cut(&mut self, memory: Memory, bytes: usize) {
+        self.board.cut = Some((memory, bytes));
+    }
+
+    pub fn disarm_power_cut(&mut self) {
+        self.board.cut = None;
+    }
+
+    /// How many armed power cuts have struck.
+    pub fn power_cuts(&self) -> u64 {
+        self.cuts
+    }
+
+    /// One of the memories is being erased or written.
+    pub fn busy(&self) -> bool {
+        self.board.fmc.op.is_some() || self.board.chip.op.is_some()
+    }
+
     /// Everything the keyboard has stored: settings, keys, macros, pictures.
-    /// Only what differs from a new keyboard, so none of the firmware.
+    /// Only what differs from a new keyboard, so none of the firmware. What
+    /// is being erased or written at this moment is not in it yet.
     pub fn memory(&self) -> Vec<u8> {
         let mut out = SAVED.to_vec();
         let new_chip = pictures::chip().mem;
@@ -170,6 +201,8 @@ impl Emu {
                 _ => return false,
             }
         }
+        // What was being written belongs to the old memory.
+        self.board.fmc = Default::default();
         self.board.flash = flash;
         self.board.chip = chip;
         self.power_cycle();
@@ -214,7 +247,7 @@ impl Emu {
     }
 
     fn run(&mut self, cycles: u64) {
-        let end = self.board.now + cycles;
+        let mut end = self.board.now + cycles;
         while self.board.now < end && self.fault.is_none() {
             if self.cpu.ipsr == 0 && !self.board.exception_waits() {
                 self.host.poll(&mut self.board);
@@ -222,6 +255,12 @@ impl Emu {
             let stop = (self.board.now + BUS).min(end);
             if let Err(f) = self.run_to(stop) {
                 self.fault = Some(f);
+            }
+            if self.board.dead {
+                // An armed power cut: run the rest after the restart.
+                end = end.saturating_sub(self.board.now);
+                self.cuts += 1;
+                self.power_cycle();
             }
         }
     }
@@ -231,6 +270,12 @@ impl Emu {
         while b.now < stop {
             if b.now >= b.next {
                 b.events();
+                if b.halted() {
+                    // No instructions; look again before the next one.
+                    b.now = b.next.clamp(b.now + 1, stop);
+                    b.next = 0;
+                    continue;
+                }
             }
             if cpu.ipsr == 0 && b.exception_waits() {
                 cpu.waiting = false;
