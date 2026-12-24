@@ -1,5 +1,6 @@
-//! ARMv6-M (Cortex-M0) interpreter: Thumb instructions, exceptions entered
-//! from thread mode only, and the cycle counts of the M0 manual.
+//! ARMv6-M (Cortex-M0) interpreter: Thumb instructions, nested exceptions
+//! with priorities, and the cycle counts of the M0 manual (no flash wait
+//! states: the chip's manual gives no figure).
 
 /// Memory and devices as the processor sees them.
 pub trait Bus {
@@ -7,14 +8,58 @@ pub trait Bus {
     fn fetch(&self, addr: u32) -> Option<u16>;
     fn read(&mut self, addr: u32, size: u32) -> Option<u32>;
     fn write(&mut self, addr: u32, size: u32, value: u32) -> Option<()>;
+    /// The instruction about to access peripheral space.
+    fn io_from(&mut self, _pc: u32) {}
+    /// The pending and enabled exception that comes first, and its priority.
+    fn pending(&self) -> Option<(u32, i32)> {
+        None
+    }
+    /// The processor takes this pending exception.
+    fn acknowledge(&mut self, _num: u32) {}
+    /// Lower comes first. NMI and HardFault are fixed below 0.
+    fn priority(&self, num: u32) -> i32 {
+        match num {
+            NMI => -2,
+            HARD_FAULT => -1,
+            _ => 0,
+        }
+    }
+    /// The number of the exception now being handled.
+    fn now_handling(&mut self, _ipsr: u32) {}
+    /// Sleep when a handler returns to the main program (SCR.SLEEPONEXIT).
+    fn sleep_on_exit(&self) -> bool {
+        false
+    }
 }
 
-const EXC_RETURN: u32 = 0xFFFF_FFF9;
+pub const NMI: u32 = 2;
+pub const HARD_FAULT: u32 = 3;
+pub const SVCALL: u32 = 11;
+pub const PENDSV: u32 = 14;
+pub const SYSTICK: u32 = 15;
 
+/// Priority of the main program: everything can interrupt it.
+const THREAD: i32 = 256;
+/// Cycles to enter or leave an exception (Cortex-M0 TRM: 16).
+const ENTRY: u32 = 16;
+/// Cycles from one handler straight into the next. Assumed: ARM gives no
+/// figure for the M0; this is the Cortex-M3's.
+const TAIL_CHAIN: u32 = 6;
+/// The M0 is built with a 1 or a 32 cycle multiplier. Assumed: the fast one.
+const MUL_CYCLES: u32 = 1;
+/// Branches kept for a fault report.
+const TRAIL: usize = 16;
+
+/// Why the processor could not go on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fault {
     pub pc: u32,
     pub what: String,
+    /// The registers at that moment.
+    pub r: [u32; 16],
+    /// The last branches, calls and interrupts before it, oldest first, as
+    /// (from, to).
+    pub trail: Vec<(u32, u32)>,
 }
 
 #[derive(Clone, Default)]
@@ -29,6 +74,18 @@ pub struct Cpu {
     pub ipsr: u32,
     /// WFI was executed and nothing has woken the processor yet.
     pub waiting: bool,
+    /// A fault it could not handle: it does nothing until reset.
+    pub locked: bool,
+    /// Exceptions entered and not yet returned from, one bit each.
+    active: u64,
+    /// The stack pointer not in `r[13]`.
+    other_sp: u32,
+    /// CONTROL.SPSEL: `r[13]` is the process stack.
+    process_stack: bool,
+    /// The event register of WFE and SEV.
+    event: bool,
+    trail: [(u32, u32); TRAIL],
+    trail_at: usize,
 }
 
 fn sext(v: u32, bits: u32) -> u32 {
@@ -39,7 +96,7 @@ fn sext(v: u32, bits: u32) -> u32 {
 impl Cpu {
     pub fn reset(&mut self, sp: u32, pc: u32) {
         *self = Self::default();
-        self.r[13] = sp;
+        self.r[13] = sp & !3;
         self.r[15] = pc & !1;
         self.r[14] = u32::MAX;
     }
@@ -129,11 +186,63 @@ impl Cpu {
         r ^ (c & 1 != 0)
     }
 
+    fn went(&mut self, from: u32, to: u32) {
+        self.trail[self.trail_at % TRAIL] = (from, to);
+        self.trail_at = self.trail_at.wrapping_add(1);
+    }
+
+    /// The priority of what runs now, PRIMASK not counted.
+    fn active_priority<B: Bus>(&self, bus: &B) -> i32 {
+        let mut p = THREAD;
+        let mut a = self.active;
+        while a != 0 {
+            p = p.min(bus.priority(a.trailing_zeros()));
+            a &= a - 1;
+        }
+        p
+    }
+
+    /// What an exception must be below to be taken now.
+    fn priority<B: Bus>(&self, bus: &B) -> i32 {
+        let p = self.active_priority(bus);
+        if self.primask {
+            p.min(0)
+        } else {
+            p
+        }
+    }
+
+    /// Takes the pending exception if it may, and returns the cycles used.
+    /// PRIMASK holds it back but it still ends a WFI.
+    pub fn take_exception<B: Bus>(&mut self, bus: &mut B) -> Result<u32, Fault> {
+        let Some((num, p)) = bus.pending() else {
+            return Ok(0);
+        };
+        if self.locked || p >= self.active_priority(bus) {
+            return Ok(0);
+        }
+        self.waiting = false;
+        if p >= self.priority(bus) {
+            return Ok(0);
+        }
+        bus.acknowledge(num);
+        self.exception(bus, num)
+    }
+
+    /// Handles a fault as the chip does, by entering HardFault. An error
+    /// means it can't: the processor locks up.
+    pub fn hard_fault<B: Bus>(&mut self, bus: &mut B) -> Result<u32, Fault> {
+        if self.active_priority(bus) <= bus.priority(HARD_FAULT) {
+            return Err(self.fault("fault while handling a fault"));
+        }
+        self.exception(bus, HARD_FAULT)
+    }
+
     /// Enter exception `num`. The caller has checked that it may be taken.
     pub fn exception<B: Bus>(&mut self, bus: &mut B, num: u32) -> Result<u32, Fault> {
         self.waiting = false;
         let pad = self.r[13] & 4;
-        let sp = (self.r[13] - 32) & !7;
+        let sp = self.r[13].wrapping_sub(32) & !7;
         let frame = [
             self.r[0],
             self.r[1],
@@ -145,20 +254,64 @@ impl Cpu {
             self.xpsr() | pad << 7,
         ];
         for (i, v) in frame.into_iter().enumerate() {
-            self.store(bus, sp + 4 * i as u32, 4, v)?;
+            self.store(bus, sp.wrapping_add(4 * i as u32), 4, v)?;
         }
         self.r[13] = sp;
-        self.r[14] = EXC_RETURN;
-        self.ipsr = num;
-        self.r[15] = self.load(bus, num * 4, 4)? & !1;
-        Ok(16)
+        self.r[14] = if self.ipsr != 0 {
+            0xFFFF_FFF1
+        } else if self.process_stack {
+            0xFFFF_FFFD
+        } else {
+            0xFFFF_FFF9
+        };
+        self.use_stack(false);
+        self.vector(bus, num)?;
+        Ok(ENTRY)
     }
 
-    fn exception_return<B: Bus>(&mut self, bus: &mut B) -> Result<(), Fault> {
+    fn vector<B: Bus>(&mut self, bus: &mut B, num: u32) -> Result<(), Fault> {
+        let to = self.load(bus, num * 4, 4)?;
+        if to & 1 == 0 {
+            return Err(self.fault(format!("vector {num} is not a Thumb address: {to:08X}")));
+        }
+        self.went(self.r[15], to & !1);
+        self.r[15] = to & !1;
+        self.ipsr = num;
+        self.active |= 1 << num;
+        self.event = true;
+        bus.now_handling(num);
+        Ok(())
+    }
+
+    fn use_stack(&mut self, process: bool) {
+        if self.process_stack != process {
+            std::mem::swap(&mut self.r[13], &mut self.other_sp);
+            self.process_stack = process;
+        }
+    }
+
+    #[inline(never)]
+    fn exception_return<B: Bus>(&mut self, bus: &mut B, lr: u32) -> Result<u32, Fault> {
+        if !matches!(lr, 0xFFFF_FFF1 | 0xFFFF_FFF9 | 0xFFFF_FFFD) {
+            return Err(self.fault(format!("bad exception return {lr:08X}")));
+        }
+        self.active &= !(1 << self.ipsr);
+        self.event = true;
+        // Another one waits that comes before what is underneath: straight in.
+        if let Some((num, p)) = bus.pending() {
+            if p < self.priority(bus) {
+                bus.acknowledge(num);
+                self.r[14] = lr;
+                self.vector(bus, num)?;
+                return Ok(TAIL_CHAIN);
+            }
+        }
+        let from = self.r[15];
+        self.use_stack(lr == 0xFFFF_FFFD);
         let sp = self.r[13];
         let mut f = [0; 8];
         for (i, v) in f.iter_mut().enumerate() {
-            *v = self.load(bus, sp + 4 * i as u32, 4)?;
+            *v = self.load(bus, sp.wrapping_add(4 * i as u32), 4)?;
         }
         self.r[..4].copy_from_slice(&f[..4]);
         self.r[12] = f[4];
@@ -166,20 +319,74 @@ impl Cpu {
         self.r[15] = f[6] & !1;
         self.set_flags(f[7]);
         self.ipsr = f[7] & 0x3F;
-        self.r[13] = sp + 32 + (f[7] >> 7 & 4);
-        Ok(())
+        self.r[13] = sp.wrapping_add(32 + (f[7] >> 7 & 4));
+        self.went(from, self.r[15]);
+        bus.now_handling(self.ipsr);
+        if self.ipsr == 0 && bus.sleep_on_exit() {
+            self.waiting = true;
+        }
+        Ok(ENTRY)
+    }
+
+    fn msr(&mut self, sysm: u32, v: u32) {
+        match sysm {
+            0..=3 => self.set_flags(v),
+            // MSP and PSP, whichever is in r[13].
+            8 | 9 => {
+                if self.process_stack == (sysm == 9) {
+                    self.r[13] = v & !3;
+                } else {
+                    self.other_sp = v & !3;
+                }
+            }
+            16 => self.primask = v & 1 != 0,
+            20 if self.ipsr == 0 => self.use_stack(v & 2 != 0),
+            _ => {}
+        }
+    }
+
+    fn mrs(&self, sysm: u32) -> u32 {
+        match sysm {
+            // APSR, with IPSR if the low bit is set. EPSR reads as zero.
+            0..=7 => {
+                let apsr = if sysm & 4 == 0 {
+                    self.xpsr() & 0xF000_0000
+                } else {
+                    0
+                };
+                apsr | if sysm & 1 != 0 { self.ipsr } else { 0 }
+            }
+            8 | 9 => {
+                if self.process_stack == (sysm == 9) {
+                    self.r[13]
+                } else {
+                    self.other_sp
+                }
+            }
+            16 => self.primask as u32,
+            20 => (self.process_stack as u32) << 1,
+            _ => 0,
+        }
     }
 
     #[cold]
     fn fault(&self, what: impl Into<String>) -> Fault {
+        let n = self.trail_at.min(TRAIL);
         Fault {
             pc: self.r[15],
             what: what.into(),
+            r: self.r,
+            trail: (self.trail_at - n..self.trail_at)
+                .map(|i| self.trail[i % TRAIL])
+                .collect(),
         }
     }
 
     #[inline(always)]
     fn load<B: Bus>(&self, bus: &mut B, a: u32, size: u32) -> Result<u32, Fault> {
+        if a >= 0x4000_0000 {
+            bus.io_from(self.r[15]);
+        }
         if a & (size - 1) != 0 {
             return Err(self.fault(format!("unaligned read at {a:08X}")));
         }
@@ -189,6 +396,9 @@ impl Cpu {
 
     #[inline(always)]
     fn store<B: Bus>(&self, bus: &mut B, a: u32, size: u32, v: u32) -> Result<(), Fault> {
+        if a >= 0x4000_0000 {
+            bus.io_from(self.r[15]);
+        }
         if a & (size - 1) != 0 {
             return Err(self.fault(format!("unaligned write at {a:08X}")));
         }
@@ -261,7 +471,10 @@ impl Cpu {
                         self.add(a, b, false);
                     }
                     12 => self.r[rd] = self.nz(a | b),
-                    13 => self.r[rd] = self.nz(a.wrapping_mul(b)),
+                    13 => {
+                        self.r[rd] = self.nz(a.wrapping_mul(b));
+                        cyc = MUL_CYCLES;
+                    }
                     14 => self.r[rd] = self.nz(a & !b),
                     _ => self.r[rd] = self.nz(!b),
                 }
@@ -279,18 +492,21 @@ impl Cpu {
                         cyc = 3;
                         if op >> 7 & 1 != 0 {
                             self.r[14] = next | 1;
+                        } else if b >= 0xF000_0000 && self.ipsr != 0 {
+                            return self.exception_return(bus, b);
                         }
-                        if b >= 0xFFFF_FFF0 && self.ipsr != 0 {
-                            self.exception_return(bus)?;
-                            return Ok(16);
+                        if b & 1 == 0 {
+                            return Err(self.fault(format!("branch to ARM code at {b:08X}")));
                         }
                         to = b & !1;
+                        self.went(pc, to);
                     }
                     k => {
                         let v = if k == 0 { a.wrapping_add(b) } else { b };
                         if rd == 15 {
                             to = v & !1;
                             cyc = 3;
+                            self.went(pc, to);
                         } else {
                             self.r[rd] = if rd == 13 { v & !3 } else { v };
                         }
@@ -360,30 +576,34 @@ impl Cpu {
                 4 | 5 => {
                     let list = op & 0xFF | (op >> 8 & 1) << 14;
                     let n = list.count_ones();
-                    let mut a = self.r[13].wrapping_sub(4 * n);
-                    self.r[13] = a;
+                    let sp = self.r[13].wrapping_sub(4 * n);
+                    let mut a = sp;
                     for i in (0..15).filter(|i| list >> i & 1 != 0) {
                         self.store(bus, a, 4, self.r[i])?;
-                        a += 4;
+                        a = a.wrapping_add(4);
                     }
+                    self.r[13] = sp;
                     cyc = 1 + n;
                 }
                 12 | 13 => {
                     let mut a = self.r[13];
                     for i in (0..8).filter(|i| op >> i & 1 != 0) {
                         self.r[i] = self.load(bus, a, 4)?;
-                        a += 4;
+                        a = a.wrapping_add(4);
                     }
                     cyc = 1 + (op & 0xFF).count_ones();
                     if op >> 8 & 1 != 0 {
                         let v = self.load(bus, a, 4)?;
-                        self.r[13] = a + 4;
-                        if v >= 0xFFFF_FFF0 && self.ipsr != 0 {
-                            self.exception_return(bus)?;
-                            return Ok(cyc + 16);
+                        self.r[13] = a.wrapping_add(4);
+                        if v >= 0xF000_0000 && self.ipsr != 0 {
+                            return Ok(cyc + self.exception_return(bus, v)?);
+                        }
+                        if v & 1 == 0 {
+                            return Err(self.fault(format!("return to ARM code at {v:08X}")));
                         }
                         to = v & !1;
                         cyc += 4;
+                        self.went(pc, to);
                     } else {
                         self.r[13] = a;
                     }
@@ -398,7 +618,20 @@ impl Cpu {
                         _ => return Err(self.fault("unknown instruction")),
                     };
                 }
-                15 => self.waiting = op == 0xBF30,
+                14 => return Err(self.fault("BKPT with no debugger")),
+                15 if op & 0xF == 0 => match op >> 4 & 0xF {
+                    // WFE, WFI, SEV; NOP, YIELD and the rest do nothing.
+                    2 => {
+                        cyc = 2;
+                        self.waiting = !std::mem::take(&mut self.event);
+                    }
+                    3 => {
+                        cyc = 2;
+                        self.waiting = true;
+                    }
+                    4 => self.event = true,
+                    _ => {}
+                },
                 _ => return Err(self.fault(format!("unknown instruction {op:04X}"))),
             },
             12 => {
@@ -419,23 +652,32 @@ impl Cpu {
                 cyc = 1 + (op & 0xFF).count_ones();
             }
             13 => match op >> 8 & 15 {
-                c @ (14 | 15) => return Err(self.fault(format!("instruction DE/DF {c}"))),
+                14 => return Err(self.fault(format!("undefined instruction {op:04X}"))),
+                15 => {
+                    if bus.priority(SVCALL) >= self.priority(bus) {
+                        return Err(self.fault("SVC where it cannot be taken"));
+                    }
+                    self.r[15] = next;
+                    return self.exception(bus, SVCALL);
+                }
                 c => {
                     if self.cond(c) {
                         to = (pc + 4).wrapping_add(sext(op & 0xFF, 8) << 1);
                         cyc = 3;
+                        self.went(pc, to);
                     }
                 }
             },
             14 if op >> 11 & 1 == 0 => {
                 to = (pc + 4).wrapping_add(sext(op & 0x7FF, 11) << 1);
                 cyc = 3;
+                self.went(pc, to);
             }
-            15 => {
+            15 if op >> 11 == 0x1E => {
                 let lo16 = u32::from(bus.fetch(next).ok_or_else(|| self.fault("no code here"))?);
                 to = pc + 4;
                 cyc = 4;
-                if lo16 >> 14 == 3 && lo16 >> 12 & 1 != 0 {
+                if lo16 & 0xD000 == 0xD000 {
                     // BL
                     let s = op >> 10 & 1;
                     let i1 = !(lo16 >> 13 ^ s) & 1;
@@ -444,25 +686,17 @@ impl Cpu {
                         s << 24 | i1 << 23 | i2 << 22 | (op & 0x3FF) << 12 | (lo16 & 0x7FF) << 1;
                     self.r[14] = to | 1;
                     to = to.wrapping_add(sext(imm, 25));
-                } else if op & 0xFFF0 == 0xF3B0 {
+                    self.went(pc, to);
+                } else if op == 0xF3BF
+                    && lo16 & 0xFF00 == 0x8F00
+                    && (4..=6).contains(&(lo16 >> 4 & 15))
+                {
                     // DSB, DMB, ISB
-                } else if op == 0xF3EF {
+                } else if op == 0xF3EF && lo16 & 0xF000 == 0x8000 {
                     let rd = (lo16 >> 8 & 15) as usize;
-                    self.r[rd] = match lo16 & 0xFF {
-                        0..=3 => self.xpsr() & !(1 << 24),
-                        5 => self.ipsr,
-                        8 => self.r[13],
-                        16 => self.primask as u32,
-                        _ => 0,
-                    };
-                } else if op & 0xFFF0 == 0xF380 {
-                    let v = self.r[(op & 15) as usize];
-                    match lo16 & 0xFF {
-                        0..=3 => self.set_flags(v),
-                        8 => self.r[13] = v & !3,
-                        16 => self.primask = v & 1 != 0,
-                        _ => {}
-                    }
+                    self.r[rd] = self.mrs(lo16 & 0xFF);
+                } else if op & 0xFFF0 == 0xF380 && lo16 & 0xFF00 == 0x8800 {
+                    self.msr(lo16 & 0xFF, self.r[(op & 15) as usize]);
                 } else {
                     return Err(self.fault(format!("unknown instruction {op:04X} {lo16:04X}")));
                 }
@@ -572,5 +806,67 @@ mod tests {
         c.reset(0x200, 0x100);
         c.r[0] = 0x5000;
         assert_eq!(c.step(&mut m).unwrap_err().pc, 0x100);
+    }
+
+    fn one(code: &[u16], setup: impl FnOnce(&mut Cpu)) -> Result<Cpu, Fault> {
+        let mut m = Mem(vec![0; 0x1000]);
+        for (i, op) in code.iter().enumerate() {
+            m.0[0x100 + 2 * i..][..2].copy_from_slice(&op.to_le_bytes());
+        }
+        let mut c = Cpu::default();
+        c.reset(0x800, 0x100);
+        setup(&mut c);
+        c.step(&mut m).map(|_| c)
+    }
+
+    // Found by comparing with Unicorn: these ran as BL or MSR.
+    #[test]
+    fn undefined_32_bit_instructions_fault() {
+        for code in [
+            [0xF8D5, 0xD5AD],
+            [0xFA0E, 0xFA88],
+            [0xFE0D, 0xDA8B],
+            [0xF38A, 0x5351],
+        ] {
+            assert!(one(&code, |_| ()).is_err(), "{code:04X?}");
+        }
+    }
+
+    #[test]
+    fn mrs_apsr_leaves_out_the_exception_number() {
+        // mrs r0, apsr; mrs r0, xpsr
+        for (op, want) in [(0x8000u16, 0x4000_0000), (0x8003, 0x4000_000F)] {
+            let c = one(&[0xF3EF, op], |c| (c.z, c.ipsr) = (true, 15)).unwrap();
+            assert_eq!(c.r[0], want);
+        }
+    }
+
+    #[test]
+    fn a_branch_to_arm_code_faults() {
+        // bx r0; blx r0; pop {pc}
+        for op in [0x4700, 0x4780, 0xBD00] {
+            assert!(one(&[op], |c| c.r[0] = 0x200).is_err(), "{op:04X}");
+        }
+    }
+
+    #[test]
+    fn a_handler_runs_on_the_main_stack_and_returns_to_the_process_stack() {
+        // msr psp, r0; msr control, r1. Vector 15 points at `bx lr`.
+        let mut m = Mem(vec![0; 0x1000]);
+        for (i, op) in [0xF380u16, 0x8809, 0xF381, 0x8814].iter().enumerate() {
+            m.write(0x100 + 2 * i as u32, 2, u32::from(*op)).unwrap();
+        }
+        m.write(60, 4, 0x201).unwrap();
+        m.write(0x200, 2, 0x4770).unwrap();
+        let mut c = Cpu::default();
+        c.reset(0x800, 0x100);
+        (c.r[0], c.r[1]) = (0x700, 2);
+        c.step(&mut m).unwrap();
+        c.step(&mut m).unwrap();
+        assert_eq!(c.r[13], 0x700);
+        c.exception(&mut m, 15).unwrap();
+        assert_eq!((c.r[13], c.r[14]), (0x800, 0xFFFF_FFFD));
+        c.step(&mut m).unwrap();
+        assert_eq!((c.r[13], c.r[15], c.ipsr), (0x700, 0x108, 0));
     }
 }
