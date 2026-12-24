@@ -1120,21 +1120,19 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| self.status_bar(ui));
         }
-        if connected {
-            if !matches!(self.tab, Tab::Settings | Tab::Screen | Tab::Emulator) {
-                egui::TopBottomPanel::top("toolbar")
-                    .frame(
-                        egui::Frame::new()
-                            .fill(theme::SURFACE)
-                            .inner_margin(egui::Margin::symmetric(MARGIN_X, 8)),
-                    )
-                    .show(ctx, |ui| {
-                        if self.quitting {
-                            ui.disable();
-                        }
-                        self.toolbar(ui)
-                    });
-            }
+        if connected && !matches!(self.tab, Tab::Settings | Tab::Screen | Tab::Emulator) {
+            egui::TopBottomPanel::top("toolbar")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::SURFACE)
+                        .inner_margin(egui::Margin::symmetric(MARGIN_X, 8)),
+                )
+                .show(ctx, |ui| {
+                    if self.quitting {
+                        ui.disable();
+                    }
+                    self.toolbar(ui)
+                });
         }
 
         egui::CentralPanel::default()

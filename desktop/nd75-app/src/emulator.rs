@@ -466,10 +466,11 @@ const SHORTEST: Duration = Duration::from_millis(60);
 const SLICE: Duration = Duration::from_millis(2);
 
 /// How long after the computer has set the keyboard up the app connects. A
-/// command in the first moments after a radio mode leaves the emulated
-/// firmware answering none until it restarts (seen; on a real keyboard
-/// unknown).
-const SETTLED: u64 = 1500;
+/// keyboard still waiting for the rest of a write gives up after two quiet
+/// seconds; until then it stores whatever is sent as page data. Also, a
+/// command right after a radio mode left the emulated firmware answering none
+/// (seen; on a real keyboard unknown).
+const SETTLED: u64 = 2500;
 
 /// How long after the last write the memory is saved.
 const SAVE_AFTER: Duration = Duration::from_secs(1);
@@ -956,12 +957,12 @@ impl Machine {
         }) {
             e.set_battery(level.round() as u8, true);
         }
-        theme::row(ui, "", |ui| {
-            theme::small(
-                ui,
-                &format!("{:.2} V, {:.0} mA", battery.volts, battery.milliamps),
-            );
-        });
+        if !e.powered_off() {
+            theme::row(ui, "", |ui| {
+                let ma = battery.milliamps.round() + 0.0;
+                theme::small(ui, &format!("{:.2} V, {ma:.0} mA", battery.volts));
+            });
+        }
         theme::row(ui, "", |ui| {
             // Out: no power and no computer over it.
             if theme::check(ui, &mut plugged, "USB cable").changed() {
@@ -1101,6 +1102,9 @@ impl Machine {
             }
             e.release_all();
             e.set_time(clock());
+            // A problem waiting for the next write stays chosen.
+            self.next_write.arm(&mut e);
+            self.power_cuts = e.power_cuts();
             was
         };
         *self.sent.lock().unwrap_or_else(|p| p.into_inner()) = Sent {

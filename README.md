@@ -20,7 +20,9 @@ The radio can't read the keyboard back (the firmware has no such command). Over 
 
 The Emulator tab runs keyboard firmware V1.03 on the PC, to try everything without the keyboard: keys, lights and the screen are what the firmware makes of them, and every tab works on it. The firmware isn't included; choose Chilkey's V1.03 updater file or a changed V1.03 image (.bin) to test it before it goes near a keyboard. It can't touch a real keyboard. What you write to it is kept until you press Erase on its tab.
 
-The menu pictures exist only in the keyboard's own flash chip, so plain stand-ins are shown.
+Fn+T, Fn+R and Fn+Q, W or E switch it between cable, 2.4G and Bluetooth, and the app follows it through an emulated dongle. You can pull its cable, drain its battery and switch on problems: key bounce, a stuck or chattering key, a bad radio link, or a write that goes wrong. They are all off to begin with.
+
+Times, currents and other things nobody has measured are guesses, and flashing and the bootloader aren't emulated. The menu pictures exist only in the keyboard's own flash chip, so plain stand-ins are shown.
 
 ## Install
 

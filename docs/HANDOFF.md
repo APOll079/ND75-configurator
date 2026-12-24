@@ -115,7 +115,8 @@ clicks do. Positions shift when the page scrolls — screenshot before clicking.
 
 ```
 desktop/
-  Cargo.toml                 workspace: nd75-protocol, nd75-data, nd75-app
+  Cargo.toml                 workspace: nd75-protocol, nd75-data, nd75-emu, nd75-app
+  nd75-emu/                  firmware emulator, see "The emulator" below
   70-nd75.rules, nd75.desktop
   nd75-protocol/             HID protocol, no UI
     commands.rs              opcodes (0x10/0x11 base, 0x26/0x27 Fn, 0x13 RGB,
@@ -201,6 +202,68 @@ Screen history (last 20 sends, with thumbnails and copies of pictures) and prese
 `$XDG_DATA_HOME/nd75/history/` and `presets.json`.
 Lighting settings and favourites: key `lighting`. Not persisted:
 settings-tab values.
+
+### The emulator (`desktop/nd75-emu`)
+
+Runs the V1.03 firmware image on an emulated SN32F290 and board. The image is
+not in the repository. The app's side is `nd75-app/src/emulator.rs`: its own
+run thread, the Emulator tab, and `Wire` (which way the app is connected to the
+emulated keyboard: USB, dongle, or not). The emulated keyboard has its own
+`emulator.bin` and `emulator_shadow.bin` in the data directory, and while it
+runs the worker never opens a real dongle.
+
+```
+lib.rs         Emu: load, run_ms, keys, faults, restarts, memory
+cpu.rs         Cortex-M0
+board.rs       registers, timers, interrupts, watchdog, reset
+devices.rs     screen, picture flash chip, clock chip, I2C
+matrix.rs      key matrix, bounce, stuck and chattering keys
+leds.rs        key lights as seen
+usb.rs         the computer's side of the cable, USB faults
+radio.rs       radio module, 2.4G dongle, Bluetooth host, radio faults
+power.rs       battery, fuel gauge, charger
+storage.rs     erase and write times, power cuts
+pictures.rs    stand-ins for the screen's pictures, loading a real dump
+transport.rs   nd75_protocol::Transport over the emulated cable
+```
+
+Firmware tests are ignored by default and fail without the image. From
+`desktop/`:
+
+```bash
+ND75_FIRMWARE=/path/to/v103.bin cargo test -p nd75-emu -- --include-ignored --test-threads=3
+```
+
+The live tests run in real time and are sensitive to a loaded machine.
+
+Assumed (nobody has measured it; the constants and comments say so):
+
+- Radio: ACK after 0.3 ms, link 1 s after the mode command, pairing 3 s with a
+  60 s window, reconnect 0.5 s, 1 ms each way in the air, config replies not
+  ACKed, every mode command answered, most of the dongle's behaviour beyond
+  what FIRMWARE_NOTES.md records.
+- Power: 4000 mAh, every load except the processor's, the charger's currents,
+  internal resistance and the voltage curve.
+- Memory: flash page erase 25 ms and 100 us per 8 bytes (the processor stands
+  still meanwhile), picture chip times of a W25Q128JV, a cut write leaves its
+  first bytes done, programming a used word is refused.
+- Keys: a diode per switch (no ghosting), bounce steps of 100 us, how a worn
+  switch chatters.
+- Other: the computer gives a transfer 1 s, the watchdog's 32 kHz clock and
+  reset count, the multiplier and handler-to-handler cycle counts, a light row
+  is dark after 10 ms, the clock chip keeps power with an empty battery.
+
+Not emulated: flashing, the bootloader and boot ROM, other firmware versions,
+the radio module's own firmware.
+
+Seen in the emulator, not checked on a keyboard:
+
+- After a write cut off by the cable, the keyboard stores whatever it is sent
+  as page data until two quiet seconds have passed. The app waits 2.5 s before
+  connecting to the emulated keyboard; its reconnect to a real one does not.
+- A command in the first moments after a radio mode can leave the firmware
+  answering none until it restarts.
+- A lost reply to a write command leaves that page erased.
 
 ## 5. Protocol facts we rely on (and how sure we are)
 
