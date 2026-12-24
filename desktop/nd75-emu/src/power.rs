@@ -70,8 +70,10 @@ pub struct Battery {
 pub struct Power {
     /// The gauge's own percent, 0 to 100.
     soc: f64,
-    /// The charger cable is in.
+    /// The cable gives power, if it is in.
     pub charging: bool,
+    /// The cable is out.
+    pub unplugged: bool,
     /// The level moves with time.
     pub drain: bool,
     /// How many seconds of battery pass in one.
@@ -91,6 +93,7 @@ impl Default for Power {
         let mut p = Self {
             soc: 0.0,
             charging: false,
+            unplugged: false,
             drain: false,
             speed: 1.0,
             celsius: 25.0,
@@ -118,8 +121,13 @@ impl Power {
         (self.soc / 0.96).min(100.0) as u8
     }
 
+    /// Power comes in over the cable.
+    pub(crate) fn powered(&self) -> bool {
+        self.charging && !self.unplugged
+    }
+
     fn full(&self) -> bool {
-        self.charging && self.soc >= 100.0
+        self.powered() && self.soc >= 100.0
     }
 
     fn volts(&self) -> f64 {
@@ -138,14 +146,14 @@ impl Power {
             percent: self.percent(),
             volts: self.volts(),
             milliamps: self.milliamps,
-            charging: self.charging,
+            charging: self.powered(),
             full: self.full(),
         }
     }
 
     /// `seconds` of emulated time went by with this load.
     pub(crate) fn step(&mut self, seconds: f64, load: Load) {
-        self.milliamps = if self.charging {
+        self.milliamps = if self.powered() {
             // The cable runs the keyboard; this is what goes into the cell.
             if self.soc >= 100.0 {
                 0.0
@@ -174,7 +182,7 @@ impl Power {
         }
         let change = self.milliamps * seconds * self.speed / 3600.0 / CAPACITY_MAH * 100.0;
         self.soc = (self.soc + change).clamp(0.0, 100.0);
-        if self.soc <= 0.0 && !self.charging {
+        if self.soc <= 0.0 && !self.powered() {
             self.off = true;
         }
     }
@@ -182,7 +190,7 @@ impl Power {
     /// Whether the charger pins P1.17 (cable) and P1.16 (done) are high
     /// (FIRMWARE_DECODE_5 section 2.6).
     pub(crate) fn pins(&self) -> (bool, bool) {
-        (self.charging, self.full())
+        (self.powered(), self.full())
     }
 
     pub(crate) fn read(&self, reg: u8) -> u8 {

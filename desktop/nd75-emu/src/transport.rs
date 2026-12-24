@@ -1,6 +1,6 @@
 //! The emulated keyboard as a USB device the rest of the app can open.
 
-use crate::Emu;
+use crate::{Emu, Failed};
 use nd75_protocol::{Error, Packet, Result, Transport};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -55,9 +55,9 @@ impl Emulator {
         }
     }
 
-    fn finish(&self, id: u64, what: &'static str) -> Result<Vec<u8>> {
+    fn finish(&self, id: u64, what: &'static str, call: &str) -> Result<Vec<u8>> {
         self.wait(what, |e| e.host.reply(id))?
-            .map_err(|()| Error::Io("the emulated keyboard refused the transfer".into()))
+            .map_err(|why| failed(call, why))
     }
 
     /// The control and the screen interface.
@@ -74,18 +74,38 @@ impl Emulator {
     }
 }
 
-/// One interface; the number is the endpoint its reports come from.
+/// The errors hidapi gives on Linux (hidraw) for the same failure.
+fn failed(call: &str, why: Failed) -> Error {
+    let why = match why {
+        Failed::Stall => "Broken pipe",
+        Failed::Gone => "No such device",
+        Failed::Lost => "Connection timed out",
+    };
+    Error::Io(format!("{call}: {why}"))
+}
+
+/// One interface; the number is the endpoint its reports come from. With the
+/// cable out every call fails; unlike a hidapi handle it works again once the
+/// keyboard is back.
 pub struct Interface(Emulator, usize);
 
 impl Transport for Interface {
     fn send_feature(&mut self, data: &Packet) -> Result<()> {
-        let id = self.0.lock().host.set_feature(data);
-        self.0.finish(id, "a feature report").map(|_| ())
+        let id = {
+            let e = &mut *self.0.lock();
+            e.host.set_feature(&mut e.board, data)
+        };
+        self.0
+            .finish(id, "a feature report", "ioctl (SFEATURE)")
+            .map(|_| ())
     }
 
     fn receive_feature(&mut self) -> Result<Packet> {
-        let id = self.0.lock().host.get_feature();
-        let r = self.0.finish(id, "a reply")?;
+        let id = {
+            let e = &mut *self.0.lock();
+            e.host.get_feature(&mut e.board)
+        };
+        let r = self.0.finish(id, "a reply", "ioctl (GFEATURE)")?;
         r.try_into()
             .map_err(|r: Vec<u8>| Error::Unexpected(format!("{} bytes", r.len())))
     }
@@ -93,19 +113,33 @@ impl Transport for Interface {
     fn send_output(&mut self, data: &[u8]) -> Result<()> {
         {
             let mut e = self.0.lock();
+            if !e.host.present() {
+                return Err(failed("hid_write", Failed::Gone));
+            }
             for c in data.chunks(64) {
                 let mut p = [0; 64];
                 p[..c.len()].copy_from_slice(c);
                 e.host.out.push_back(p);
             }
         }
-        self.0
-            .wait("screen data", |e| e.host.out.is_empty().then_some(()))
+        self.0.wait("screen data", |e| {
+            if !e.host.present() {
+                Some(Err(failed("hid_write", Failed::Gone)))
+            } else {
+                e.host.out.is_empty().then_some(Ok(()))
+            }
+        })?
     }
 
     fn read_input(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
         let ep = self.1;
-        self.0
-            .wait_for(timeout, &mut |e| e.host.reports[ep].pop_front())
+        let got = self.0.wait_for(timeout, &mut |e| {
+            if !e.host.present() {
+                Some(Err(failed("hid_read_timeout", Failed::Gone)))
+            } else {
+                e.host.reports[ep].pop_front().map(Ok)
+            }
+        })?;
+        got.transpose()
     }
 }

@@ -23,6 +23,7 @@ pub use board::{Access, ResetReason};
 use board::{Board, FLASH, HZ};
 use cpu::{Cpu, Fault};
 use usb::Host;
+pub use usb::{Failed, UsbFault, UsbInfo, UsbInterface};
 
 /// A screen with its light off.
 static BLACK: [u16; LCD_W * LCD_H] = [0; LCD_W * LCD_H];
@@ -146,8 +147,8 @@ impl Emu {
         b.i2c.power.off = false;
         b.matrix = std::mem::take(&mut self.board.matrix);
         b.matrix.restart();
+        self.host = self.host.power_cycled();
         self.board = b;
-        self.host = Host::default();
         self.fault = None;
         self.hard_fault = None;
         self.restarts = 0;
@@ -300,7 +301,7 @@ impl Emu {
 
     fn run(&mut self, cycles: u64) {
         let mut end = self.board.now + cycles;
-        if self.powered_off() && self.board.i2c.power.charging {
+        if self.powered_off() && self.board.i2c.power.powered() {
             // The cable is back: it starts afresh, and time with it.
             self.power_cycle();
             end = cycles;
