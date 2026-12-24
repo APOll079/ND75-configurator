@@ -1,15 +1,22 @@
 //! What sits around the processor on the board: the screen, the 8 MB flash
 //! chip, the clock chip and the battery gauge.
 
+use crate::power::Power;
+
 pub const LCD_W: usize = 135;
 pub const LCD_H: usize = 240;
 
-/// ST7789 screen controller: windows, pixels, rotation 0.
+/// ST7789 screen controller (its datasheet's commands): windows, pixels,
+/// sleep, display on and off, inversion and memory access order.
 pub struct Lcd {
-    /// RGB565, row by row.
+    /// What the glass would show with the light on, RGB565, row by row.
     pub fb: Vec<u16>,
-    /// Counts up when a pixel changes.
+    /// Counts up when the picture changes.
     pub generation: u64,
+    on: bool,
+    sleeping: bool,
+    inverted: bool,
+    madctl: u8,
     cmd: u8,
     args: Vec<u8>,
     x: (usize, usize),
@@ -26,6 +33,10 @@ impl Default for Lcd {
         Self {
             fb: vec![0; LCD_W * LCD_H],
             generation: 0,
+            on: false,
+            sleeping: true,
+            inverted: false,
+            madctl: 0,
             cmd: 0,
             args: Vec::new(),
             x: (OFFSET.0, OFFSET.0 + LCD_W - 1),
@@ -41,9 +52,59 @@ impl Lcd {
         self.cmd = b;
         self.args.clear();
         self.high = None;
-        if b == 0x2C {
-            self.at = (self.x.0, self.y.0);
+        match b {
+            0x2C => self.at = (self.x.0, self.y.0),
+            // Software reset.
+            0x01 => (self.on, self.sleeping, self.madctl) = (false, true, 0),
+            0x10 | 0x11 => self.show(self.on, b == 0x10),
+            0x28 | 0x29 => self.show(b == 0x29, self.sleeping),
+            0x20 | 0x21 if self.inverted != (b == 0x21) => {
+                self.inverted = b == 0x21;
+                self.recolour(|v| !v);
+            }
+            _ => {}
         }
+    }
+
+    fn show(&mut self, on: bool, sleeping: bool) {
+        if (on, sleeping) != (self.on, self.sleeping) {
+            (self.on, self.sleeping) = (on, sleeping);
+            self.generation += 1;
+        }
+    }
+
+    /// As the controller starts, its memory empty.
+    pub(crate) fn lose_power(&mut self) {
+        *self = Self {
+            generation: self.generation + 1,
+            ..Self::default()
+        };
+    }
+
+    /// Whether the panel shows its memory at all.
+    pub fn visible(&self) -> bool {
+        self.on && !self.sleeping
+    }
+
+    fn recolour(&mut self, f: impl Fn(u16) -> u16) {
+        self.fb.iter_mut().for_each(|v| *v = f(*v));
+        self.generation += 1;
+    }
+
+    /// Where the pixel at this address lands on the glass, by MADCTL: MV
+    /// swaps the axes, MX and MY mirror the 240 by 320 memory.
+    fn glass(&self, (mut x, mut y): (usize, usize)) -> Option<(usize, usize)> {
+        if self.madctl & 0x20 != 0 {
+            (x, y) = (y, x);
+        }
+        if self.madctl & 0x40 != 0 {
+            x = 239_usize.checked_sub(x)?;
+        }
+        if self.madctl & 0x80 != 0 {
+            y = 319_usize.checked_sub(y)?;
+        }
+        let at = (x.checked_sub(OFFSET.0)?, y.checked_sub(OFFSET.1)?);
+        (at.0 < LCD_W && at.1 < LCD_H).then_some(at)
     }
 
     pub fn data(&mut self, b: u8) {
@@ -60,6 +121,13 @@ impl Lcd {
                     }
                 }
             }
+            0x36 => {
+                // The order of red and blue.
+                if (self.madctl ^ b) & 8 != 0 {
+                    self.recolour(swap_red_blue);
+                }
+                self.madctl = b;
+            }
             0x2C => match self.high.take() {
                 None => self.high = Some(b),
                 Some(h) => self.pixel(u16::from(h) << 8 | u16::from(b)),
@@ -69,9 +137,14 @@ impl Lcd {
     }
 
     fn pixel(&mut self, v: u16) {
-        let (x, y) = self.at;
-        if let (Some(x), Some(y)) = (x.checked_sub(OFFSET.0), y.checked_sub(OFFSET.1)) {
-            if x < LCD_W && y < LCD_H && self.fb[y * LCD_W + x] != v {
+        // This panel wants inversion on (the firmware sends it at start), so
+        // that shows the colours as they are.
+        let mut v = if self.inverted { v } else { !v };
+        if self.madctl & 8 != 0 {
+            v = swap_red_blue(v);
+        }
+        if let Some((x, y)) = self.glass(self.at) {
+            if self.fb[y * LCD_W + x] != v {
                 self.fb[y * LCD_W + x] = v;
                 self.generation += 1;
             }
@@ -94,6 +167,10 @@ impl Lcd {
             (self.y.1 + 1).saturating_sub(self.y.0),
         )
     }
+}
+
+fn swap_red_blue(v: u16) -> u16 {
+    v >> 11 | v & 0x07E0 | v << 11
 }
 
 pub const CHIP_SIZE: usize = 8 << 20;
@@ -264,9 +341,7 @@ impl Time {
 #[derive(Default)]
 pub struct I2c {
     pub time: Time,
-    /// 0 to 100.
-    pub battery: u8,
-    gauge: Vec<u8>,
+    pub power: Power,
     scl: bool,
     sda: bool,
     /// The chip pulls the data wire low.
@@ -289,36 +364,18 @@ enum State {
 }
 
 impl I2c {
-    pub fn new(battery: u8) -> Self {
-        Self {
-            battery,
-            ..Self::default()
-        }
-    }
-
     fn read_reg(&self) -> u8 {
         if self.chip == 0xA2 {
             return self.time.reg(self.reg);
         }
-        // Shown as 100 % at 96 % of the gauge's own scale.
-        let soc = u32::from(self.battery) * 0x6000 / 100 + 0x20;
-        match self.reg {
-            0 => 0xA0,
-            2 => 0x2F,
-            3 => 0,
-            4 => (soc >> 8) as u8,
-            5 => soc as u8,
-            6 => 130, // 25 degrees
-            r => self.gauge.get(usize::from(r)).copied().unwrap_or(0),
-        }
+        self.power.read(self.reg)
     }
 
     fn write_reg(&mut self, v: u8) {
         if self.chip == 0xA2 {
             self.time.set_reg(self.reg, v);
         } else {
-            self.gauge.resize(256, 0);
-            self.gauge[usize::from(self.reg)] = v;
+            self.power.write(self.reg, v);
         }
     }
 
@@ -384,7 +441,8 @@ impl I2c {
         match self.state {
             State::Address => {
                 self.chip = self.byte & !1;
-                if self.chip != 0xA2 && self.chip != 0xC6 {
+                let gauge = self.chip == 0xC6 && !self.power.gauge_missing;
+                if self.chip != 0xA2 && !gauge {
                     self.pulls = false;
                     self.state = State::Idle;
                 }
@@ -402,6 +460,40 @@ impl I2c {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_screen_obeys_sleep_inversion_and_rotation() {
+        let mut l = Lcd::default();
+        let send = |l: &mut Lcd, c: u8, d: &[u8]| {
+            l.command(c);
+            d.iter().for_each(|b| l.data(*b));
+        };
+        for c in [0x11, 0x21, 0x29] {
+            l.command(c);
+        }
+        assert!(l.visible());
+        let window = |l: &mut Lcd, x: u8, y: u8| {
+            send(l, 0x2A, &[0, x, 0, x]);
+            send(l, 0x2B, &[0, y, 0, y]);
+            send(l, 0x2C, &[0xF8, 0x00]);
+        };
+        window(&mut l, 52, 40);
+        assert_eq!(l.fb[0], 0xF800);
+        l.command(0x20);
+        assert_eq!(l.fb[0], 0x07FF);
+        l.command(0x21);
+        send(&mut l, 0x36, &[8]);
+        assert_eq!(l.fb[0], 0x001F);
+        // Half a turn: the far corner of the memory is the near one of the glass.
+        send(&mut l, 0x36, &[0xC0]);
+        window(&mut l, 53, 40);
+        assert_eq!(l.fb[LCD_W * LCD_H - 1], 0xF800);
+        l.command(0x28);
+        assert!(!l.visible());
+        l.command(0x29);
+        l.command(0x10);
+        assert!(!l.visible());
+    }
 
     #[test]
     fn the_clock_rolls_over() {
