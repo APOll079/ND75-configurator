@@ -8,7 +8,7 @@ use crate::matrix::Matrix;
 use crate::pictures;
 use crate::power::Load;
 use crate::radio::Radio;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const FLASH: usize = 0x4_0000;
 const RAM: usize = 0x4000;
@@ -161,6 +161,8 @@ pub struct Board {
     regs: Regs,
     pub lcd: Lcd,
     pub chip: FlashChip,
+    /// Every picture asked of that chip: where from, width and height.
+    pub asked: BTreeSet<(usize, usize, usize)>,
     pub i2c: I2c,
     pub matrix: Matrix,
     pub leds: Leds,
@@ -276,6 +278,7 @@ impl Board {
             regs: Regs::default(),
             lcd: Lcd::default(),
             chip: pictures::chip(),
+            asked: BTreeSet::new(),
             i2c: I2c::default(),
             matrix: Matrix::default(),
             leds: Leds::default(),
@@ -378,6 +381,7 @@ impl Board {
         b.lcd = std::mem::take(&mut self.lcd);
         self.chip.deselect();
         b.chip = std::mem::take(&mut self.chip);
+        b.asked = std::mem::take(&mut self.asked);
         b.i2c = std::mem::take(&mut self.i2c);
         b.matrix = std::mem::take(&mut self.matrix);
         b.power_at = self.power_at;
@@ -524,10 +528,11 @@ impl Board {
         let Some((_, from, len)) = self.dma.take() else {
             return;
         };
+        let (_, _, w, h) = self.lcd.window();
+        self.asked.insert((from, w, h));
         let end = (from + len).min(self.chip.mem.len());
         let src = &self.chip.mem[from.min(end)..end];
         if src.iter().all(|b| *b == 0xFF) {
-            let (_, _, w, h) = self.lcd.window();
             for v in pictures::stand_in(&self.flash, from, w, h) {
                 self.lcd.data((v >> 8) as u8);
                 self.lcd.data(v as u8);

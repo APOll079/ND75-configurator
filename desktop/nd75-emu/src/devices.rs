@@ -173,7 +173,8 @@ fn swap_red_blue(v: u16) -> u16 {
     v >> 11 | v & 0x07E0 | v << 11
 }
 
-pub const CHIP_SIZE: usize = 8 << 20;
+/// 16 MB: the driver's 141 frames from 0x740000 just fit (FIRMWARE_RADIO_IMAGE 7).
+pub const CHIP_SIZE: usize = 16 << 20;
 
 /// The SPI flash chip that holds the pictures.
 pub struct FlashChip {
@@ -185,20 +186,25 @@ pub struct FlashChip {
 
 impl Default for FlashChip {
     fn default() -> Self {
-        Self {
-            mem: vec![0xFF; CHIP_SIZE],
-            writes: 0,
-            tx: Vec::new(),
-        }
+        Self::new(vec![0xFF; CHIP_SIZE])
     }
 }
 
 impl FlashChip {
+    /// A chip with this on it.
+    pub fn new(mem: Vec<u8>) -> Self {
+        Self {
+            mem,
+            writes: 0,
+            tx: Vec::new(),
+        }
+    }
+
     fn addr(&self) -> Option<usize> {
         let [_, a, b, c, ..] = self.tx[..] else {
             return None;
         };
-        Some((usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c)) % CHIP_SIZE)
+        Some((usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c)) % self.mem.len())
     }
 
     pub fn select(&mut self) {
@@ -231,12 +237,12 @@ impl FlashChip {
         match self.tx.first() {
             Some(3) if n >= 4 => {
                 // Only the count matters now, not what was clocked out.
-                let v = self.mem[(self.addr().unwrap_or(0) + n - 4) % CHIP_SIZE];
+                let v = self.mem[(self.addr().unwrap_or(0) + n - 4) % self.mem.len()];
                 self.tx.push(b);
                 v
             }
             Some(5) => 0,
-            Some(0x9F) => [0xEF, 0x40, 0x17][(n - 1).min(2)],
+            Some(0x9F) => [0xEF, 0x40, 0x18][(n - 1).min(2)],
             _ => {
                 self.tx.push(b);
                 0xFF
