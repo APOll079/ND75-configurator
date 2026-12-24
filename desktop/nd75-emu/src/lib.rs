@@ -15,6 +15,7 @@ pub use transport::{Emulator, Interface};
 use board::{Board, FLASH, HZ};
 use cpu::{Cpu, Fault};
 use usb::Host;
+pub use usb::{Failed, UsbFault, UsbInfo, UsbInterface};
 
 /// Cycles between two looks at the USB bus (125 us).
 const BUS: u64 = HZ / 8000;
@@ -108,8 +109,8 @@ impl Emu {
         b.i2c.time = self.board.i2c.time;
         b.i2c.battery = self.board.i2c.battery;
         b.charging = self.board.charging;
+        self.host = self.host.power_cycled(&mut b);
         self.board = b;
-        self.host = Host::default();
         self.fault = None;
         self.reset();
     }

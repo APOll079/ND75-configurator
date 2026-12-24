@@ -4,6 +4,7 @@
 use crate::cpu::Bus;
 use crate::devices::{FlashChip, I2c, Lcd};
 use crate::pictures;
+use crate::usb;
 use std::collections::VecDeque;
 
 pub const FLASH: usize = 0x4_0000;
@@ -81,6 +82,12 @@ pub struct Board {
     pub usb_status: u32,
     /// Endpoint 0 to 6 control.
     pub usb_ep: [u32; 7],
+    /// The bus is idle: the suspend status reads as set.
+    pub usb_suspended: bool,
+    /// The firmware drove the bus to wake the computer.
+    pub usb_wake: bool,
+    /// No cable, so the charger has no power.
+    pub usb_cable_out: bool,
 }
 
 /// Plain registers: the first 256 bytes of every 8 KB block, and the
@@ -144,6 +151,9 @@ impl Board {
             usb_ram: [0; 512],
             usb_status: 0,
             usb_ep: [0; 7],
+            usb_suspended: false,
+            usb_wake: false,
+            usb_cable_out: false,
         }
     }
 
@@ -157,6 +167,10 @@ impl Board {
 
     pub fn usb_pull_up(&self) -> bool {
         self.reg(USB + 0x10) >> 29 & 1 != 0
+    }
+
+    pub fn usb_address(&self) -> u8 {
+        self.reg(USB + 0x0C) as u8 & 0x7F
     }
 
     fn reg(&self, a: u32) -> u32 {
@@ -326,7 +340,8 @@ impl Board {
             v = v & !(1 << 15) | (self.i2c.data() as u32) << 15;
         }
         if port == P1 {
-            v = v & !(3 << 16) | (self.charging as u32) << 16 | (self.charging as u32) << 17;
+            let charging = (self.charging && !self.usb_cable_out) as u32;
+            v = v & !(3 << 16) | charging << 16 | charging << 17;
             if self.i2c.battery < 100 {
                 v &= !(1 << 16);
             }
@@ -391,7 +406,9 @@ impl Board {
                     | (u.hold.is_none() as u32) << 5
                     | ((u.hold.is_none() && u.shift.is_none()) as u32) << 6
             }
-            _ if a == USB + 4 => self.usb_status,
+            _ if a == USB + 4 => {
+                self.usb_status | if self.usb_suspended { usb::SUSPEND } else { 0 }
+            }
             _ if a == USB + 0x80 || a == USB + 0x8C => 0,
             _ if (USB + 0x18..USB + 0x34).contains(&a) => {
                 self.usb_ep[((a - USB - 0x18) / 4) as usize]
@@ -480,6 +497,11 @@ impl Board {
             }
             _ if (FMC..FMC + 0x20).contains(&a) => self.internal_flash(a - FMC, v),
             _ if a == USB + 8 => self.usb_status &= !v,
+            // Signal control: 6 drives the wake-up signal (0x1078).
+            _ if a == USB + 0x14 => {
+                self.usb_wake |= v == 6;
+                self.regs.insert(a, v);
+            }
             _ if (USB + 0x18..USB + 0x34).contains(&a) => {
                 self.usb_ep[((a - USB - 0x18) / 4) as usize] = v;
             }
