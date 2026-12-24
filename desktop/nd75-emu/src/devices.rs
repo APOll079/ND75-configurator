@@ -1,7 +1,8 @@
-//! What sits around the processor on the board: the screen, the 8 MB flash
+//! What sits around the processor on the board: the screen, the 16 MB flash
 //! chip, the clock chip and the battery gauge.
 
 use crate::power::Power;
+use crate::storage::{self, Armed, Memory, Op};
 
 pub const LCD_W: usize = 135;
 pub const LCD_H: usize = 240;
@@ -173,15 +174,20 @@ fn swap_red_blue(v: u16) -> u16 {
     v >> 11 | v & 0x07E0 | v << 11
 }
 
-/// 16 MB: the driver's 141 frames from 0x740000 just fit (FIRMWARE_RADIO_IMAGE 7).
+/// 16 MB: the official driver's limit of 141 frames is what fits from
+/// 0x740000 to 16 MiB (docs/FIRMWARE_RADIO_IMAGE.md section 7, M-H).
 pub const CHIP_SIZE: usize = 16 << 20;
 
-/// The SPI flash chip that holds the pictures.
+/// The SPI flash chip that holds the pictures, a W25Q-style part.
 pub struct FlashChip {
     pub mem: Vec<u8>,
     /// Counts erases and writes.
     pub writes: u64,
     tx: Vec<u8>,
+    /// The write enable latch, set by 06.
+    enabled: bool,
+    /// The erase or program under way; meanwhile only status is answered.
+    pub(crate) op: Option<Op>,
 }
 
 impl Default for FlashChip {
@@ -197,6 +203,8 @@ impl FlashChip {
             mem,
             writes: 0,
             tx: Vec::new(),
+            enabled: false,
+            op: None,
         }
     }
 
@@ -211,38 +219,88 @@ impl FlashChip {
         self.tx.clear();
     }
 
-    pub fn deselect(&mut self) {
-        if let Some(a) = self.addr() {
-            let erase = match self.tx[0] {
-                0x20 => 0x1000,
-                0x52 => 0x8000,
-                0xD8 => 0x1_0000,
-                _ => 0,
-            };
-            self.writes += u64::from(erase > 0 || self.tx[0] == 2);
-            if erase > 0 {
-                let a = a & !(erase - 1);
-                self.mem[a..a + erase].fill(0xFF);
-            } else if self.tx[0] == 2 {
-                for (i, v) in self.tx[4..].iter().enumerate() {
-                    self.mem[a & !0xFF | (a + i) & 0xFF] &= v;
-                }
-            }
+    /// The end of a command: write enable, erase or program.
+    pub(crate) fn deselect(&mut self, now: u64, armed: &mut Armed) {
+        let tx = std::mem::take(&mut self.tx);
+        if self.op.is_some() {
+            return;
         }
+        match tx[..] {
+            [6] => self.enabled = true,
+            [4] => self.enabled = false,
+            [op @ (0x20 | 0x52 | 0xD8), a, b, c] if self.enabled => {
+                let (size, time) = match op {
+                    0x20 => (0x1000, storage::SECTOR_ERASE),
+                    0x52 => (0x8000, storage::BLOCK32_ERASE),
+                    _ => (0x1_0000, storage::BLOCK64_ERASE),
+                };
+                let a = usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c);
+                self.start(armed, now, time, a & !(size - 1), size, size, None);
+            }
+            [2, a, b, c, ref data @ ..] if self.enabled && !data.is_empty() => {
+                let a = usize::from(a) << 16 | usize::from(b) << 8 | usize::from(c);
+                // More than a page: the last 256 bytes count.
+                let skip = data.len().saturating_sub(256);
+                let data = data[skip..].to_vec();
+                let a = a & !0xFF | (a + skip) & 0xFF;
+                let time = storage::PAGE_PROGRAM;
+                self.start(armed, now, time, a, 0x100, data.len(), Some(data));
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        &mut self,
+        armed: &mut Armed,
+        now: u64,
+        time: u64,
+        at: usize,
+        wrap: usize,
+        len: usize,
+        data: Option<Vec<u8>>,
+    ) {
+        let at = at % self.mem.len();
+        let memory = Memory::Pictures;
+        self.op = Some(Op::new(armed, memory, now, time, at, wrap, len, data));
+    }
+
+    /// Ends what is under way if its time is up. True if the power goes now.
+    pub(crate) fn finish(&mut self, now: u64) -> bool {
+        let Some(op) = self.op.take_if(|op| now >= op.until()) else {
+            return false;
+        };
+        op.finish(&mut self.mem);
+        self.writes += 1;
+        self.enabled = false;
+        op.cut
+    }
+
+    /// The power went.
+    pub(crate) fn power_off(&mut self, now: u64) {
+        if let Some(op) = self.op.take() {
+            op.interrupt(&mut self.mem, now);
+            self.writes += 1;
+        }
+        self.enabled = false;
         self.tx.clear();
     }
 
     pub fn transfer(&mut self, b: u8) -> u8 {
         let n = self.tx.len();
+        let busy = self.op.is_some();
         match self.tx.first() {
-            Some(3) if n >= 4 => {
+            // Busy and write enable latch; repeats as long as it is clocked.
+            Some(5) => u8::from(busy) | u8::from(self.enabled) << 1,
+            Some(3) if n >= 4 && !busy => {
                 // Only the count matters now, not what was clocked out.
                 let v = self.mem[(self.addr().unwrap_or(0) + n - 4) % self.mem.len()];
                 self.tx.push(b);
                 v
             }
-            Some(5) => 0,
-            Some(0x9F) => [0xEF, 0x40, 0x18][(n - 1).min(2)],
+            // A W25Q128. The firmware never asks.
+            Some(0x9F) if !busy => [0xEF, 0x40, 0x18][(n - 1).min(2)],
             _ => {
                 self.tx.push(b);
                 0xFF
@@ -252,7 +310,7 @@ impl FlashChip {
 
     /// Where a read that has just been started begins.
     pub fn read_from(&self) -> Option<usize> {
-        (self.tx.first() == Some(&3) && self.tx.len() == 4)
+        (self.op.is_none() && self.tx.first() == Some(&3) && self.tx.len() == 4)
             .then(|| self.addr())
             .flatten()
     }
@@ -530,16 +588,42 @@ mod tests {
     #[test]
     fn the_flash_chip_programs_and_erases() {
         let mut f = FlashChip::default();
-        let send = |f: &mut FlashChip, b: &[u8]| {
+        let (mut now, mut armed) = (0, None);
+        let mut send = |f: &mut FlashChip, b: &[u8]| {
             f.select();
             let r: Vec<u8> = b.iter().map(|b| f.transfer(*b)).collect();
-            f.deselect();
+            f.deselect(now, &mut armed);
+            now += 1;
             r
         };
+        let done = |f: &mut FlashChip| assert!(!f.finish(u64::MAX));
+        // Nothing without write enable.
         send(&mut f, &[2, 0, 0x10, 0xFF, 1, 2]);
+        done(&mut f);
+        assert_eq!(f.mem[0x10FF], 0xFF);
+        send(&mut f, &[6]);
+        assert_eq!(send(&mut f, &[5, 0, 0])[1..], [2, 2]);
+        send(&mut f, &[2, 0, 0x10, 0xFF, 1, 2]);
+        // Busy: status says so, reads and writes are ignored.
+        assert_eq!(send(&mut f, &[5, 0])[1], 3);
+        assert_eq!(send(&mut f, &[3, 0, 0x10, 0xFF, 0])[4], 0xFF);
+        send(&mut f, &[0x20, 0, 0x10, 0]);
+        done(&mut f);
+        // Done, and write enable has dropped. The page wraps.
+        assert_eq!(send(&mut f, &[5, 0])[1], 0);
         assert_eq!((f.mem[0x10FF], f.mem[0x1000]), (1, 2));
         assert_eq!(send(&mut f, &[3, 0, 0x10, 0xFF, 0, 0])[4..], [1, 0xFF]);
         send(&mut f, &[0x20, 0, 0x10, 0]);
-        assert_eq!(f.mem[0x10FF], 0xFF);
+        done(&mut f);
+        assert_eq!(f.mem[0x10FF], 1);
+        send(&mut f, &[6]);
+        send(&mut f, &[4]);
+        send(&mut f, &[0x20, 0, 0x10, 0]);
+        done(&mut f);
+        assert_eq!(f.mem[0x10FF], 1);
+        send(&mut f, &[6]);
+        send(&mut f, &[0x20, 0, 0x10, 0]);
+        done(&mut f);
+        assert_eq!((f.mem[0x10FF], f.writes), (0xFF, 2));
     }
 }

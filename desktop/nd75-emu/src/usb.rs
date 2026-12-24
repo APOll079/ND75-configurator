@@ -428,13 +428,17 @@ impl Host {
         }
     }
 
-    /// The cable stays as it is when the keyboard is switched off and on.
-    pub(crate) fn power_cycled(&self) -> Host {
-        Host {
+    /// The keyboard lost power: transfers under way fail, and it is set up
+    /// again when it comes back. The cable stays as it is; times start over.
+    pub(crate) fn power_cycled(&mut self) {
+        self.detach();
+        *self = Host {
             unplugged: self.unplugged,
             lights: self.lights,
+            replies: std::mem::take(&mut self.replies),
+            next_id: self.next_id,
             ..Host::default()
-        }
+        };
     }
 
     fn resume(&mut self, b: &mut Board) {
