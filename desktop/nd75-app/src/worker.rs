@@ -1551,9 +1551,8 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(40);
         let level = loop {
             let left = until.saturating_duration_since(Instant::now());
-            match w.rx.recv_timeout(left).expect("a battery level") {
-                Event::Battery(Some(b)) => break b,
-                _ => {}
+            if let Event::Battery(Some(b)) = w.rx.recv_timeout(left).expect("a battery level") {
+                break b;
             }
         };
         assert_eq!(level, 4);
