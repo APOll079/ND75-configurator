@@ -117,7 +117,7 @@ fn painted_keys_show_their_own_colours() {
         .map(|(n, slot)| {
             let n = n as u8;
             let colour = [n * 3, 255 - n * 3, n % 7 * 40];
-            (*slot, (n % 9 != 0).then_some(colour))
+            (*slot, (!n.is_multiple_of(9)).then_some(colour))
         })
         .collect();
     let mut d = k.device();

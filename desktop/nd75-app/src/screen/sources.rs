@@ -22,7 +22,10 @@ const MAX_CALENDAR: u64 = 50 * 1024 * 1024;
 
 /// The last file read, kept until it changes: the preview asks every other
 /// second and a calendar can be large.
-static LAST: Mutex<Option<(PathBuf, SystemTime, u64, Arc<ical::Calendar>)>> = Mutex::new(None);
+static LAST: Mutex<Option<Read>> = Mutex::new(None);
+
+/// The file, when it changed, its size and what was in it.
+type Read = (PathBuf, SystemTime, u64, Arc<ical::Calendar>);
 
 fn read(path: &Path) -> Result<Arc<ical::Calendar>, String> {
     let cant = |_| "Can't read the file".to_owned();

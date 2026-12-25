@@ -114,9 +114,12 @@ fn unfold(text: &str) -> Vec<String> {
     lines
 }
 
+/// A property's name, its parameters and its value.
+type Property<'a> = (String, Vec<(String, String)>, &'a str);
+
 /// Name, parameters and value of one line. Quoted parameter values may hold
 /// ':' and ';'.
-fn property(line: &str) -> Option<(String, Vec<(String, String)>, &str)> {
+fn property(line: &str) -> Option<Property<'_>> {
     let mut quoted = false;
     let mut parts = Vec::new();
     let mut from = 0;
@@ -500,11 +503,7 @@ impl Rule {
                             && self.allows_month(d))
                         .then_some(d)
                     }));
-                } else if !self.by_month.is_empty() {
-                    for m in 1..=12 {
-                        self.month_dates(y, m, first.day(), &mut days);
-                    }
-                } else if !self.by_month_day.is_empty() {
+                } else if !self.by_month.is_empty() || !self.by_month_day.is_empty() {
                     for m in 1..=12 {
                         self.month_dates(y, m, first.day(), &mut days);
                     }

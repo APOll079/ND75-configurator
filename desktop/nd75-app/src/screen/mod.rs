@@ -1716,10 +1716,11 @@ impl ScreenTab {
             if theme::check(ui, &mut self.inverted, "Swap background and text").changed() {
                 self.dirty = true;
             }
-            if self.mode_can_animate() && self.animated() {
-                if theme::check(ui, &mut self.animate_send, "Send as animation").changed() {
-                    self.dirty = true;
-                }
+            if self.mode_can_animate()
+                && self.animated()
+                && theme::check(ui, &mut self.animate_send, "Send as animation").changed()
+            {
+                self.dirty = true;
             }
         });
     }
