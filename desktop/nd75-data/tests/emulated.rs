@@ -107,10 +107,7 @@ fn consumer(usage: u16) -> Sent {
 }
 
 fn mouse(buttons: u8, wheel: u8) -> Sent {
-    vec![
-        (2, vec![6, buttons, 0, 0, wheel]),
-        (2, vec![6, 0, 0, 0, 0]),
-    ]
+    vec![(2, vec![6, buttons, 0, 0, wheel]), (2, vec![6, 0, 0, 0, 0])]
 }
 
 /// What a label promises, from the USB usage tables and not from the key list.
@@ -135,7 +132,10 @@ fn promised(label: &str) -> Option<Sent> {
     if let Some(n) = label.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()) {
         return usage(if n <= 12 { 0x39 + n } else { 0x68 + n - 13 });
     }
-    if let Some(n) = label.strip_prefix("Num ").and_then(|n| n.parse::<u8>().ok()) {
+    if let Some(n) = label
+        .strip_prefix("Num ")
+        .and_then(|n| n.parse::<u8>().ok())
+    {
         return usage(if n == 0 { 0x62 } else { 0x58 + n });
     }
     if let Ok(n) = label.parse::<u8>() {
@@ -376,7 +376,10 @@ fn untouched_and_emptied_keys_send_what_the_app_shows() {
 fn remapped_keys_keep_their_fn_built_ins() {
     let mut board = Board::new();
     let keys = changeable(Layer::Base);
-    let patches: Vec<_> = keys.iter().map(|k| (k.slot, KeyBinding::key(0x73))).collect();
+    let patches: Vec<_> = keys
+        .iter()
+        .map(|k| (k.slot, KeyBinding::key(0x73)))
+        .collect();
     board.write(Layer::Base, &patches);
     let named = |n: &str| {
         keys.iter()
@@ -384,7 +387,12 @@ fn remapped_keys_keep_their_fn_built_ins() {
             .unwrap()
             .slot
     };
-    for (name, link) in [("2.4 GHz", 2), ("USB mode", 0), ("Bluetooth 1", 1), ("USB mode", 0)] {
+    for (name, link) in [
+        ("2.4 GHz", 2),
+        ("USB mode", 0),
+        ("Bluetooth 1", 1),
+        ("USB mode", 0),
+    ] {
         board.tap(&[FN_SLOT, named(name)]);
         board.emu.lock().run_ms(3000);
         assert_eq!(board.emu.lock().link_mode(), link, "Fn + {name}");
