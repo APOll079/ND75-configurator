@@ -3,6 +3,7 @@
 
 use crate::actions;
 use crate::keyboard::Keyboard;
+use crate::macros::rekey;
 use crate::run_editor::{Do, RunEdit};
 use crate::theme::{self, semibold, MUTED, TEXT_2};
 use crate::worker::{Change, Cmd, Source, Written};
@@ -147,6 +148,15 @@ struct Line {
     bytes: Option<([u8; 4], [u8; 4])>,
 }
 
+/// A macro from the Macros tab, offered in the picker.
+pub struct MacroChoice {
+    pub name: String,
+    pub mode: RunMode,
+    pub count: u8,
+    /// The keyboard holds it under its number in this list.
+    pub written: bool,
+}
+
 struct Picker {
     slot: usize,
     mods: u8,
@@ -167,8 +177,14 @@ pub struct KeymapTab {
     /// Open the picker for this slot once the read finishes.
     open_after_read: Option<usize>,
     catalog: Option<(LegendSet, Vec<CatalogGroup>)>,
-    /// Macros from the Macros tab, offered in the picker: (name, mode, count).
-    pub macros: Vec<(String, RunMode, u8)>,
+    /// Macros from the Macros tab, offered in the picker.
+    pub macros: Vec<MacroChoice>,
+    /// Keys a macro write that didn't finish left cleared.
+    pub waiting: usize,
+    /// A macro was picked that isn't on the keyboard: ask to write it first.
+    ask_macro: Option<rekey::Bind>,
+    /// Asked for: write the macros and give this key one of them.
+    pub macro_bind: Option<rekey::Bind>,
     config_note: Option<(bool, String)>,
     /// A file dialog for Load config, running on its own thread.
     file_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
@@ -284,6 +300,9 @@ impl KeymapTab {
             open_after_read: None,
             catalog: None,
             macros: Vec::new(),
+            waiting: 0,
+            ask_macro: None,
+            macro_bind: None,
             config_note: None,
             file_rx: None,
             read_after_error: false,
@@ -637,17 +656,16 @@ impl KeymapTab {
             .iter()
             .filter_map(|k| {
                 let now = read_slot_bytes(raw, k.slot);
-                let (_, mode, count) = self.macros.get(now[1] as usize).filter(|_| now[0] == 6)?;
-                let new = [
-                    6,
-                    now[1],
-                    *mode as u8,
-                    if *mode == RunMode::PlayTimes {
-                        *count
-                    } else {
-                        0
-                    },
-                ];
+                let m = self
+                    .macros
+                    .get(now[1] as usize)
+                    .filter(|m| now[0] == 6 && m.written)?;
+                let count = if m.mode == RunMode::PlayTimes {
+                    m.count
+                } else {
+                    0
+                };
+                let new = [6, now[1], m.mode as u8, count];
                 (new != now).then_some((k.slot, now, new))
             })
             .collect()
@@ -655,13 +673,13 @@ impl KeymapTab {
 
     /// Keys on the shown layer bound to a macro number past the macros known
     /// from the Macros tab. The keyboard reads an erased entry for those and
-    /// can reset when one is pressed. Nothing is reported while no macros are
-    /// known (they may just not have been read yet).
+    /// can reset when one is pressed. Nothing is reported while the list and
+    /// the keyboard aren't known to agree.
     fn missing_macro_keys(&self, layout: &LayoutDef) -> usize {
         let ReadState::Ok(r) = &self.read else {
             return 0;
         };
-        if self.macros.is_empty() {
+        if self.macros.is_empty() || !self.macros.iter().all(|m| m.written) {
             return 0;
         }
         let raw = r.raw(self.layer);
@@ -980,6 +998,21 @@ impl KeymapTab {
         if let Some((ok, t)) = &self.config_note {
             theme::note(ui, *ok, t);
         }
+        if self.waiting > 0 && !self.busy() {
+            let (s, are) = if self.waiting == 1 {
+                ("", "is")
+            } else {
+                ("s", "are")
+            };
+            theme::note(
+                ui,
+                false,
+                &format!(
+                    "{} key{s} {are} cleared until the macros are written: write them on the Macros tab.",
+                    self.waiting
+                ),
+            );
+        }
         let missing = self.missing_macro_keys(layout);
         if missing > 0 {
             theme::note(
@@ -1096,6 +1129,69 @@ impl KeymapTab {
 
         self.picker_ui(ui.ctx(), layout, legends, send);
         self.confirm_ui(ui.ctx(), layout, legends, send);
+        self.ask_macro_ui(ui.ctx(), layout, legends);
+    }
+
+    fn ask_macro_ui(&mut self, ctx: &egui::Context, layout: &LayoutDef, legends: LegendSet) {
+        let Some((layer, slot, n)) = self.ask_macro else {
+            return;
+        };
+        let Some(m) = self.macros.get(n) else {
+            self.ask_macro = None;
+            return;
+        };
+        let fn_ = if layer == Layer::Fn { "Fn+" } else { "" };
+        let key = format!("{fn_}{}", self.key_name(layout, legends, slot));
+        let text = format!(
+            "\u{201c}{}\u{201d} isn't on the keyboard yet. This replaces every macro on the keyboard with the {} on the Macros tab, then sets {key}.",
+            m.name,
+            self.macros.len()
+        );
+        let mut yes = false;
+        let mut no = escaped(ctx);
+        theme::dialog(ctx, "ask-macro", "Write the macros first?", 420.0, |ui| {
+            ui.label(text);
+            theme::dialog_buttons(ui, |ui| {
+                if theme::primary(ui, "Write and set", true).clicked() {
+                    yes = true;
+                }
+                if theme::secondary(ui, "Cancel", true).clicked() {
+                    no = true;
+                }
+            });
+        });
+        if yes {
+            self.ask_macro = None;
+            self.macro_bind = Some((layer, slot, n));
+            self.write = WriteStatus::Busy("Writing the macros");
+        } else if no {
+            self.ask_macro = None;
+        }
+    }
+
+    /// The macros were written, maybe to give a picked key one of them.
+    pub fn on_macros_written(
+        &mut self,
+        picked: Option<(rekey::Bind, String)>,
+        error: Option<String>,
+        layout: &LayoutDef,
+        legends: LegendSet,
+    ) {
+        // An undo would put back macro numbers from before this write.
+        let numbered = |l: &Layer9| (0..143).any(|s| read_slot_bytes(l, s)[0] == 6);
+        if self.done.as_ref().is_some_and(|d| numbered(&d.before)) {
+            self.done = None;
+        }
+        let Some(((layer, slot, _), name)) = picked else {
+            return;
+        };
+        self.write = WriteStatus::Idle;
+        let fn_ = if layer == Layer::Fn { "Fn+" } else { "" };
+        let key = format!("{fn_}{}", self.key_name(layout, legends, slot));
+        match error {
+            None => self.config_note = Some((true, format!("{key} now plays {name}."))),
+            Some(e) => self.write = WriteStatus::Error(format!("{key} wasn't set: {e}")),
+        }
     }
 
     /// The last change with its Undo, an error, or the write in progress.
@@ -1275,26 +1371,23 @@ impl KeymapTab {
                         }
                     });
                 });
-                let rows: Vec<Vec<String>> = [
-                    (Layer::Base, None),
-                    (Layer::Fn, fn_empty(k.slot)),
-                ]
-                .into_iter()
-                .map(|(layer, built)| {
-                    let mut row = vec![layer_name(layer).to_owned()];
-                    match read {
-                        None => row.push("Not read".into()),
-                        Some(r) => {
-                            row.push(match r.map(layer).get(k.slot) {
-                                Some(b) if !is_unbound(b) => binding_label(b, legends),
-                                _ => built.unwrap_or_else(|| "Default".into()),
-                            });
-                            row.push(hex(read_slot_bytes(r.raw(layer), k.slot)));
+                let rows: Vec<Vec<String>> = [(Layer::Base, None), (Layer::Fn, fn_empty(k.slot))]
+                    .into_iter()
+                    .map(|(layer, built)| {
+                        let mut row = vec![layer_name(layer).to_owned()];
+                        match read {
+                            None => row.push("Not read".into()),
+                            Some(r) => {
+                                row.push(match r.map(layer).get(k.slot) {
+                                    Some(b) if !is_unbound(b) => binding_label(b, legends),
+                                    _ => built.unwrap_or_else(|| "Default".into()),
+                                });
+                                row.push(hex(read_slot_bytes(r.raw(layer), k.slot)));
+                            }
                         }
-                    }
-                    row
-                })
-                .collect();
+                        row
+                    })
+                    .collect();
                 theme::table(
                     ui,
                     &[
@@ -1306,7 +1399,9 @@ impl KeymapTab {
                 );
                 ui.add_space(8.0);
                 let disabled: Option<String> = if k.slot == FN_SLOT {
-                    Some("The Fn key can't be changed: the keyboard's own shortcuts need it.".into())
+                    Some(
+                        "The Fn key can't be changed: the keyboard's own shortcuts need it.".into(),
+                    )
                 } else if fixed(self.layer, k.slot) {
                     Some("Built into the keyboard. Only the base layer can change.".into())
                 } else if read.is_none() {
@@ -1482,24 +1577,27 @@ impl KeymapTab {
         }
         let macro_group = (!self.macros.is_empty()).then(|| CatalogGroup {
             name: "Macros",
-            note: Some("Plays the macro as it was last written from the Macros tab."),
+            note: Some("A macro that isn't on the keyboard yet is written first."),
             entries: self
                 .macros
                 .iter()
                 .enumerate()
-                .map(|(i, (name, mode, count))| CatalogEntry {
+                .map(|(i, m)| CatalogEntry {
                     id: format!("macro-{i}"),
-                    label: if *mode == RunMode::PlayTimes {
-                        format!("{name} ({}, {count} times)", mode.name().to_lowercase())
-                    } else {
-                        format!("{name} ({})", mode.name().to_lowercase())
+                    label: {
+                        let (name, mode) = (&m.name, m.mode.name().to_lowercase());
+                        if m.mode == RunMode::PlayTimes {
+                            format!("{name} ({mode}, {} times)", m.count)
+                        } else {
+                            format!("{name} ({mode})")
+                        }
                     },
                     binding: KeyBinding {
                         page: KeyPage::Macro,
                         usage_low: i as u8,
-                        usage_high: *mode as u8,
-                        modifiers: if *mode == RunMode::PlayTimes {
-                            *count
+                        usage_high: m.mode as u8,
+                        modifiers: if m.mode == RunMode::PlayTimes {
+                            m.count
                         } else {
                             0
                         },
@@ -1712,7 +1810,12 @@ impl KeymapTab {
             close = true;
         }
         if let Some(to) = picked {
-            self.change_key(k.slot, encode_binding(&to), send);
+            let n = usize::from(to.usage_low);
+            if to.page == KeyPage::Macro && self.macros.get(n).is_some_and(|m| !m.written) {
+                self.ask_macro = Some((self.layer, k.slot, n));
+            } else {
+                self.change_key(k.slot, encode_binding(&to), send);
+            }
             close = true;
         }
         if close {
@@ -1982,6 +2085,11 @@ fn swap_patches(
     }
     let settle = |k: &PhysicalKey, bytes: [u8; 4]| if bytes == empty(k) { [0; 4] } else { bytes };
     Some(vec![(a, now_a, settle(ka, eb)), (b, now_b, settle(kb, ea))])
+}
+
+/// Escape was pressed: for the dialogs, which close like the key picker.
+pub fn escaped(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
 
 /// A key no layer change can touch: the Fn key itself, and on the Fn layer
@@ -2265,8 +2373,10 @@ mod tests {
         let moved = patch_slot(&now, FN_SLOT, [2, 0, 4, 0]);
         assert_eq!(keep_fn_key(&now, moved), now);
         // One that is already changed can still be cleared by a file.
-        assert_eq!(keep_fn_key(&moved, patch_slot(&now, FN_SLOT, [0; 4]))
-            [6][0..4], [0; 4]);
+        assert_eq!(
+            keep_fn_key(&moved, patch_slot(&now, FN_SLOT, [0; 4]))[6][0..4],
+            [0; 4]
+        );
         assert_eq!(keep_fn_key(&moved, moved), moved);
     }
 

@@ -136,6 +136,8 @@ mod tests {
             }],
             mode: nd75_protocol::macros::RunMode::PlayOnce,
             count: 1,
+            slot: Some(0),
+            waiting: Vec::new(),
         }];
         p.debounce = 5;
         p.sleep = 0;

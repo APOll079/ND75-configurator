@@ -5,6 +5,7 @@
 //! [`Cmd::Write`] and [`Cmd::ApplyProfile`].
 
 use crate::config_file;
+use crate::macros::rekey;
 use crate::profiles::Profile;
 use crate::screen::{self, Job};
 use eframe::egui;
@@ -77,10 +78,13 @@ pub enum Cmd {
         what: &'static str,
         payload: Packet,
     },
-    /// Replace every macro on the keyboard (macros::encode_macros output).
-    WriteMacros(Vec<Packet>),
+    /// Replace every macro on the keyboard and bring the keys that play them
+    /// along.
+    WriteMacros(Box<rekey::Job>),
     /// Read the macros back (read-only, 0x14).
     ReadMacros,
+    /// The same, only to know what the keyboard holds.
+    PeekMacros,
     /// Set the key debounce preset (1..=5): read, change that byte, write, read back.
     SetDebounce(u8),
     /// Set the sleep preset (0 = off, 1..=3): same steps, byte `[6]`.
@@ -264,6 +268,8 @@ pub enum Event {
     },
     /// The macros as stored on the keyboard.
     MacrosRead(Result<Vec<Vec<MacroStep>>, String>),
+    MacrosSeen(Vec<Vec<MacroStep>>),
+    MacrosWritten(rekey::Outcome),
     /// The keyboard's setup, from `Cmd::CaptureProfile` (the name is empty).
     Captured(Result<Box<Profile>, String>),
     /// The result of `Cmd::ApplyProfile`, and the profile.
@@ -795,6 +801,15 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 };
                 emit(Event::MacrosRead(result));
             }
+            Cmd::PeekMacros => {
+                let held = dev
+                    .as_mut()
+                    .and_then(|d| d.read_macros().ok())
+                    .and_then(|p| decode_macros(&p).ok());
+                if let Some(steps) = held {
+                    emit(Event::MacrosSeen(steps));
+                }
+            }
             Cmd::CaptureProfile => {
                 let r = match dev.as_mut() {
                     Some(d) => capture_profile(d).map(Box::new),
@@ -815,15 +830,15 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
             }
             // Ends the loop before it gets here.
             Cmd::Quit => {}
-            Cmd::WriteMacros(packets) => {
-                let result = match dev.as_mut() {
-                    Some(d) => d.write_macros(&packets).map_err(|e| e.to_string()),
-                    None => Err("Not connected".into()),
+            Cmd::WriteMacros(job) => {
+                let out = match dev.as_mut() {
+                    Some(d) => rekey::write(d, &job, &config_file::auto_backup),
+                    None => rekey::Outcome {
+                        error: Some("Not connected".into()),
+                        ..Default::default()
+                    },
                 };
-                emit(Event::Done {
-                    what: "macros",
-                    result,
-                });
+                emit(Event::MacrosWritten(out));
             }
         }
     }
@@ -1035,7 +1050,7 @@ fn open_radio() -> Result<Nd75Device, String> {
 }
 
 /// Re-read, check nothing moved since the UI's read, patch, write, read back.
-fn write(
+pub(crate) fn write(
     d: &mut Nd75Device,
     layer: Layer,
     expect: &Layer9,
@@ -1382,6 +1397,8 @@ mod tests {
             ],
             mode: nd75_protocol::macros::RunMode::PlayOnce,
             count: 1,
+            slot: None,
+            waiting: Vec::new(),
         }];
         b.debounce = 4;
         b.sleep = 3;
