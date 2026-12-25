@@ -10,7 +10,7 @@ use eframe::egui::{self, Align2, RichText, ScrollArea, Ui, Vec2};
 use nd75_data::catalog::{
     build_catalog, entry_matches, with_modifiers, CatalogEntry, CatalogGroup, COMBO_MODIFIERS,
 };
-use nd75_data::fn_defaults::{fn_default, is_fn_locked};
+use nd75_data::fn_defaults::{fn_default, fn_media, is_fn_locked};
 use nd75_data::labels::{binding_label, is_unbound};
 use nd75_data::layout::{LayoutDef, PhysicalKey, FN_SLOT};
 use nd75_data::legends::{printed_legend, LegendSet};
@@ -520,9 +520,7 @@ impl KeymapTab {
                 let now = match (is_unbound(&b), layer) {
                     (false, _) => binding_label(&b, legends),
                     (true, Layer::Base) => name.clone(),
-                    (true, Layer::Fn) => {
-                        fn_default(slot).map_or_else(|| "Default".into(), |d| d.name.to_string())
-                    }
+                    (true, Layer::Fn) => fn_empty(slot).unwrap_or_else(|| "Default".into()),
                 };
                 let fn_ = if layer == Layer::Fn { "Fn+" } else { "" };
                 Line {
@@ -568,7 +566,7 @@ impl KeymapTab {
     /// Whether a key may be dragged: not the built-in Fn-layer functions, whose
     /// flash entries the firmware never reads.
     fn can_swap(layer: Layer, slot: usize) -> bool {
-        !(layer == Layer::Fn && is_fn_locked(slot))
+        !fixed(layer, slot)
     }
 
     fn open_picker(&mut self, slot: usize) {
@@ -589,7 +587,7 @@ impl KeymapTab {
         self.pending = None;
         self.clear_error();
         self.config_note = None;
-        if self.layer == Layer::Fn && is_fn_locked(slot) {
+        if fixed(self.layer, slot) {
             return;
         }
         if matches!(self.read, ReadState::Ok(_)) {
@@ -825,7 +823,14 @@ impl KeymapTab {
                 skipped.extend(more);
                 self.begin_load(file, base, fn_layer, skipped, true);
             }
-            Ok((base, fn_layer)) => self.begin_load(file, base, fn_layer, Vec::new(), false),
+            Ok((base, fn_layer)) => {
+                let ReadState::Ok(r) = &self.read else {
+                    return;
+                };
+                let base = keep_fn_key(&r.raw_base, base);
+                let fn_layer = keep_fn_key(&r.raw_fn, fn_layer);
+                self.begin_load(file, base, fn_layer, Vec::new(), false);
+            }
         }
     }
 
@@ -906,6 +911,7 @@ impl KeymapTab {
             };
             let Some(at) = at else {
                 if theme::primary(ui, "Read from keyboard", idle).clicked() {
+                    self.clear_error();
                     self.start_read(send);
                 }
                 match self.read {
@@ -931,6 +937,8 @@ impl KeymapTab {
                 }
             });
             if theme::secondary(ui, "Read again", idle).clicked() {
+                // The new read says how things are; an old error no longer does.
+                self.clear_error();
                 self.start_read(send);
             }
             if ui.available_width() > 130.0 {
@@ -1028,13 +1036,16 @@ impl KeymapTab {
         }
         if self.layer == Layer::Fn {
             for k in &layout.keys {
-                if let Some(d) = fn_default(k.slot) {
+                let cap = fn_default(k.slot)
+                    .map(|d| d.cap)
+                    .or_else(|| fn_media(k.slot).map(|m| m.cap));
+                if let Some(cap) = cap {
                     let empty = match &self.read {
                         ReadState::Ok(r) => r.fn_layer.get(k.slot).is_none_or(is_unbound),
                         _ => true,
                     };
                     if empty {
-                        built_in.insert(k.slot, d.cap.to_owned());
+                        built_in.insert(k.slot, cap.to_owned());
                     }
                 }
             }
@@ -1266,7 +1277,7 @@ impl KeymapTab {
                 });
                 let rows: Vec<Vec<String>> = [
                     (Layer::Base, None),
-                    (Layer::Fn, fn_default(k.slot).map(|d| d.name)),
+                    (Layer::Fn, fn_empty(k.slot)),
                 ]
                 .into_iter()
                 .map(|(layer, built)| {
@@ -1276,10 +1287,7 @@ impl KeymapTab {
                         Some(r) => {
                             row.push(match r.map(layer).get(k.slot) {
                                 Some(b) if !is_unbound(b) => binding_label(b, legends),
-                                _ => built.map_or_else(
-                                    || "Default".into(),
-                                    |n| format!("{n} (built in)"),
-                                ),
+                                _ => built.unwrap_or_else(|| "Default".into()),
                             });
                             row.push(hex(read_slot_bytes(r.raw(layer), k.slot)));
                         }
@@ -1297,7 +1305,9 @@ impl KeymapTab {
                     &rows,
                 );
                 ui.add_space(8.0);
-                let disabled: Option<String> = if self.layer == Layer::Fn && is_fn_locked(k.slot) {
+                let disabled: Option<String> = if k.slot == FN_SLOT {
+                    Some("The Fn key can't be changed: the keyboard's own shortcuts need it.".into())
+                } else if fixed(self.layer, k.slot) {
                     Some("Built into the keyboard. Only the base layer can change.".into())
                 } else if read.is_none() {
                     Some("Read from the keyboard first.".into())
@@ -1316,6 +1326,13 @@ impl KeymapTab {
                 match disabled {
                     Some(t) => {
                         ui.label(RichText::new(t).color(MUTED));
+                        // An Fn key that was changed elsewhere can be put back.
+                        if k.slot == FN_SLOT
+                            && off_stock(read, self.layer, k)
+                            && theme::secondary(ui, "Reset to stock", true).clicked()
+                        {
+                            reset_key = true;
+                        }
                     }
                     None if editing => {}
                     None => {
@@ -1937,10 +1954,10 @@ fn official_target(
     (out, skipped)
 }
 
-/// What a swap writes: [(slot, now, new); 2]. On the base layer an empty slot
-/// (firmware default) counts as the key's stock binding, and a key that ends
-/// up with its own stock binding goes back to 00 00 00 00 like the official
-/// tool stores it. None when both keys already do the same thing.
+/// What a swap writes: [(slot, now, new); 2]. An empty slot counts as what
+/// its key sends then (on the Fn layer some have a shortcut of their own),
+/// and a key that ends up with that goes back to 00 00 00 00 like the
+/// official tool stores it. None when both keys already do the same thing.
 fn swap_patches(
     layout: &LayoutDef,
     layer: Layer,
@@ -1950,29 +1967,42 @@ fn swap_patches(
 ) -> Option<Vec<Patch>> {
     let key = |slot| layout.keys.iter().find(|k| k.slot == slot);
     let (ka, kb) = (key(a)?, key(b)?);
-    if a == b {
+    if a == b || fixed(layer, a) || fixed(layer, b) {
         return None;
     }
     let (now_a, now_b) = (read_slot_bytes(raw, a), read_slot_bytes(raw, b));
-    let effective = |k: &PhysicalKey, now: [u8; 4]| {
-        if layer == Layer::Base && now == [0; 4] {
-            default_bytes(&k.default_base)
-        } else {
-            now
-        }
+    let empty = |k: &PhysicalKey| match fn_media(k.slot).filter(|_| layer == Layer::Fn) {
+        Some(m) => m.bytes(),
+        None => default_bytes(&k.default_base),
     };
+    let effective = |k: &PhysicalKey, now: [u8; 4]| if now == [0; 4] { empty(k) } else { now };
     let (ea, eb) = (effective(ka, now_a), effective(kb, now_b));
     if ea == eb {
         return None;
     }
-    let settle = |k: &PhysicalKey, bytes: [u8; 4]| {
-        if layer == Layer::Base && bytes == default_bytes(&k.default_base) {
-            [0; 4]
-        } else {
-            bytes
-        }
-    };
+    let settle = |k: &PhysicalKey, bytes: [u8; 4]| if bytes == empty(k) { [0; 4] } else { bytes };
     Some(vec![(a, now_a, settle(ka, eb)), (b, now_b, settle(kb, ea))])
+}
+
+/// A key no layer change can touch: the Fn key itself, and on the Fn layer
+/// the ones the keyboard never reads.
+fn fixed(layer: Layer, slot: usize) -> bool {
+    slot == FN_SLOT || (layer == Layer::Fn && is_fn_locked(slot))
+}
+
+/// What Fn + an empty key does, when that isn't the same as without Fn.
+fn fn_empty(slot: usize) -> Option<String> {
+    fn_default(slot)
+        .map(|d| format!("{} (built in)", d.name))
+        .or_else(|| fn_media(slot).map(|m| format!("{} (default)", m.name)))
+}
+
+/// A loaded config may not move the Fn key: only clear it.
+fn keep_fn_key(now: &Layer9, mut target: Layer9) -> Layer9 {
+    if read_slot_bytes(&target, FN_SLOT) != [0; 4] {
+        target = patch_slot(&target, FN_SLOT, read_slot_bytes(now, FN_SLOT));
+    }
+    target
 }
 
 /// Base-layer keys that differ from stock: (slot, now, stock). The Fn key is
@@ -2223,14 +2253,46 @@ mod tests {
     }
 
     #[test]
-    fn swap_refuses_same_and_unknown_slots_but_allows_fn() {
+    fn the_fn_key_cannot_be_moved_or_loaded_over() {
+        let mut t = read_tab();
+        for layer in [Layer::Base, Layer::Fn] {
+            assert!(!KeymapTab::can_swap(layer, FN_SLOT));
+            t.layer = layer;
+            t.open_key(FN_SLOT, &|_| {});
+            assert!(t.picker.is_none(), "{layer:?}");
+        }
+        let now = default_base_layer();
+        let moved = patch_slot(&now, FN_SLOT, [2, 0, 4, 0]);
+        assert_eq!(keep_fn_key(&now, moved), now);
+        // One that is already changed can still be cleared by a file.
+        assert_eq!(keep_fn_key(&moved, patch_slot(&now, FN_SLOT, [0; 4]))
+            [6][0..4], [0; 4]);
+        assert_eq!(keep_fn_key(&moved, moved), moved);
+    }
+
+    #[test]
+    fn swapping_empty_fn_keys_trades_their_shortcuts() {
+        let l = layout(Variant::Iso);
+        let (f7, f8) = (slot_of(&l, "F7"), slot_of(&l, "F8"));
+        let empty = [[0u8; 64]; 9];
+        let patches = swap_patches(&l, Layer::Fn, &empty, f7, f8).unwrap();
+        // Fn+F7 is previous track and Fn+F8 play/pause while empty.
+        assert_eq!(patches[0].2, [3, 0xcd, 0, 0]);
+        assert_eq!(patches[1].2, [3, 0xb6, 0, 0]);
+        let swapped = patch_slot(&patch_slot(&empty, f7, patches[0].2), f8, patches[1].2);
+        let back = swap_patches(&l, Layer::Fn, &swapped, f7, f8).unwrap();
+        assert_eq!((back[0].2, back[1].2), ([0; 4], [0; 4]));
+    }
+
+    #[test]
+    fn swap_refuses_same_and_unknown_slots_and_the_fn_key() {
         let l = layout(Variant::Iso);
         let a = slot_of(&l, "A");
         let raw = default_base_layer();
-        assert!(swap_patches(&l, Layer::Base, &raw, a, FN_SLOT).is_some());
+        assert!(swap_patches(&l, Layer::Base, &raw, a, FN_SLOT).is_none());
         assert!(swap_patches(&l, Layer::Base, &raw, a, a).is_none());
         assert!(swap_patches(&l, Layer::Base, &raw, a, 143).is_none());
-        assert!(KeymapTab::can_swap(Layer::Base, FN_SLOT));
+        assert!(!KeymapTab::can_swap(Layer::Base, FN_SLOT));
         let bt1 = (0..143).find(|s| is_fn_locked(*s)).unwrap();
         assert!(!KeymapTab::can_swap(Layer::Fn, bt1));
         assert!(KeymapTab::can_swap(Layer::Base, bt1));
