@@ -7,6 +7,7 @@ use crate::live_fx::{brightness_factor, scale, Frame, LiveKey};
 use std::f32::consts::TAU;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const SAMPLE_RATE: u32 = 44_100;
@@ -344,7 +345,12 @@ pub struct Capture {
     child: Child,
     /// The source it listens to (`None`: the default output).
     source: Option<String>,
+    /// The tool stopped giving sound.
+    ended: Arc<AtomicBool>,
 }
+
+/// What to say when [`Capture::ended`].
+pub const ENDED: &str = "The audio capture stopped. Check the audio source and start again.";
 
 impl Capture {
     /// Record the chosen source (see [`crate::audio_source`]), else the
@@ -354,6 +360,7 @@ impl Capture {
         let attempts = capture_commands(source.as_deref());
         let mut last = "Neither parec nor pw-cat was found".to_string();
         for (tool, args) in attempts {
+            let out = out.clone();
             match Command::new(tool)
                 .args(&args)
                 .stdout(Stdio::piped())
@@ -362,27 +369,13 @@ impl Capture {
                 .spawn()
             {
                 Ok(mut child) => {
-                    let Some(mut stdout) = child.stdout.take() else {
+                    // One that can't reach the sound server quits at once.
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        last = ENDED.into();
                         continue;
-                    };
-                    std::thread::Builder::new()
-                        .name("nd75-audio".into())
-                        .spawn(move || {
-                            let mut buf = vec![0u8; WINDOW * 2];
-                            let mut prev = Spectrum::default();
-                            let mut agc = Agc::new();
-                            while stdout.read_exact(&mut buf).is_ok() {
-                                let samples = samples_from_s16le(&buf);
-                                let gain = agc.gain(&samples);
-                                let now = smooth(&prev, &analyse_with_gain(&samples, gain), 0.06);
-                                prev = now;
-                                if let Ok(mut g) = out.lock() {
-                                    *g = now;
-                                }
-                            }
-                        })
-                        .map_err(|e| e.to_string())?;
-                    return Ok(Capture { child, source });
+                    }
+                    return Capture::read(child, source, out);
                 }
                 Err(e) => last = format!("{tool}: {e}"),
             }
@@ -392,6 +385,44 @@ impl Capture {
 }
 
 impl Capture {
+    fn read(
+        mut child: Child,
+        source: Option<String>,
+        out: SharedSpectrum,
+    ) -> Result<Capture, String> {
+        let mut stdout = child.stdout.take().ok_or("No sound from the recorder")?;
+        let ended = Arc::new(AtomicBool::new(false));
+        let done = ended.clone();
+        std::thread::Builder::new()
+            .name("nd75-audio".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; WINDOW * 2];
+                let mut prev = Spectrum::default();
+                let mut agc = Agc::new();
+                while stdout.read_exact(&mut buf).is_ok() {
+                    let samples = samples_from_s16le(&buf);
+                    let gain = agc.gain(&samples);
+                    let now = smooth(&prev, &analyse_with_gain(&samples, gain), 0.06);
+                    prev = now;
+                    if let Ok(mut g) = out.lock() {
+                        *g = now;
+                    }
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Capture {
+            child,
+            source,
+            ended,
+        })
+    }
+
+    /// The tool has quit or closed its output.
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
     /// The source this capture was started for.
     pub fn source(&self) -> Option<&str> {
         self.source.as_deref()
@@ -468,6 +499,20 @@ mod tests {
         assert_eq!(a[0], "--device=alsa_input.mic");
         assert!(!b.contains(&"stream.capture.sink=true".to_string()));
         assert!(b.contains(&"alsa_input.mic".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recorder_that_quits_is_noticed() {
+        let child = Command::new("true").stdout(Stdio::piped()).spawn().unwrap();
+        let c = Capture::read(child, None, SharedSpectrum::default()).unwrap();
+        for _ in 0..200 {
+            if c.ended() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("not noticed");
     }
 
     #[test]

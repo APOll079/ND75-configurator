@@ -158,6 +158,11 @@ fn run(
         } else if s.source != Source::Music {
             capture = None;
         }
+        if capture.as_ref().is_some_and(|c| c.ended()) {
+            if let Ok(mut g) = error.lock() {
+                *g = Some(crate::live_music::ENDED.into());
+            }
+        }
         if s.source == Source::Screen && !sampling {
             sampler_stop.store(false, Ordering::SeqCst);
             spawn_sampler(grid.clone(), error.clone(), sampler_stop.clone(), None);
