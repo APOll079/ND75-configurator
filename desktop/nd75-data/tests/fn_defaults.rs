@@ -21,11 +21,17 @@ fn entries(json: &str) -> BTreeMap<usize, String> {
 fn cover_exactly_the_keys_whose_fn_function_differs() {
     let b = entries(BASE);
     let f = entries(FN);
-    let differing: Vec<usize> = f
+    // The official layout file leaves out the keys the firmware takes for
+    // itself without a second label.
+    let built_in = [6, 7, 30, 31, 65, 67, 81, 82, 85, 92, 107, 119];
+    let mut differing: Vec<usize> = f
         .iter()
         .filter(|(s, k)| b.get(s) != Some(k))
         .map(|(s, _)| *s)
+        .chain(built_in)
         .collect();
+    differing.sort_unstable();
+    differing.dedup();
     let defaults: Vec<usize> = (0..9 * 16).filter(|s| fn_default(*s).is_some()).collect();
     assert_eq!(defaults, differing);
 }

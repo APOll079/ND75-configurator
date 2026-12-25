@@ -1754,6 +1754,7 @@ dependencies = [
 name = "nd75-data"
 version = "0.1.0"
 dependencies = [
+ "nd75-emu",
  "nd75-protocol",
  "serde_json",
 ]

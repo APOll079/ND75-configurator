@@ -123,7 +123,7 @@ const SYSTEM_NAMES: [(u8, u8, &str); 3] = [
 const MOUSE_NAMES: [(u8, &str); 6] = [
     (0x01, "Left click"),
     (0x02, "Right click"),
-    (0x03, "Double click"),
+    (0x03, "Left + right click"),
     (0x04, "Middle click"),
     (0x10, "Back"),
     (0x08, "Forward"),
