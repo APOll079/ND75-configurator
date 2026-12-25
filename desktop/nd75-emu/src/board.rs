@@ -20,6 +20,8 @@ pub const HZ: u64 = 48_000_000;
 const P0: u32 = 0x4004_4000;
 const P1: u32 = 0x4004_6000;
 const P3: u32 = 0x4004_A000;
+/// Where a picture sent over USB is kept: its frame count, then the frames.
+const USER_PICTURE: usize = 0x74_0000;
 const SCREEN_SPI: u32 = 0x4001_C000;
 const CHIP_SPI: u32 = 0x4005_8000;
 const WDT: u32 = 0x4001_0000;
@@ -588,7 +590,9 @@ impl Board {
         self.asked.insert((from, w, h));
         let end = (from + len).min(self.chip.mem.len());
         let src = &self.chip.mem[from.min(end)..end];
-        if src.iter().all(|b| *b == 0xFF) {
+        // White is a picture too once the keyboard has been sent one.
+        let sent = from >= USER_PICTURE && self.chip.mem[USER_PICTURE] != 0xFF;
+        if !sent && src.iter().all(|b| *b == 0xFF) {
             for v in pictures::stand_in(&self.flash, from, w, h) {
                 self.lcd.data((v >> 8) as u8);
                 self.lcd.data(v as u8);

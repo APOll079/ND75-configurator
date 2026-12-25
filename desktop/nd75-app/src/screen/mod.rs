@@ -1170,8 +1170,9 @@ impl ScreenTab {
     /// End "Keep updated" before an upload, so it can't come after it.
     fn stop_before_sending(&mut self, send: &dyn Fn(Cmd)) {
         self.keeping = None;
-        if self.kept.take().is_some() {
+        if self.kept != Some(None) {
             send(Cmd::Keep(None));
+            self.kept = Some(None);
         }
     }
 

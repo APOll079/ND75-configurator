@@ -549,8 +549,11 @@ impl Host {
                 return;
             }
         }
-        if b.usb_ep[SCREEN_OUT] >> 29 == ACK {
+        // One packet a millisecond on the wire: the first 4 KB of a picture
+        // take longer than the screen's last redraw from the same chip.
+        if b.usb_ep[SCREEN_OUT] >> 29 == ACK && b.now >= self.polled[SCREEN_OUT] {
             if let Some(p) = self.out.pop_front() {
+                self.polled[SCREEN_OUT] = b.now + HZ / 1000;
                 let at = 0x40 * SCREEN_OUT;
                 b.usb_ram[at..at + 64].copy_from_slice(&p);
                 b.usb_ep[SCREEN_OUT] = NAK << 29 | 64;
