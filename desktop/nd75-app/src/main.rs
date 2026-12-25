@@ -275,7 +275,7 @@ impl App {
                     self.screen.forget_kept();
                     self.screen.wireless = radio;
                     self.macros.wireless = radio;
-                    self.lighting.live.stop();
+                    self.lighting.live.forget();
                     self.lighting.need_read = true;
                     if radio {
                         self.lighting.enter_wireless();

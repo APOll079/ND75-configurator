@@ -34,6 +34,12 @@ impl LiveUi {
         }
     }
 
+    /// A keyboard has connected: what went wrong on the last one is over.
+    pub fn forget(&mut self) {
+        self.stop();
+        self.error = None;
+    }
+
     /// The keyboard went away or refused a frame.
     pub fn on_done(&mut self, result: Result<(), String>) {
         if let Err(e) = result {
@@ -166,4 +172,18 @@ fn colour_mode(ui: &mut Ui, id: &str, m: &mut ColourMode) {
                 ui.selectable_value(m, c, c.name());
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_connection_drops_the_old_error() {
+        let mut ui = LiveUi::default();
+        ui.on_done(Err("the live frame took over 100 ms".into()));
+        assert!(ui.error.is_some());
+        ui.forget();
+        assert_eq!(ui.error, None);
+    }
 }
