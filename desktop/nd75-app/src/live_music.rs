@@ -377,6 +377,8 @@ impl Capture {
                     }
                     return Capture::read(child, source, out);
                 }
+                // Not installed: the other one, else the message above.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => last = format!("{tool}: {e}"),
             }
         }

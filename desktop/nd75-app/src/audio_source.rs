@@ -71,7 +71,12 @@ pub fn list() -> Result<Vec<AudioSource>, String> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map_err(|e| format!("pactl: {e}"))?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                "pactl is not installed, so only the default output can be used.".to_string()
+            }
+            _ => format!("pactl: {e}"),
+        })?;
     if !out.status.success() {
         return Err("pactl could not list the audio sources".into());
     }
