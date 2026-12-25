@@ -76,6 +76,9 @@ fn unfinished(what: &str, e: Error) -> Error {
     ))
 }
 
+/// Reads a written page back and says whether it is what was sent.
+type ReadBack<'a> = &'a mut dyn FnMut(&mut Nd75Device) -> Result<bool>;
+
 pub struct Nd75Device {
     control: Box<dyn Transport>,
     screen: Option<Box<dyn Transport>>,
@@ -411,7 +414,7 @@ impl Nd75Device {
         &mut self,
         what: &'static str,
         mut attempt: impl FnMut(&mut Self) -> std::result::Result<bool, Failure>,
-        mut check: Option<&mut dyn FnMut(&mut Self) -> Result<bool>>,
+        mut check: Option<ReadBack>,
     ) -> Result<()> {
         self.guard()?;
         let mut touched = false;

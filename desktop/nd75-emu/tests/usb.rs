@@ -512,13 +512,11 @@ fn every_kind_of_write_survives_a_fault() {
             "{f:?}"
         );
     }
-    let mut brightness = 0;
-    for f in [
-        UsbFault::CorruptData(0),
-        UsbFault::LoseReply(op::WRITE_RGB_STATE),
-        UsbFault::SlowData(0, Duration::from_millis(2500)),
+    for (brightness, f) in [
+        (1, UsbFault::CorruptData(0)),
+        (2, UsbFault::LoseReply(op::WRITE_RGB_STATE)),
+        (3, UsbFault::SlowData(0, Duration::from_millis(2500))),
     ] {
-        brightness += 1;
         let state = RgbState {
             brightness,
             ..DEFAULT_RGB_STATE

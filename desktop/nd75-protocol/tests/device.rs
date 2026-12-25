@@ -224,3 +224,19 @@ fn a_reply_left_from_an_earlier_upload_does_not_count() {
         .unwrap_err();
     assert!(err.to_string().contains("chunk 0"), "{err}");
 }
+
+/// The version decides where the ISO keys are, so a page that isn't the
+/// device info is not believed.
+#[test]
+fn a_reply_that_is_not_the_device_info_is_refused() {
+    let (c, _s, mut d) = setup();
+    for _ in 0..2 {
+        let mut m = c.lock();
+        m.queue_response(ack());
+        m.queue_response([0x55; 64]);
+        m.queue_response([0; 64]);
+        m.queue_response(ack());
+    }
+    let err = d.firmware_version().unwrap_err();
+    assert!(err.to_string().contains("looks wrong"), "{err}");
+}
