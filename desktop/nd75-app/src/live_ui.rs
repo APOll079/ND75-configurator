@@ -178,3 +178,17 @@ fn colour_mode(ui: &mut Ui, id: &str, m: &mut ColourMode) {
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_connection_drops_the_old_error() {
+        let mut ui = LiveUi::default();
+        ui.on_done(Err("the live frame took over 100 ms".into()));
+        assert!(ui.error.is_some());
+        ui.new_keyboard();
+        assert_eq!(ui.error, None);
+    }
+}

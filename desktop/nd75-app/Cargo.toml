@@ -15,6 +15,7 @@ nd75-data = { path = "../nd75-data" }
 nd75-emu = { path = "../nd75-emu" }
 eframe = { version = "0.33", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "persistence"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 serde_json = "1"
 ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

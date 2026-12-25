@@ -4,8 +4,9 @@ use image::{
     codecs::gif::GifDecoder, imageops, AnimationDecoder, ImageFormat, ImageReader, RgbaImage,
 };
 use nd75_protocol::tft::ticks_from_ms;
-use std::io::BufReader;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The stock driver caps GIFs at 141 frames; extra frames are dropped.
 pub use nd75_protocol::tft::MAX_FRAMES;
@@ -66,6 +67,8 @@ pub struct Picture {
     pub name: String,
     /// Where it was read from.
     pub path: PathBuf,
+    /// The file as read, unless it is too big to keep copies of.
+    pub original: Option<Arc<Vec<u8>>>,
     /// The frames as read, shrunk if large.
     source: Vec<RgbaImage>,
     /// Per-frame delay in keyboard ticks (what it stores, see `tft::ticks_from_ms`).
@@ -170,31 +173,59 @@ fn shrink(img: RgbaImage, longest: u32) -> RgbaImage {
     imageops::resize(&img, w.max(1), h.max(1), imageops::FilterType::Triangle)
 }
 
+/// Files bigger than this aren't opened.
+const MAX_FILE: u64 = 200 * 1024 * 1024;
+/// Pictures with more pixels than this aren't decoded.
+const MAX_PIXELS: u64 = 64_000_000;
+
 pub fn load(path: &Path) -> Result<Picture, String> {
     fn bad<E>(_: E) -> String {
         "That file couldn\u{2019}t be opened as a picture.".to_owned()
     }
+    let cant = |e: std::io::Error| format!("Couldn\u{2019}t read that file: {e}.");
+    let too_big = || "That picture is too big.".to_owned();
+    // Kept in full, so it still opens when started from somewhere else.
+    let path = std::path::absolute(path).map_err(cant)?;
     let name = path
         .file_name()
         .map_or_else(|| "picture".into(), |n| n.to_string_lossy().into_owned());
-    let reader = ImageReader::open(path)
-        .map_err(|e| format!("Couldn\u{2019}t read that file: {e}."))?
-        .with_guessed_format()
-        .map_err(bad)?;
-    let (source, delays) = if reader.format() == Some(ImageFormat::Gif) {
-        let file = std::fs::File::open(path).map_err(bad)?;
-        let dec = GifDecoder::new(BufReader::new(file)).map_err(bad)?;
+    let meta = std::fs::metadata(&path).map_err(cant)?;
+    // A pipe or a device would be read without end.
+    if !meta.is_file() {
+        return Err(bad(()));
+    }
+    if meta.len() > MAX_FILE {
+        return Err(too_big());
+    }
+    let data = Arc::new(std::fs::read(&path).map_err(cant)?);
+    let reader = || {
+        ImageReader::new(Cursor::new(data.as_slice()))
+            .with_guessed_format()
+            .map_err(bad)
+    };
+    let format = reader()?.format();
+    let (w, h) = reader()?.into_dimensions().map_err(bad)?;
+    if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err(too_big());
+    }
+    let (source, delays) = if format == Some(ImageFormat::Gif) {
+        let dec = GifDecoder::new(Cursor::new(data.as_slice())).map_err(bad)?;
         let mut frames = Vec::new();
         let mut delays = Vec::new();
         for f in dec.into_frames().take(MAX_FRAMES) {
-            let f = f.map_err(bad)?;
+            // A GIF cut off part way shows what there is of it.
+            let f = match f {
+                Ok(f) => f,
+                Err(e) if frames.is_empty() => return Err(bad(e)),
+                Err(_) => break,
+            };
             let (n, d) = f.delay().numer_denom_ms();
             delays.push(ticks_from_ms((n as f32 / d.max(1) as f32).round() as u32));
             frames.push(shrink(f.into_buffer(), 480));
         }
         (frames, delays)
     } else {
-        let img = reader.decode().map_err(bad)?.to_rgba8();
+        let img = reader()?.decode().map_err(bad)?.to_rgba8();
         (vec![shrink(img, 1600)], vec![0])
     };
     if source.is_empty() {
@@ -203,7 +234,8 @@ pub fn load(path: &Path) -> Result<Picture, String> {
     let cache = vec![None; source.len()];
     Ok(Picture {
         name,
-        path: path.to_owned(),
+        path,
+        original: (data.len() as u64 <= super::store::MAX_COPY).then_some(data),
         source,
         delays,
         edit: Edit::default(),
@@ -436,6 +468,44 @@ mod tests {
         let p = load(&path).unwrap();
         assert_eq!(p.len(), MAX_FRAMES);
         assert_eq!(p.delays.len(), MAX_FRAMES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_files_say_why_instead_of_loading() {
+        let dir = std::env::temp_dir().join(format!("nd75-badpic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load_bytes = |name: &str, b: &[u8]| {
+            std::fs::write(dir.join(name), b).unwrap();
+            load(&dir.join(name)).map(|p| p.len())
+        };
+        assert!(load(&dir.join("missing.png")).is_err());
+        assert!(load(&dir).is_err());
+        assert!(load(Path::new("/dev/zero")).is_err());
+        assert!(load_bytes("empty.png", b"").is_err());
+        assert!(load_bytes("text.gif", b"hello").is_err());
+        assert!(load_bytes("head.gif", b"GIF89a").is_err());
+        // A GIF that claims to be 65535 by 65535.
+        let mut huge = b"GIF89a".to_vec();
+        huge.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0]);
+        huge.extend(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b");
+        assert_eq!(
+            load_bytes("huge.gif", &huge),
+            Err("That picture is too big.".into())
+        );
+        // Cut off after the first frames: those still show.
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            for i in 0..4u8 {
+                let img = RgbaImage::from_fn(40, 40, |x, y| {
+                    image::Rgba([x as u8 * i, y as u8, i * 60, 255])
+                });
+                enc.encode_frame(image::Frame::new(img)).unwrap();
+            }
+        }
+        let n = load_bytes("cut.gif", &gif[..gif.len() * 2 / 3]).unwrap();
+        assert!((1..4).contains(&n), "{n}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

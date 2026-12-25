@@ -129,6 +129,9 @@ fn run(
             drop(capture);
             capture = Capture::start(shared.clone())?;
         }
+        if capture.ended() {
+            return Err(crate::live_music::ENDED.into());
+        }
         let sp = shared.lock().map(|g| *g).unwrap_or_default();
         let (lit, rest) = colours.lock().map(|g| *g).unwrap_or((1, 0));
         match dongle.write_music(lit, rest, &levels(&sp)) {

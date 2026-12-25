@@ -25,6 +25,8 @@ mod keymap;
 mod leave;
 mod light_preview;
 mod lighting;
+#[cfg(test)]
+mod lighting_emu_tests;
 mod lighting_tools;
 mod link;
 mod live_fx;
@@ -374,6 +376,7 @@ impl App {
                     self.keymap.on_written(r, &self.layout, self.legends)
                 }
                 Event::UploadProgress(sent, total) => self.screen.on_progress(sent, total),
+                Event::UploadStopped => self.screen.on_stopped(),
                 Event::Done {
                     what: "screen",
                     result,
