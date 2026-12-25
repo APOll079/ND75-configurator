@@ -720,7 +720,7 @@ pub fn saved_note(a: &Action, emulated: bool) -> (bool, String) {
         Some(m) => (false, format!("{key} is set to {what}. {m}")),
         None => (
             true,
-            format!("{key} runs {what}, also with ND75 closed and after a restart."),
+            format!("{key} runs {what}, also with ND75 closed. If it stops after a restart, open ND75 once."),
         ),
     }
 }
