@@ -59,7 +59,8 @@ fn a_write_that_never_started_is_not_repeated() {
 
 #[test]
 fn no_battery_check_while_a_failed_write_is_pending() {
-    let (mut d, st) = device(&[Fault::Data(0)]);
+    // Every try loses its first packet.
+    let (mut d, st) = device(&[Fault::Data(0); 3]);
     assert!(d.write_macros(&[[0; 64]; 2]).is_err());
     assert!(d.recovering());
     assert_eq!(d.battery_level().unwrap(), None);
@@ -85,7 +86,8 @@ fn every_write_waits_for_live_lighting() {
     let sent = st.lock().unwrap().ops.len();
     for r in [
         d.write_macros(&[[0; 64]; 2]),
-        d.write_keymap_raw(Layer::Base, &default_base_layer()),
+        d.write_keymap_raw(Layer::Base, &default_base_layer())
+            .map(|_| ()),
         d.set_rgb_state(&DEFAULT_RGB_STATE),
         d.write_config(&[0; 64]),
         d.write_settings_page(&page),
@@ -96,4 +98,14 @@ fn every_write_waits_for_live_lighting() {
     let s = st.lock().unwrap();
     assert_eq!(s.ops.len(), sent, "nothing was sent");
     assert!(s.violations.is_empty(), "{:?}", s.violations);
+}
+
+#[test]
+fn a_settings_page_left_half_erased_is_repaired_by_the_next_change() {
+    let (mut d, st) = device(&[]);
+    st.lock().unwrap().settings[..5].fill(0xff);
+    assert_eq!(d.set_debounce(4).unwrap(), 4);
+    let mut want = nd75_protocol::settings_page::factory_settings_page();
+    want[8] = 4;
+    assert_eq!(st.lock().unwrap().settings, want);
 }

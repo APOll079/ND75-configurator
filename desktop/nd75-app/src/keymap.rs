@@ -17,7 +17,7 @@ use nd75_data::layout::{LayoutDef, PhysicalKey, FN_SLOT};
 use nd75_data::legends::{printed_legend, LegendSet};
 use nd75_protocol::keymap::{
     changed_slots, decode_keymap, encode_binding, patch_slot, raw_layer_problems, read_slot_bytes,
-    Layer9,
+    stock_layer, Layer9,
 };
 use nd75_protocol::macros::RunMode;
 use nd75_protocol::{KeyBinding, KeyPage, Layer};
@@ -62,6 +62,12 @@ impl Read {
     }
 }
 
+fn is_damaged(r: &Read) -> bool {
+    [Layer::Base, Layer::Fn]
+        .iter()
+        .any(|l| !raw_layer_problems(r.raw(*l)).is_empty())
+}
+
 pub enum ReadState {
     Idle,
     Reading,
@@ -89,6 +95,10 @@ enum Pending {
         layer: Layer,
         patches: Vec<(usize, [u8; 4], [u8; 4])>,
     },
+    /// Stock keys over a damaged layer.
+    Repair {
+        layer: Layer,
+    },
     /// Keys bound to a macro get the macro's current run mode and count.
     Rebind {
         layer: Layer,
@@ -113,6 +123,7 @@ impl Pending {
             Self::Change { layer, .. }
             | Self::Undo { layer, .. }
             | Self::Swap { layer, .. }
+            | Self::Repair { layer }
             | Self::Rebind { layer, .. } => *layer,
             Self::Reset { .. } => Layer::Base,
             Self::Load { layer, .. } => *layer,
@@ -122,7 +133,14 @@ impl Pending {
     fn asks(&self) -> bool {
         matches!(
             self,
-            Self::Reset { .. } | Self::Rebind { .. } | Self::Load { .. }
+            Self::Reset { .. } | Self::Repair { .. } | Self::Rebind { .. } | Self::Load { .. }
+        )
+    }
+    /// Puts a whole layer on the keyboard, so it may replace a damaged one.
+    fn replaces_layer(&self) -> bool {
+        matches!(
+            self,
+            Self::Undo { .. } | Self::Repair { .. } | Self::Load { .. }
         )
     }
 }
@@ -176,6 +194,8 @@ pub struct KeymapTab {
     done: Option<Done>,
     /// Open the picker for this slot once the read finishes.
     open_after_read: Option<usize>,
+    /// The newest good backup, looked up when a read finds damage.
+    backup: Option<std::path::PathBuf>,
     catalog: Option<(LegendSet, Vec<CatalogGroup>)>,
     /// Macros from the Macros tab, offered in the picker.
     pub macros: Vec<MacroChoice>,
@@ -300,6 +320,7 @@ impl KeymapTab {
             write: WriteStatus::Idle,
             done: None,
             open_after_read: None,
+            backup: None,
             catalog: None,
             macros: Vec::new(),
             waiting: 0,
@@ -343,6 +364,9 @@ impl KeymapTab {
                 // Undo puts a whole layer back, so only while nothing else
                 // has changed it.
                 self.done = self.done.take().filter(|d| *read.raw(d.layer) == *d.after);
+                self.backup = is_damaged(&read)
+                    .then(crate::config_file::last_backup)
+                    .flatten();
                 self.read = ReadState::Ok(read);
                 if let Some(slot) = self.open_after_read.take() {
                     self.open_picker(slot);
@@ -375,12 +399,16 @@ impl KeymapTab {
         self.pending = None;
         self.config_note = None;
         let problems = raw_layer_problems(r.raw(p.layer()));
-        if !problems.is_empty() {
+        let damaged = is_damaged(r);
+        if !problems.is_empty() && !p.replaces_layer() {
             self.write = WriteStatus::Error(format!(
                 "Changes are off: the layer read looks wrong ({}).",
                 problems.join("; ")
             ));
-        } else if let Err(e) = crate::config_file::auto_backup(&r.raw_base, &r.raw_fn) {
+        // A damaged layer is not worth keeping, and would push out good copies.
+        } else if let Some(Err(e)) =
+            (!damaged).then(|| crate::config_file::auto_backup(&r.raw_base, &r.raw_fn))
+        {
             self.write = WriteStatus::Error(format!("Not writing: couldn't back up first ({e})."));
         } else {
             self.send_write(p, send);
@@ -399,6 +427,7 @@ impl KeymapTab {
             },
             Pending::Undo { before, .. } => Change::Restore(before.clone()),
             Pending::Load { target, .. } => Change::Restore(target.clone()),
+            Pending::Repair { .. } => Change::Restore(Box::new(stock_layer())),
             Pending::Reset { patches }
             | Pending::Swap { patches, .. }
             | Pending::Rebind { patches, .. } => {
@@ -513,14 +542,23 @@ impl KeymapTab {
                 "Base layer reset: {} keys back to stock.",
                 changed.len()
             )),
+            Pending::Repair { layer } => say(format!(
+                "{} layer reset to the stock keys.",
+                layer_name(*layer)
+            )),
             _ => say(format!("{} keys changed.", changed.len())),
         };
+        // Undo would put a damaged layer back.
+        let was_good = raw_layer_problems(&w.before[..]).is_empty();
         self.done = Some(Done {
             lines,
             layer: w.layer,
             before: w.before,
             after: w.after,
-            can_undo: !load && !changed.is_empty() && !matches!(p, Pending::Undo { .. }),
+            can_undo: !load
+                && !changed.is_empty()
+                && !matches!(p, Pending::Undo { .. } | Pending::Repair { .. })
+                && was_good,
         });
     }
 
@@ -706,10 +744,14 @@ impl KeymapTab {
         let ReadState::Ok(r) = &self.read else {
             return;
         };
+        let damaged = !raw_layer_problems(&r.raw_base[..]).is_empty();
         let patches = reset_patches(layout, &r.raw_base);
         self.config_note = None;
         self.clear_error();
-        if patches.is_empty() {
+        if damaged {
+            self.picker = None;
+            self.pending = Some(Pending::Repair { layer: Layer::Base });
+        } else if patches.is_empty() {
             self.config_note = Some((true, "Nothing to reset.".into()));
         } else {
             self.picker = None;
@@ -839,8 +881,17 @@ impl KeymapTab {
                 let ReadState::Ok(r) = &self.read else {
                     return;
                 };
-                let (base, mut skipped) = official_target(layout, Layer::Base, &r.raw_base, &base);
-                let (fn_layer, more) = official_target(layout, Layer::Fn, &r.raw_fn, &fn_layer);
+                // Keys left alone come from the keyboard, unless damaged there.
+                let kept = |l: &Layer9| {
+                    if raw_layer_problems(l).is_empty() {
+                        *l
+                    } else {
+                        stock_layer()
+                    }
+                };
+                let (now_base, now_fn) = (kept(&r.raw_base), kept(&r.raw_fn));
+                let (base, mut skipped) = official_target(layout, Layer::Base, &now_base, &base);
+                let (fn_layer, more) = official_target(layout, Layer::Fn, &now_fn, &fn_layer);
                 skipped.extend(more);
                 self.begin_load(file, base, fn_layer, skipped, true);
             }
@@ -1006,6 +1057,7 @@ impl KeymapTab {
         if let Some((ok, t)) = &self.config_note {
             theme::note(ui, *ok, t);
         }
+        self.damage_ui(ui, layout);
         if self.waiting > 0 && !self.busy() {
             let (s, are) = if self.waiting == 1 {
                 ("", "is")
@@ -1208,6 +1260,45 @@ impl KeymapTab {
     }
 
     /// The last change with its Undo, an error, or the write in progress.
+    /// A damaged layer is pointed out as soon as it is read, with the ways out.
+    fn damage_ui(&mut self, ui: &mut Ui, layout: &LayoutDef) {
+        let ReadState::Ok(r) = &self.read else {
+            return;
+        };
+        if raw_layer_problems(r.raw(self.layer)).is_empty() {
+            return;
+        }
+        let layer = self.layer;
+        theme::note(
+            ui,
+            false,
+            &format!(
+                "The {} layer on the keyboard is damaged: a write was cut off.",
+                layer_name(layer)
+            ),
+        );
+        let idle = !self.busy() && self.pending.is_none();
+        let (mut reset, mut restore) = (false, false);
+        ui.horizontal(|ui| {
+            reset = theme::secondary(ui, "Reset this layer", idle).clicked();
+            if self.backup.is_some() {
+                restore = theme::secondary(ui, "Restore last backup", idle).clicked();
+            }
+        });
+        if reset {
+            self.picker = None;
+            self.clear_error();
+            self.config_note = None;
+            self.pending = Some(Pending::Repair { layer });
+        }
+        if restore {
+            if let Some(path) = self.backup.clone() {
+                self.official_next = false;
+                self.start_load(&path, layout);
+            }
+        }
+    }
+
     fn done_ui(&mut self, ui: &mut Ui, send: &dyn Fn(Cmd)) {
         // One line fits in the room above the board, which then stays put.
         const FIT: f32 = -6.0;
@@ -1876,6 +1967,8 @@ impl KeymapTab {
             return;
         };
         let busy = matches!(self.write, WriteStatus::Busy(_));
+        // A damaged layer can't be saved as a config.
+        let can_save = !is_damaged(read);
         // What a Load changes on the layer being written: key, now, new.
         let load_rows: Vec<(String, String, String)> = match &p {
             Pending::Load { layer, target, .. } => {
@@ -1906,6 +1999,8 @@ impl KeymapTab {
         let mut save = false;
         let title = match &p {
             Pending::Reset { .. } => "Reset the base layer?",
+            Pending::Repair { layer: Layer::Base } => "Reset the base layer?",
+            Pending::Repair { layer: Layer::Fn } => "Reset the Fn layer?",
             Pending::Rebind { .. } => "Update the macro keys?",
             Pending::Load { official: true, .. } => "Import this profile?",
             _ => "Load this config?",
@@ -1959,7 +2054,9 @@ impl KeymapTab {
                             });
                     }
                     ui.add_space(4.0);
-                    ui.label("This can't be undone. Save the current config first.");
+                    if can_save {
+                        ui.label("This can't be undone. Save the current config first.");
+                    }
                 }
                 Pending::Reset { patches } | Pending::Rebind { patches, .. } => {
                     ui.label(RichText::new(format!("{layer} layer")).color(TEXT_2));
@@ -1972,6 +2069,12 @@ impl KeymapTab {
                     ScrollArea::vertical()
                         .max_height(240.0)
                         .show(ui, |ui| theme::table(ui, &BYTES, &rows));
+                }
+                Pending::Repair { .. } => {
+                    ui.label(format!(
+                        "Every key on the {} layer goes back to what it does on a new keyboard.",
+                        layer.to_lowercase()
+                    ));
                 }
                 _ => {}
             }
@@ -1988,7 +2091,7 @@ impl KeymapTab {
                 if theme::primary(ui, "Write to keyboard", !busy).clicked() {
                     confirm = true;
                 }
-                if theme::secondary(ui, "Save config first", !busy).clicked() {
+                if can_save && theme::secondary(ui, "Save config first", !busy).clicked() {
                     save = true;
                 }
                 if theme::secondary(ui, "Cancel", !busy).clicked() {
@@ -2172,6 +2275,32 @@ mod tests {
         let l = Box::new(default_base_layer());
         t.on_read(Ok((l.clone(), l)));
         t
+    }
+
+    #[test]
+    fn a_damaged_layer_is_reset_whole() {
+        let l = layout(Variant::Iso);
+        let mut t = read_tab();
+        let mut base = default_base_layer();
+        base[3..].fill([0xff; 64]);
+        let damaged = Box::new(base);
+        t.on_read(Ok((damaged.clone(), Box::new(default_base_layer()))));
+        t.start_reset(&l);
+        assert!(matches!(
+            t.pending,
+            Some(Pending::Repair { layer: Layer::Base })
+        ));
+        let sent = std::cell::RefCell::new(None);
+        let p = t.pending.clone().unwrap();
+        t.start_write(p, &|c| {
+            if let Cmd::Write { change, .. } = c {
+                *sent.borrow_mut() = Some(change);
+            }
+        });
+        assert!(matches!(
+            sent.into_inner(),
+            Some(Change::Restore(t)) if *t == stock_layer()
+        ));
     }
 
     /// Writes `p` and answers with what the keyboard then holds.

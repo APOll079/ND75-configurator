@@ -63,7 +63,7 @@ fn the_fake_flags_forbidden_traffic() {
 }
 
 #[test]
-fn a_write_cut_short_leaves_the_factory_keys() {
+fn a_write_cut_short_leaves_the_page_erased() {
     let (mut c, _s, st) = FakeNd75::new();
     let custom = patch_slot(
         &default_base_layer(),
@@ -83,16 +83,18 @@ fn a_write_cut_short_leaves_the_factory_keys() {
     {
         let s = st.lock().unwrap();
         assert!(s.in_data_phase());
-        // The page was erased at the start: the old keys are gone.
-        assert_eq!(s.base, default_base_layer());
+        // The page was erased at the start: what hasn't arrived is 0xFF.
+        assert_eq!(s.base[..3], custom[..3]);
+        assert_eq!(s.base[3..], [[0xFF; 64]; 6]);
         assert_eq!(s.writes, 0);
     }
     // An END or a new command inside the data phase is just more data.
     c.send_feature(&command_packet(op::END)).unwrap();
     assert!(st.lock().unwrap().in_data_phase());
-    // After the timeout the keyboard takes commands again, still on defaults.
+    // After the timeout the keyboard takes commands again; the page is damaged.
     st.lock().unwrap().abandon_write();
-    assert_eq!(st.lock().unwrap().base, default_base_layer());
+    let left = st.lock().unwrap().base;
+    assert!(!raw_layer_problems(&left).is_empty());
 }
 
 #[test]

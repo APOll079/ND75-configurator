@@ -434,51 +434,60 @@ mod tests {
     fn a_failed_write_never_leaves_a_key_on_the_wrong_macro() {
         let fn_op = write_keymap_op(Layer::Fn);
         let base_op = write_keymap_op(Layer::Base);
-        let lost = |op: u8| vec![Fault::Command(op)];
+        // On every try.
+        let lost = |op: u8| vec![Fault::Command(op); 3];
         // A data packet lost on every try of the first keymap write.
         let half = vec![Fault::Data(1); 3];
-        for faults in [
+        let cases = [
             lost(base_op),
             lost(fn_op),
             lost(nd75_protocol::commands::op::WRITE_MACROS),
             half,
-        ] {
-            let (mut d, state) = keyboard();
-            let list: Vec<Macro> = abc().split_off(1);
-            state.lock().unwrap().faults = faults.clone().into();
-            let mut j = job(list.clone());
-            let out = write(&mut d, &j, &no_backup());
-            let right = [None, Some(5), Some(6), Some(6)];
-            assert!(out.error.is_some(), "{faults:?}");
-            for (got, want) in plays(&state).iter().zip(right) {
-                // Still the old macro, the new one, or none.
-                if let (Some(g), Some(w)) = (got, want) {
-                    assert_eq!(*g, w, "{faults:?}");
-                }
+        ];
+        // Each waits out many timeouts: side by side.
+        std::thread::scope(|s| {
+            for faults in cases {
+                s.spawn(move || fails_then_works(faults));
             }
-            state.lock().unwrap().faults.clear();
-            // As the Macros tab does before writing again.
-            for (layer, slot, n) in &out.waiting {
-                j.list[*n].waiting.push((*layer == Layer::Fn, *slot as u8));
+        });
+    }
+
+    fn fails_then_works(faults: Vec<Fault>) {
+        let (mut d, state) = keyboard();
+        let list: Vec<Macro> = abc().split_off(1);
+        state.lock().unwrap().faults = faults.clone().into();
+        let mut j = job(list.clone());
+        let out = write(&mut d, &j, &no_backup());
+        let right = [None, Some(5), Some(6), Some(6)];
+        assert!(out.error.is_some(), "{faults:?}");
+        for (got, want) in plays(&state).iter().zip(right) {
+            // Still the old macro, the new one, or none.
+            if let (Some(g), Some(w)) = (got, want) {
+                assert_eq!(*g, w, "{faults:?}");
             }
-            if out.started {
-                j.old = Some(j.steps());
-                for (i, m) in j.list.iter_mut().enumerate() {
-                    m.slot = Some(i as u8);
-                }
+        }
+        state.lock().unwrap().faults.clear();
+        // As the Macros tab does before writing again.
+        for (layer, slot, n) in &out.waiting {
+            j.list[*n].waiting.push((*layer == Layer::Fn, *slot as u8));
+        }
+        if out.started {
+            j.old = Some(j.steps());
+            for (i, m) in j.list.iter_mut().enumerate() {
+                m.slot = Some(i as u8);
             }
-            let again = write(&mut d, &j, &no_backup());
-            assert_eq!(again.error, None, "{faults:?}");
-            // A layer lost halfway reads as factory keys: those keys are
-            // stock, not wrong.
-            for (got, want) in plays(&state).iter().zip(right) {
-                if let Some(g) = got {
-                    assert_eq!(Some(*g), want, "{faults:?}");
-                }
+        }
+        let again = write(&mut d, &j, &no_backup());
+        assert_eq!(again.error, None, "{faults:?}");
+        // A layer lost halfway reads as factory keys: those keys are
+        // stock, not wrong.
+        for (got, want) in plays(&state).iter().zip(right) {
+            if let Some(g) = got {
+                assert_eq!(Some(*g), want, "{faults:?}");
             }
-            if !faults.contains(&Fault::Data(1)) {
-                assert_eq!(plays(&state), right, "{faults:?}");
-            }
+        }
+        if !faults.contains(&Fault::Data(1)) {
+            assert_eq!(plays(&state), right, "{faults:?}");
         }
     }
 }

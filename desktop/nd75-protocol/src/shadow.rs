@@ -14,6 +14,10 @@ pub struct Shadow {
     pages: BTreeMap<u8, Vec<Packet>>,
 }
 
+/// A page a write may have left different from the copy is noted in the file
+/// as an entry of its own with no packets (which older versions ignore).
+const DOUBT: u8 = 0x80;
+
 impl Shadow {
     /// Loads the file if there is one; a missing or damaged file is empty.
     pub fn load(path: PathBuf) -> Self {
@@ -34,11 +38,23 @@ impl Shadow {
     /// Remember a page and write the file (best effort: a failed save only
     /// means 2.4G has an older copy next time).
     pub fn set(&mut self, id: u8, packets: &[Packet]) {
-        if self.pages.get(&id).map(Vec::as_slice) == Some(packets) {
+        let was_doubtful = self.pages.remove(&(id | DOUBT)).is_some();
+        if !was_doubtful && self.pages.get(&id).map(Vec::as_slice) == Some(packets) {
             return;
         }
         self.pages.insert(id, packets.to_vec());
         self.save();
+    }
+
+    /// The keyboard may no longer hold what is saved for this page.
+    pub fn doubt(&mut self, id: u8) {
+        if self.pages.insert(id | DOUBT, Vec::new()).is_none() {
+            self.save();
+        }
+    }
+
+    pub fn doubtful(&self, id: u8) -> bool {
+        self.pages.contains_key(&(id | DOUBT))
     }
 
     fn save(&self) {
@@ -96,6 +112,11 @@ mod tests {
         p[0] = 7;
         s.set(0x10, &[p, p]);
         s.set(0x16, &[p]);
+        s.doubt(0x16);
+        assert!(Shadow::load(path.clone()).doubtful(0x16));
+        // Read or written again, it is certain once more.
+        s.set(0x16, &[p]);
+        assert!(!Shadow::load(path.clone()).doubtful(0x16));
         let again = Shadow::load(path.clone());
         assert_eq!(again.get(0x10).unwrap().len(), 2);
         assert_eq!(again.get(0x16).unwrap()[0][0], 7);

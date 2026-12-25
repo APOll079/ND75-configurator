@@ -2,6 +2,12 @@
 //! 9b). 32-byte frames: `[0]` command, `[1]` length, `[2]` chunk, `[3..30]`
 //! data, `[31]` sum of bytes 0..30. Only the two read commands the Windows
 //! driver uses are here: device info (0x02) and battery percent (0x20).
+//!
+//! A reply is only the command, length and chunk of what it answers, so a late
+//! one looks like the answer to the next frame of the same kind. Frames go one
+//! at a time; after one that was not answered in time, nothing more is sent
+//! until an info read with a number of its own has come back. Replies arrive in
+//! order, so by then every older one is in and thrown away.
 use crate::{Error, Result, Transport};
 use hidapi::HidApi;
 use std::time::Duration;
@@ -122,6 +128,14 @@ pub fn music_frame(lit: u8, rest: u8, levels: &[u8; MUSIC_COLUMNS]) -> [u8; 33] 
     f
 }
 
+/// Nothing came back: the usual cause is a keyboard that has gone to sleep (a
+/// key press wakes it; the first frame is lost).
+fn asleep(what: &str) -> Error {
+    Error::Unexpected(format!(
+        "the keyboard did not answer {what}. It may be asleep: press a key on it and try again"
+    ))
+}
+
 /// A frame with report id 0 in front, as hidapi writes it.
 pub fn frame(cmd: u8, len: u8) -> [u8; 33] {
     let mut f = [0u8; 33];
@@ -167,7 +181,16 @@ pub struct Dongle {
     /// When the keyboard last answered. Its idle timer (60 s at the shortest)
     /// is reset by every command frame except battery and music bars.
     last_contact: std::time::Instant,
+    /// A reply may still be on its way: the number of the first info read
+    /// sent since, or `None` when none has been sent yet.
+    stale: Option<Option<u8>>,
+    number: u8,
 }
+
+/// Info reads sent, and how long each is waited for, before giving up on
+/// getting back in step.
+const RESYNC_SENDS: usize = 4;
+const RESYNC_WAIT: Duration = Duration::from_millis(400);
 
 /// How long after an answer the keyboard is taken to be awake still.
 const AWAKE_FOR: Duration = Duration::from_secs(10);
@@ -205,6 +228,8 @@ impl Dongle {
         Self {
             dev,
             last_contact: std::time::Instant::now(),
+            stale: None,
+            number: 0,
         }
     }
 
@@ -216,6 +241,64 @@ impl Dongle {
     /// The next report that comes in within `ms`.
     fn receive(&mut self, ms: u64) -> Result<Option<Vec<u8>>> {
         self.dev.read_input(Duration::from_millis(ms))
+    }
+
+    /// Before every exchange: throws away what has already come in and, after
+    /// a missed reply, gets back in step.
+    fn resync(&mut self) -> Result<()> {
+        if let Some(first) = self.stale {
+            let mut first = first;
+            let mut back = false;
+            let mut unnumbered = 0;
+            'sends: for _ in 0..RESYNC_SENDS {
+                // 0 is what a plain info read carries.
+                self.number = if self.number == u8::MAX {
+                    1
+                } else {
+                    self.number + 1
+                };
+                let from = *first.get_or_insert(self.number);
+                self.stale = Some(first);
+                let mut f = frame(CMD_INFO, 0);
+                f[3] = self.number;
+                f[32] = f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+                self.send(&f)?;
+                let sent = std::time::Instant::now();
+                while sent.elapsed() < RESYNC_WAIT {
+                    let Some(buf) = self.receive(10)? else {
+                        continue;
+                    };
+                    let ours = buf.len() >= 32
+                        && buf[..2] == [CMD_INFO, 0]
+                        && buf[2] != 0
+                        && buf[2].wrapping_sub(from) <= self.number.wrapping_sub(from);
+                    if ours {
+                        back = true;
+                        self.last_contact = std::time::Instant::now();
+                        break 'sends;
+                    }
+                    if reply_ok(&buf, CMD_INFO, 0) {
+                        unnumbered += 1;
+                    }
+                }
+            }
+            // A dongle or firmware that answers without the number: with the
+            // replies in and a wait after the last, it is in step all the same.
+            if unnumbered >= 2 {
+                back = true;
+                self.last_contact = std::time::Instant::now();
+            }
+            if !back {
+                return Err(Error::Timeout("the dongle"));
+            }
+            self.stale = None;
+        }
+        for _ in 0..64 {
+            if self.receive(0)?.is_none() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Before a write: if the keyboard hasn't answered for a while, ask once
@@ -250,6 +333,7 @@ impl Dongle {
     /// Writes one command and waits for its echo, as the driver does: up to
     /// 20 reads, 10 ms apart. Returns the 32-byte reply.
     fn ask(&mut self, cmd: u8, len: u8) -> Result<[u8; 32]> {
+        self.resync()?;
         self.send(&frame(cmd, len))?;
         for _ in 0..20 {
             match self.receive(10)? {
@@ -263,6 +347,7 @@ impl Dongle {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.stale = Some(None);
         Err(Error::Timeout("the dongle"))
     }
 
@@ -275,6 +360,7 @@ impl Dongle {
         f[2] = 1;
         f[4..32].copy_from_slice(&page[..28]);
         f[32] = f[1..32].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        self.resync()?;
         self.send(&f)?;
         for _ in 0..20 {
             match self.receive(10)? {
@@ -287,6 +373,7 @@ impl Dongle {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.stale = Some(None);
         Err(Error::Timeout("the dongle"))
     }
 
@@ -294,6 +381,11 @@ impl Dongle {
     /// bytes, as the driver does: `tries` reads, 10 ms apart (frames that
     /// erase flash need many). On failure the message says what came back.
     fn send_acked(&mut self, f: &[u8; 33], tries: usize, what: &str) -> Result<()> {
+        match self.resync() {
+            Ok(()) => {}
+            Err(Error::Timeout(_)) => return Err(asleep(what)),
+            Err(e) => return Err(e),
+        }
         self.send(f)?;
         let mut seen: Vec<String> = Vec::new();
         for _ in 0..tries {
@@ -315,12 +407,9 @@ impl Dongle {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.stale = Some(None);
         if seen.is_empty() {
-            // Nothing came back: the usual cause is a keyboard that has gone
-            // to sleep (a key press wakes it; the first frame is lost).
-            return Err(Error::Unexpected(format!(
-                "the keyboard did not answer {what}. It may be asleep: press a key on it and try again"
-            )));
+            return Err(asleep(what));
         }
         Err(Error::Unexpected(format!(
             "the keyboard did not acknowledge {what} (other replies: {})",
@@ -444,6 +533,82 @@ mod tests {
             |l| l.awake,
         );
         (r.is_ok(), l.sends)
+    }
+
+    /// Answers every frame, `late` frames behind; loses the replies listed.
+    #[derive(Default)]
+    struct Air {
+        sent: usize,
+        lost: Vec<usize>,
+        late: Vec<usize>,
+        /// Info replies come back without the number.
+        unnumbered: bool,
+        held: std::collections::VecDeque<Vec<u8>>,
+        replies: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl Transport for std::sync::Arc<std::sync::Mutex<Air>> {
+        fn send_feature(&mut self, _: &crate::Packet) -> Result<()> {
+            unreachable!()
+        }
+        fn receive_feature(&mut self) -> Result<crate::Packet> {
+            unreachable!()
+        }
+        fn send_output(&mut self, f: &[u8]) -> Result<()> {
+            let mut a = self.lock().unwrap();
+            a.sent += 1;
+            let n = a.sent;
+            let mut r = vec![0; 32];
+            r[..3].copy_from_slice(&f[..3]);
+            if a.unnumbered && f[0] == CMD_INFO {
+                r[2] = 0;
+            }
+            r[31] = r[..31].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            if a.late.contains(&n) {
+                a.held.push_back(r);
+            } else if !a.lost.contains(&n) {
+                // In order: what was held back comes first.
+                while let Some(h) = a.held.pop_front() {
+                    a.replies.push_back(h);
+                }
+                a.replies.push_back(r);
+            }
+            Ok(())
+        }
+        fn read_input(&mut self, _: Duration) -> Result<Option<Vec<u8>>> {
+            Ok(self.lock().unwrap().replies.pop_front())
+        }
+    }
+
+    #[test]
+    fn a_late_reply_is_not_taken_for_the_next_frame() {
+        let air = std::sync::Arc::new(std::sync::Mutex::new(Air {
+            late: vec![1],
+            lost: vec![3],
+            ..Air::default()
+        }));
+        let mut d = Dongle::over(Box::new(air.clone()));
+        let f = page_frames(CMD_SETTINGS, &[0; 28])[0];
+        assert!(d.send_acked(&f, 3, "a frame").is_err());
+        // The info read brings the late reply in and drops it; then the same
+        // frame is lost, and nothing left over can stand in for its reply.
+        assert!(d.send_acked(&f, 3, "a frame").is_err());
+        assert!(d.send_acked(&f, 3, "a frame").is_ok());
+        assert_eq!(air.lock().unwrap().sent, 5);
+    }
+
+    #[test]
+    fn a_dongle_that_drops_the_number_still_gets_back_in_step() {
+        let air = std::sync::Arc::new(std::sync::Mutex::new(Air {
+            late: vec![1],
+            unnumbered: true,
+            ..Air::default()
+        }));
+        let mut d = Dongle::over(Box::new(air.clone()));
+        let f = page_frames(CMD_SETTINGS, &[0; 28])[0];
+        assert!(d.send_acked(&f, 3, "a frame").is_err());
+        assert!(d.send_acked(&f, 3, "a frame").is_ok());
+        assert_eq!(air.lock().unwrap().sent, 2 + RESYNC_SENDS);
     }
 
     #[test]

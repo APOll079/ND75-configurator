@@ -82,6 +82,9 @@ fn rgb_and_config_writes_are_acked_and_recorded() {
             op::WRITE_RGB_STATE,
             op::END,
             op::BEGIN_TX,
+            op::READ_RGB_STATE,
+            op::END,
+            op::BEGIN_TX,
             op::WRITE_CONFIG,
             op::END
         ]
@@ -172,6 +175,10 @@ fn read_rgb_state_returns_default_then_last_write() {
             op::END,
             op::BEGIN_TX,
             op::WRITE_RGB_STATE,
+            op::END,
+            // Read back by the write, then asked for.
+            op::BEGIN_TX,
+            op::READ_RGB_STATE,
             op::END,
             op::BEGIN_TX,
             op::READ_RGB_STATE,

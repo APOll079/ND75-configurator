@@ -109,6 +109,12 @@ pub fn with_flag(read: &Packet, flag: Flag, on: bool) -> Result<Packet> {
     Ok(page)
 }
 
+/// Power lost while the page was written leaves 0xFF in it, or no end marker.
+/// A blank page is a new keyboard's, not a damaged one.
+pub fn damaged(page: &Packet) -> bool {
+    !page.iter().all(|&b| b == 0) && (page[62..] == [0xff, 0xff] || page[..9].contains(&0xff))
+}
+
 fn editable_page(read: &Packet) -> Result<Packet> {
     let page = if read.iter().all(|&b| b == 0xff) || read.iter().all(|&b| b == 0) {
         factory_settings_page()

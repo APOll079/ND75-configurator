@@ -8,7 +8,8 @@ use crate::packet::{
 use crate::perkey::patch_perkey;
 use crate::rgb::{decode_rgb_state, encode_rgb_state, RgbState};
 use crate::settings_page::{
-    debounce_preset, flags, sleep_preset, with_debounce, with_flag, with_sleep, Flag,
+    damaged, debounce_preset, factory_settings_page, flags, sleep_preset, with_debounce, with_flag,
+    with_sleep, Flag,
 };
 use crate::tft::{chunk_image, tft_begin_packet};
 use crate::{Error, Layer, Packet, Result, Transport};
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant};
 const STEP_MS: u64 = 5;
 const LONG_MS: u64 = 20;
 const KEYMAP_PACKET_MS: u64 = 50;
+/// How often a write is tried before it is given up.
+const TRIES: usize = 3;
 /// How long a failed write is left alone: the keyboard drops it after ~2 s.
 const WRITE_TIMEOUT: Duration = Duration::from_millis(4500);
 /// The upload fails if the keyboard is silent this long between chunks.
@@ -35,6 +38,46 @@ pub struct FirmwareInfo {
     pub version: String,
     pub raw: Vec<u8>,
 }
+
+/// How one try of a write ended, short of success.
+enum Failure {
+    /// The write command was not sent: nothing was erased.
+    Clean(Error),
+    /// The keyboard said no: asking again won't help.
+    Refused(Error),
+    /// The keyboard may have erased the page and be taking data.
+    Dirty(Error),
+}
+
+/// The packets of one write.
+struct Upload<'a> {
+    begin: Packet,
+    command: Packet,
+    data: &'a [Packet],
+    /// Pause after each data packet, before END and after END.
+    pace: (u64, u64, u64),
+    end: Packet,
+    what: &'static str,
+}
+
+/// The keyboard answers an accepted command with the command itself and `[3]=1`.
+fn answers(reply: &Packet, command: &Packet) -> bool {
+    is_ack(reply) && reply[..2] == command[..2]
+}
+
+/// The device is off the bus: nothing more can be tried through this handle.
+fn gone(e: &Error) -> bool {
+    matches!(e, Error::Io(m) if m.contains("No such device"))
+}
+
+fn unfinished(what: &str, e: Error) -> Error {
+    Error::Unfinished(format!(
+        "Couldn't confirm {what}: {e}. The keyboard may hold only part of it, so write it again"
+    ))
+}
+
+/// Reads a written page back and says whether it is what was sent.
+type ReadBack<'a> = &'a mut dyn FnMut(&mut Nd75Device) -> Result<bool>;
 
 pub struct Nd75Device {
     control: Box<dyn Transport>,
@@ -202,9 +245,8 @@ impl Nd75Device {
     fn radio_ready(&mut self) -> Result<()> {
         self.radio()?.ensure_awake()
     }
-    /// Send END if a failed command left a transaction open. No-op otherwise.
-    /// After a write command's ACK: the keyboard now takes page data. An END
-    /// would be stored as data, so none is sent on failure.
+    /// After a write command: the keyboard may take page data. An END would
+    /// be stored as data, so none is sent on failure.
     fn data_phase(&mut self) {
         self.open = false;
         self.quiet = Some(Instant::now());
@@ -225,6 +267,16 @@ impl Nd75Device {
     pub fn recovering(&self) -> bool {
         self.quiet.is_some_and(|t| t.elapsed() < WRITE_TIMEOUT)
     }
+    /// When the keyboard last got something of a transfer that didn't finish,
+    /// if that is recent. Hand it to [`Self::set_unsettled`] of the device
+    /// that takes over, so a quick replug doesn't write commands into a page.
+    pub fn unsettled(&self) -> Option<Instant> {
+        self.quiet.filter(|_| self.recovering())
+    }
+    pub fn set_unsettled(&mut self, since: Option<Instant>) {
+        self.quiet = since;
+    }
+    /// Send END if a failed command left a transaction open. No-op otherwise.
     pub fn close_if_open(&mut self) {
         if self.open {
             let _ = self.end_transaction();
@@ -232,23 +284,38 @@ impl Nd75Device {
     }
     /// DEVICE_INFO: version is `"V" + (r[9] * 10 + r[8])`.
     pub fn firmware_version(&mut self) -> Result<FirmwareInfo> {
-        if self.radio.is_some() {
+        let payload = if self.radio.is_some() {
             let info = self.radio()?.info()?;
             // The reply is the keyboard's device-info page from byte 0 of the
             // frame data: bcdDevice sits at [8], [9] like on USB.
             let mut payload: Packet = [0; 64];
             payload[..28].copy_from_slice(&info);
-            let version = format!("V{}", u32::from(payload[9]) * 10 + u32::from(payload[8]));
-            self.iso_keys_moved = u16::from_le_bytes([payload[8], payload[9]]) >= 0x0103;
-            return Ok(FirmwareInfo {
-                version,
-                raw: payload.to_vec(),
-            });
-        }
-        self.control
-            .send_feature(&command_packet_param(op::DEVICE_INFO, 0x02))?;
+            check_info(&payload)?;
+            payload
+        } else {
+            // The first thing said to a keyboard. An unfinished write from
+            // before (the app was closed, or the cable bumped) makes it store
+            // this as page data: then leave it alone before asking again.
+            self.again(Self::device_info)?
+        };
+        let version = format!("V{}", u32::from(payload[9]) * 10 + u32::from(payload[8]));
+        // bcdDevice 0x0100 on V1.01, 0x0103 on V1.03 (static analysis; 0x0101
+        // and 0x0102 were never seen and count as the old layout).
+        self.iso_keys_moved = u16::from_le_bytes([payload[8], payload[9]]) >= 0x0103;
+        Ok(FirmwareInfo {
+            version,
+            raw: payload.to_vec(),
+        })
+    }
+
+    fn device_info(&mut self) -> Result<Packet> {
+        self.settle();
+        let command = command_packet_param(op::DEVICE_INFO, 0x02);
+        self.control.send_feature(&command)?;
         ms(STEP_MS * 2);
-        self.control.receive_feature()?; // ACK
+        if !is_ack(&self.control.receive_feature()?) {
+            return Err(Error::NoAck("the device info read"));
+        }
         ms(STEP_MS * 2);
         let payload = self.control.receive_feature()?;
         // The reply is two packets, the second one empty. Until it is read too
@@ -256,15 +323,173 @@ impl Nd75Device {
         ms(STEP_MS * 2);
         let _ = self.control.receive_feature();
         ms(STEP_MS * 2);
-        let version = format!("V{}", u32::from(payload[9]) * 10 + u32::from(payload[8]));
-        // bcdDevice 0x0100 on V1.01, 0x0103 on V1.03 (static analysis; 0x0101
-        // and 0x0102 were never seen and count as the old layout).
-        self.iso_keys_moved = u16::from_le_bytes([payload[8], payload[9]]) >= 0x0103;
+        check_info(&payload)?;
         self.end_transaction()?;
-        Ok(FirmwareInfo {
-            version,
-            raw: payload.to_vec(),
+        Ok(payload)
+    }
+
+    /// A read, done once more if it fails: after a refused command the
+    /// keyboard loses the next reply until it has had a quiet moment.
+    fn again<T>(&mut self, read: impl Fn(&mut Self) -> Result<T>) -> Result<T> {
+        let mut result = read(self);
+        for last in [false, true] {
+            match &result {
+                Ok(_) => break,
+                Err(e) if self.live_guarded() || gone(e) => break,
+                Err(_) => {
+                    self.open = false;
+                    self.quiet = Some(Instant::now());
+                }
+            }
+            if !last {
+                result = read(self);
+            }
+        }
+        result
+    }
+
+    /// `04 18`, `04 <opcode>` `[8]=count`, ACK, `count` packets, `04 02`.
+    fn read_packets(
+        &mut self,
+        opcode: u8,
+        count: usize,
+        what: &'static str,
+    ) -> Result<Vec<Packet>> {
+        self.again(|d| {
+            d.begin_transaction()?;
+            ms(STEP_MS);
+            let command = command_packet_param(opcode, count as u8);
+            d.control.send_feature(&command)?;
+            ms(LONG_MS / 2);
+            if !answers(&d.control.receive_feature()?, &command) {
+                return Err(Error::NoAck(what));
+            }
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                ms(KEYMAP_PACKET_MS);
+                out.push(d.control.receive_feature()?);
+            }
+            // The data is here whether or not the END gets through.
+            let _ = d.end_transaction();
+            Ok(out)
         })
+    }
+
+    /// One try of a write. `Ok` says whether the keyboard acknowledged END.
+    fn try_write(&mut self, u: &Upload) -> std::result::Result<bool, Failure> {
+        if let Err(e) = self.begin_with(&u.begin) {
+            self.open = false;
+            self.quiet = Some(Instant::now());
+            return Err(Failure::Clean(e));
+        }
+        ms(STEP_MS);
+        self.data_phase();
+        self.control
+            .send_feature(&u.command)
+            .map_err(Failure::Dirty)?;
+        ms(STEP_MS);
+        let reply = self.control.receive_feature().map_err(Failure::Dirty)?;
+        if reply[3] == 0xff && reply[..2] == u.command[..2] {
+            return Err(Failure::Refused(Error::NoAck(u.what)));
+        }
+        if !is_ack(&reply) {
+            return Err(Failure::Dirty(Error::NoAck(u.what)));
+        }
+        ms(STEP_MS);
+        for p in u.data {
+            self.send_data(p).map_err(Failure::Dirty)?;
+            ms(u.pace.0);
+        }
+        ms(u.pace.1);
+        self.open = false;
+        self.quiet = None;
+        let acked = self.end_with(&u.end, u.pace.2).unwrap_or(false);
+        Ok(acked)
+    }
+
+    /// Writes until it is certain to be on the keyboard: `check` reads it back
+    /// (without one, the END must be acknowledged). Errors say when the
+    /// keyboard may be left with part of it.
+    fn write_checked(
+        &mut self,
+        what: &'static str,
+        mut attempt: impl FnMut(&mut Self) -> std::result::Result<bool, Failure>,
+        mut check: Option<ReadBack>,
+    ) -> Result<()> {
+        self.guard()?;
+        let mut touched = false;
+        let mut failed = 0;
+        loop {
+            let error = match attempt(self) {
+                Ok(acked) => match check.as_mut() {
+                    Some(check) => match check(self) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => Error::Unexpected("it reads back differently".into()),
+                        Err(e) => e,
+                    },
+                    None if acked => return Ok(()),
+                    None => Error::NoAck("the end of the write"),
+                },
+                Err(Failure::Clean(e)) => {
+                    failed += 1;
+                    if failed < TRIES && !gone(&e) {
+                        continue;
+                    }
+                    return Err(if touched { unfinished(what, e) } else { e });
+                }
+                Err(Failure::Refused(e)) => {
+                    // A refusal leaves the next read without its reply.
+                    self.quiet = Some(Instant::now());
+                    // After an earlier try got further, it is worth asking again.
+                    if !touched {
+                        return Err(e);
+                    }
+                    e
+                }
+                Err(Failure::Dirty(e)) => e,
+            };
+            touched = true;
+            failed += 1;
+            if failed >= TRIES || gone(&error) {
+                return Err(unfinished(what, error));
+            }
+        }
+    }
+
+    /// Over 2.4G there is nothing to read back: the copy is updated when every
+    /// frame was acknowledged, and marked as doubtful when one wasn't.
+    fn radio_write(
+        &mut self,
+        id: u8,
+        packets: &[Packet],
+        send: impl FnOnce(&mut crate::dongle::Dongle) -> Result<()>,
+        what: &'static str,
+    ) -> Result<()> {
+        self.radio_ready()?;
+        match send(self.radio()?) {
+            Ok(()) => {
+                self.shadow.set(id, packets);
+                Ok(())
+            }
+            Err(e) => {
+                self.shadow.doubt(id);
+                Err(unfinished(what, e))
+            }
+        }
+    }
+
+    /// A failed write may have left the keyboard's page different from the
+    /// saved copy (keyed by the read opcode).
+    pub fn doubtful(&self, id: u8) -> bool {
+        self.shadow.doubtful(id)
+    }
+
+    /// The write and, on failure, the doubt about the saved copy.
+    fn note_doubt(&mut self, id: u8, r: Result<()>) -> Result<()> {
+        if matches!(r, Err(Error::Unfinished(_))) {
+            self.shadow.doubt(id);
+        }
+        r
     }
 
     /// Battery bucket 0..=5 (`04 F6`, the ACK's `[4]`). `None` if the keyboard
@@ -298,78 +523,57 @@ impl Nd75Device {
         if self.radio.is_some() {
             return Ok(self.shadow_pages(op::READ_SETTINGS, 1, "the settings")?[0]);
         }
-        self.begin_transaction()?;
-        ms(STEP_MS);
-        self.control
-            .send_feature(&command_packet_param(op::READ_SETTINGS, 1))?;
-        ms(LONG_MS / 2);
-        if !is_ack(&self.control.receive_feature()?) {
-            let _ = self.end_transaction();
-            return Err(Error::NoAck("the settings read"));
-        }
-        ms(KEYMAP_PACKET_MS);
-        let page = self.control.receive_feature()?;
-        self.end_transaction()?;
+        let page = self.read_packets(op::READ_SETTINGS, 1, "the settings read")?[0];
         self.shadow.set(op::READ_SETTINGS, &[page]);
         Ok(page)
     }
 
-    /// `04 18`, `04 17` `[8]=1`, ACK, the page, `04 02`. The keyboard erases the
-    /// page when it ACKs, so only call this with a page from `with_debounce`.
+    /// `04 18`, `04 17` `[8]=1`, ACK, the page, `04 02`, then read back. The
+    /// keyboard erases the page when it ACKs, so only call this with a page
+    /// from `with_debounce`.
     pub fn write_settings_page(&mut self, page: &Packet) -> Result<()> {
-        // The page is erased once the keyboard ACKs, so a failure after that
-        // is retried with the same page.
-        let mut last = self.write_settings_once(page);
-        for _ in 0..2 {
-            if last.is_ok() {
-                break;
-            }
-            self.close_if_open();
-            ms(300);
-            last = self.write_settings_once(page);
-        }
-        last
-    }
-
-    fn write_settings_once(&mut self, page: &Packet) -> Result<()> {
         if self.radio.is_some() {
-            self.radio_ready()?;
-            self.radio()?
-                .write_single(crate::dongle::CMD_SETTINGS, page)?;
-            self.shadow.set(op::READ_SETTINGS, &[*page]);
-            return Ok(());
+            return self.radio_write(
+                op::READ_SETTINGS,
+                &[*page],
+                |g| g.write_single(crate::dongle::CMD_SETTINGS, page),
+                "the settings write",
+            );
         }
-        self.begin_transaction()?;
-        ms(STEP_MS);
-        self.control
-            .send_feature(&command_packet_param(op::WRITE_SETTINGS, 1))?;
-        ms(STEP_MS);
-        if !is_ack(&self.control.receive_feature()?) {
-            let _ = self.end_transaction();
-            return Err(Error::NoAck("the settings write"));
-        }
-        self.data_phase();
-        ms(STEP_MS);
-        self.send_data(page)?;
-        ms(LONG_MS);
-        self.end_transaction()?;
-        self.shadow.set(op::READ_SETTINGS, &[*page]);
-        Ok(())
+        let u = Upload {
+            begin: begin_tx_packet(),
+            command: command_packet_param(op::WRITE_SETTINGS, 1),
+            data: std::slice::from_ref(page),
+            pace: (LONG_MS, 0, STEP_MS),
+            end: end_packet(),
+            what: "the settings write",
+        };
+        let r = self.write_checked(
+            u.what,
+            |d| d.try_write(&u),
+            Some(&mut |d| Ok(d.read_settings_page()? == *page)),
+        );
+        self.note_doubt(op::READ_SETTINGS, r)
     }
 
     /// Read the key debounce preset (1..=5).
     /// A read to edit from. An all-zero page is re-read a few times first: a
     /// real page ends in AA 55, and an empty read would reset it to factory.
+    /// A damaged page (power lost while it was written) starts over too.
     fn read_settings_for_edit(&mut self) -> Result<Packet> {
         let mut page = self.read_settings_page()?;
         for _ in 0..3 {
-            if !page.iter().all(|&b| b == 0) {
+            if !page.iter().all(|&b| b == 0) && !damaged(&page) {
                 break;
             }
             ms(300);
             page = self.read_settings_page()?;
         }
-        Ok(page)
+        Ok(if damaged(&page) {
+            factory_settings_page()
+        } else {
+            page
+        })
     }
 
     pub fn debounce(&mut self) -> Result<u8> {
@@ -382,13 +586,7 @@ impl Nd75Device {
         let current = self.read_settings_for_edit()?;
         let target = with_debounce(&current, preset)?;
         self.write_settings_page(&target)?;
-        let after = self.read_settings_page()?;
-        if after != target {
-            return Err(Error::Unexpected(
-                "the keyboard's settings differ from what was written".into(),
-            ));
-        }
-        Ok(debounce_preset(&after))
+        Ok(debounce_preset(&target))
     }
 
     /// Read the idle/sleep preset (0 = off, 1..=3).
@@ -402,13 +600,7 @@ impl Nd75Device {
         let current = self.read_settings_for_edit()?;
         let target = with_sleep(&current, preset)?;
         self.write_settings_page(&target)?;
-        let after = self.read_settings_page()?;
-        if after != target {
-            return Err(Error::Unexpected(
-                "the keyboard's settings differ from what was written".into(),
-            ));
-        }
-        Ok(sleep_preset(&after))
+        Ok(sleep_preset(&target))
     }
 
     /// Read, change only one flag's byte, write, read again and compare.
@@ -417,13 +609,7 @@ impl Nd75Device {
         let current = self.read_settings_for_edit()?;
         let target = with_flag(&current, flag, on)?;
         self.write_settings_page(&target)?;
-        let after = self.read_settings_page()?;
-        if after != target {
-            return Err(Error::Unexpected(
-                "the keyboard's settings differ from what was written".into(),
-            ));
-        }
-        Ok(flags(&after))
+        Ok(flags(&target))
     }
 
     /// The per-key colour page (`04 18`, `04 22` `[8]=9`, ACK, 9 packets, `04 02`).
@@ -431,16 +617,10 @@ impl Nd75Device {
         self.read_pages(op::READ_PERKEY, "the per-key read")
     }
 
-    /// Write the 9-packet per-key page (same steps as a keymap write), then read
-    /// it back and compare. Only call this with a page from `patch_perkey`.
+    /// Write the 9-packet per-key page (same steps as a keymap write), read
+    /// back and compared. Only call this with a page from `patch_perkey`.
     pub fn write_perkey(&mut self, packets: &Layer9) -> Result<()> {
-        self.write_pages(op::WRITE_PERKEY, packets, "the per-key write")?;
-        if self.read_perkey()? != *packets {
-            return Err(Error::Unexpected(
-                "the keyboard's per-key colours differ from what was written".into(),
-            ));
-        }
-        Ok(())
+        self.write_pages(op::WRITE_PERKEY, packets, "the per-key write")
     }
 
     /// Read the page, change only the listed slots, write and verify. Returns
@@ -451,7 +631,14 @@ impl Nd75Device {
         let base = if self.is_radio() && self.shadow.get(op::READ_PERKEY).is_none() {
             crate::perkey::blank_perkey()
         } else {
-            self.read_perkey()?
+            let page = self.read_perkey()?;
+            // A half-written page holds nothing worth keeping.
+            let damaged = page.iter().flat_map(|p| p.chunks(4)).any(|e| e[0] == 0xff);
+            if damaged {
+                crate::perkey::blank_perkey()
+            } else {
+                page
+            }
         };
         let target = patch_perkey(&base, changes);
         self.write_perkey(&target)?;
@@ -469,26 +656,16 @@ impl Nd75Device {
 
     /// 9-packet read: `04 18`, `04 <op>` `[8]=9`, ACK, 9 packets, `04 02`.
     fn read_pages(&mut self, opcode: u8, what: &'static str) -> Result<Layer9> {
-        if self.radio.is_some() {
-            let v = self.shadow_pages(opcode, KEYMAP_PACKET_COUNT, what)?;
-            let mut packets: Layer9 = [[0; 64]; 9];
-            packets.copy_from_slice(&v);
-            return Ok(packets);
-        }
-        self.begin_transaction()?;
-        let cmd = command_packet_param(opcode, KEYMAP_PACKET_COUNT as u8);
-        self.control.send_feature(&cmd)?;
-        ms(LONG_MS / 2);
-        if !is_ack(&self.control.receive_feature()?) {
-            return Err(Error::NoAck(what));
-        }
+        let v = if self.radio.is_some() {
+            self.shadow_pages(opcode, KEYMAP_PACKET_COUNT, what)?
+        } else {
+            self.read_packets(opcode, KEYMAP_PACKET_COUNT, what)?
+        };
         let mut packets: Layer9 = [[0; 64]; 9];
-        for p in packets.iter_mut() {
-            ms(KEYMAP_PACKET_MS);
-            *p = self.control.receive_feature()?;
+        packets.copy_from_slice(&v);
+        if self.radio.is_none() {
+            self.shadow.set(opcode, &packets);
         }
-        self.end_transaction()?;
-        self.shadow.set(opcode, &packets);
         Ok(packets)
     }
 
@@ -505,84 +682,48 @@ impl Nd75Device {
             }
             return Err(no_usb());
         }
-        self.begin_transaction()?;
-        self.control
-            .send_feature(&command_packet_param(opcode, packets))?;
-        ms(LONG_MS / 2);
-        let mut out = vec![self.control.receive_feature()?];
-        if is_ack(&out[0]) {
-            for _ in 0..packets {
-                ms(KEYMAP_PACKET_MS);
-                out.push(self.control.receive_feature()?);
-            }
-        }
-        self.end_transaction()?;
+        let mut out = vec![crate::packet::ack_packet()];
+        out.extend(self.read_packets(opcode, usize::from(packets), "the read")?);
         Ok(out)
     }
 
-    /// Sends the 9 packets exactly as given (END has `[8]=1`).
-    pub fn write_keymap_raw(&mut self, layer: Layer, packets: &Layer9) -> Result<()> {
+    /// Writes the 9 packets as given (END has `[8]=1`), reads them back and
+    /// returns them.
+    pub fn write_keymap_raw(&mut self, layer: Layer, packets: &Layer9) -> Result<Layer9> {
         let mut p = *packets;
         if self.iso_keys_moved {
             crate::keymap::swap_iso_keys(&mut p);
         }
-        self.write_pages(write_keymap_op(layer), &p, "the keymap write")
+        self.write_pages(write_keymap_op(layer), &p, "the keymap write")?;
+        Ok(*packets)
     }
 
-    /// A failed attempt leaves a half-written page, which the keyboard treats
-    /// as unset (factory keys), so it is retried from the start.
     fn write_pages(&mut self, opcode: u8, packets: &Layer9, what: &'static str) -> Result<()> {
-        let mut last = self.write_pages_once(opcode, packets, what);
-        // Only a failure after the ACK leaves a half-written page. From then on
-        // a try that fails earlier changes nothing about that.
-        if last.is_ok() || self.quiet.is_none() {
-            return last;
-        }
-        for _ in 0..2 {
-            self.close_if_open();
-            last = self.write_pages_once(opcode, packets, what);
-            if last.is_ok() {
-                break;
-            }
-        }
-        last
-    }
-
-    fn write_pages_once(&mut self, opcode: u8, packets: &Layer9, what: &'static str) -> Result<()> {
+        let id = opcode - 1;
         if self.radio.is_some() {
             use crate::dongle::{CMD_KEYMAP_BASE, CMD_KEYMAP_FN, CMD_PERKEY};
-            self.radio_ready()?;
             let cmd = match opcode {
                 op::WRITE_KEYMAP_L0 => CMD_KEYMAP_BASE,
                 op::WRITE_KEYMAP_L1 => CMD_KEYMAP_FN,
                 op::WRITE_PERKEY => CMD_PERKEY,
                 _ => return Err(no_usb()),
             };
-            self.radio()?.write_layer9(cmd, packets)?;
-            self.shadow.set(opcode - 1, packets);
-            return Ok(());
+            return self.radio_write(id, packets, |g| g.write_layer9(cmd, packets), what);
         }
-        self.begin_transaction()?;
-        let cmd = command_packet_param(opcode, KEYMAP_PACKET_COUNT as u8);
-        ms(STEP_MS);
-        self.control.send_feature(&cmd)?;
-        ms(STEP_MS);
-        if !is_ack(&self.control.receive_feature()?) {
-            return Err(Error::NoAck(what));
-        }
-        self.data_phase();
-        for p in packets {
-            self.send_data(p)?;
-            ms(KEYMAP_PACKET_MS);
-        }
-        ms(LONG_MS);
-        self.open = false;
-        self.quiet = None;
-        self.control.send_feature(&end_packet_param(1))?;
-        ms(30);
-        self.control.receive_feature()?;
-        self.shadow.set(opcode - 1, packets);
-        Ok(())
+        let u = Upload {
+            begin: begin_tx_packet(),
+            command: command_packet_param(opcode, KEYMAP_PACKET_COUNT as u8),
+            data: packets,
+            pace: (KEYMAP_PACKET_MS, LONG_MS, 30),
+            end: end_packet_param(1),
+            what,
+        };
+        let r = self.write_checked(
+            what,
+            |d| d.try_write(&u),
+            Some(&mut |d| Ok(d.read_pages(id, what)? == *packets)),
+        );
+        self.note_doubt(id, r)
     }
 
     /// The keyboard's current lighting (`04 18`, `04 12` `[8]=1`, ACK, 1 packet,
@@ -597,34 +738,39 @@ impl Nd75Device {
     }
 
     pub fn set_rgb_state(&mut self, state: &RgbState) -> Result<()> {
-        if self.radio.is_some() {
-            self.radio_ready()?;
-            let page = encode_rgb_state(state);
-            self.radio()?.write_single(crate::dongle::CMD_RGB, &page)?;
-            self.shadow.set(op::READ_RGB_STATE, &[page]);
-            return Ok(());
-        }
-        self.begin_transaction()?;
-        ms(STEP_MS);
-        self.control
-            .send_feature(&command_packet_param(op::WRITE_RGB_STATE, 1))?;
-        ms(STEP_MS);
-        if !is_ack(&self.control.receive_feature()?) {
-            return Err(Error::NoAck("the RGB state write"));
-        }
-        self.data_phase();
-        ms(STEP_MS);
         let page = encode_rgb_state(state);
-        self.send_data(&page)?;
-        ms(STEP_MS);
-        self.end_transaction()?;
-        self.shadow.set(op::READ_RGB_STATE, &[page]);
-        Ok(())
+        let what = "the lighting write";
+        if self.radio.is_some() {
+            return self.radio_write(
+                op::READ_RGB_STATE,
+                &[page],
+                |g| g.write_single(crate::dongle::CMD_RGB, &page),
+                what,
+            );
+        }
+        let u = Upload {
+            begin: begin_tx_packet(),
+            command: command_packet_param(op::WRITE_RGB_STATE, 1),
+            data: std::slice::from_ref(&page),
+            pace: (STEP_MS, 0, STEP_MS),
+            end: end_packet(),
+            what,
+        };
+        let r = self.write_checked(
+            what,
+            |d| d.try_write(&u),
+            Some(&mut |d| Ok(d.read_packets(op::READ_RGB_STATE, 1, what)?[0] == page)),
+        );
+        if r.is_ok() {
+            self.shadow.set(op::READ_RGB_STATE, &[page]);
+        }
+        self.note_doubt(op::READ_RGB_STATE, r)
     }
 
     /// Replace every macro on the keyboard with `packets` from
     /// [`crate::macros::encode_macros`]. Same steps as the official
     /// configurator: 04 19, 04 15 with the packet count, the packets, 04 02.
+    /// The packets written are read back and compared.
     pub fn write_macros(&mut self, packets: &[crate::Packet]) -> Result<()> {
         if packets.len() > crate::macros::MAX_PACKETS {
             return Err(Error::Unexpected(format!(
@@ -632,33 +778,37 @@ impl Nd75Device {
                 packets.len()
             )));
         }
-        if self.radio.is_some() {
-            self.radio_ready()?;
-            self.radio()?.write_macros(packets)?;
-            let mut all = packets.to_vec();
-            all.resize(crate::macros::MAX_PACKETS, [0; 64]);
-            self.shadow.set(op::READ_MACROS, &all);
-            return Ok(());
-        }
-        self.begin_with(&begin_tx_rgb_packet())?;
-        ms(STEP_MS);
-        self.control
-            .send_feature(&command_packet_param(op::WRITE_MACROS, packets.len() as u8))?;
-        ms(STEP_MS);
-        if !is_ack(&self.control.receive_feature()?) {
-            return Err(Error::NoAck("the macro write"));
-        }
-        self.data_phase();
-        ms(STEP_MS);
-        for p in packets {
-            self.send_data(p)?;
-            ms(LONG_MS);
-        }
-        self.end_transaction()?;
         let mut all = packets.to_vec();
         all.resize(crate::macros::MAX_PACKETS, [0; 64]);
-        self.shadow.set(op::READ_MACROS, &all);
-        Ok(())
+        let what = "the macro write";
+        if self.radio.is_some() {
+            if !crate::dongle::macros_fit(packets) {
+                return Err(Error::Unexpected(MSG_RADIO_MACROS.into()));
+            }
+            return self.radio_write(op::READ_MACROS, &all, |g| g.write_macros(packets), what);
+        }
+        let u = Upload {
+            begin: begin_tx_rgb_packet(),
+            command: command_packet_param(op::WRITE_MACROS, packets.len() as u8),
+            data: packets,
+            pace: (LONG_MS, 0, STEP_MS),
+            end: end_packet(),
+            what,
+        };
+        let r = self.write_checked(
+            what,
+            |d| d.try_write(&u),
+            Some(&mut |d| {
+                if packets.is_empty() {
+                    return Ok(true);
+                }
+                Ok(d.read_packets(op::READ_MACROS, packets.len(), what)? == packets)
+            }),
+        );
+        if r.is_ok() {
+            self.shadow.set(op::READ_MACROS, &all);
+        }
+        self.note_doubt(op::READ_MACROS, r)
     }
 
     /// The raw macro memory: `04 18`, `04 14` `[8]=48`, ACK, 48 packets, `04 02`.
@@ -667,57 +817,48 @@ impl Nd75Device {
         if self.radio.is_some() {
             return self.shadow_pages(op::READ_MACROS, crate::macros::MAX_PACKETS, "the macros");
         }
-        self.begin_transaction()?;
-        ms(STEP_MS);
-        self.control.send_feature(&command_packet_param(
+        let out = self.read_packets(
             op::READ_MACROS,
-            crate::macros::MAX_PACKETS as u8,
-        ))?;
-        ms(LONG_MS / 2);
-        if !is_ack(&self.control.receive_feature()?) {
-            let _ = self.end_transaction();
-            return Err(Error::NoAck("the macro read"));
-        }
-        let mut out = Vec::with_capacity(crate::macros::MAX_PACKETS);
-        for _ in 0..crate::macros::MAX_PACKETS {
-            ms(KEYMAP_PACKET_MS);
-            out.push(self.control.receive_feature()?);
-        }
-        self.end_transaction()?;
+            crate::macros::MAX_PACKETS,
+            "the macro read",
+        )?;
         self.shadow.set(op::READ_MACROS, &out);
         Ok(out)
     }
 
     /// One WRITE_CONFIG payload from `config::*_payload`. The AA 55 terminator is
-    /// applied to a copy before sending.
+    /// applied to a copy before sending. Nothing can be read back, so only an
+    /// acknowledged END counts.
     pub fn write_config(&mut self, payload: &crate::Packet) -> Result<()> {
+        let mut payload = *payload;
+        apply_terminator(&mut payload);
+        let what = "the config write";
         if self.radio.is_some() {
             // The radio's config command (0x0C) only takes the clock.
             if payload[2] != 0x5a {
                 return Err(no_usb());
             }
             self.radio_ready()?;
-            let mut payload = *payload;
-            apply_terminator(&mut payload);
             return self
                 .radio()?
                 .write_single(crate::dongle::CMD_CLOCK, &payload);
         }
-        self.begin_transaction()?;
-        ms(STEP_MS);
-        self.control
-            .send_feature(&command_packet_param(op::WRITE_CONFIG, 1))?;
-        ms(STEP_MS);
-        if !is_ack(&self.control.receive_feature()?) {
-            return Err(Error::NoAck("the config write"));
-        }
-        self.data_phase();
-        let mut payload = *payload;
-        apply_terminator(&mut payload);
-        ms(STEP_MS);
-        self.send_data(&payload)?;
-        ms(LONG_MS);
-        self.end_transaction()
+        let began = Instant::now();
+        self.write_checked(
+            what,
+            |d| {
+                let now = later(&payload, began.elapsed().as_secs());
+                d.try_write(&Upload {
+                    begin: begin_tx_packet(),
+                    command: command_packet_param(op::WRITE_CONFIG, 1),
+                    data: std::slice::from_ref(&now),
+                    pace: (LONG_MS, 0, STEP_MS),
+                    end: end_packet(),
+                    what,
+                })
+            },
+            None,
+        )
     }
 
     /// RGB565 frames (see tft.rs). `progress(sent, total)` after each chunk.
@@ -751,8 +892,23 @@ impl Nd75Device {
             return Err(Error::NoScreen);
         }
         let chunks = chunk_image(rgb565, frame_delays);
-        let total = chunks.len();
+        let r = self.send_image(&chunks, progress, cancel);
+        if r.is_err() {
+            // Whatever got through, the keyboard may still be waiting for
+            // the rest: leave it alone before the next command.
+            self.open = false;
+            self.quiet = Some(Instant::now());
+        }
+        r
+    }
 
+    fn send_image(
+        &mut self,
+        chunks: &[Vec<u8>],
+        progress: &mut dyn FnMut(usize, usize),
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let total = chunks.len();
         self.begin_transaction()?;
         ms(STEP_MS);
         self.control.send_feature(&tft_begin_packet(total))?;
@@ -762,6 +918,12 @@ impl Nd75Device {
         }
 
         let screen = self.screen.as_mut().ok_or(Error::NoScreen)?;
+        // A reply left over from an earlier upload would count for this one.
+        for _ in 0..64 {
+            if screen.read_input(Duration::ZERO)?.is_none() {
+                break;
+            }
+        }
         screen.send_output(&chunks[0])?;
         for i in 0..total {
             let mut got = false;
@@ -787,7 +949,10 @@ impl Nd75Device {
                 screen.send_output(&chunks[i + 1])?;
             }
         }
-        self.end_transaction()
+        if !self.end_transaction()? {
+            return Err(Error::NoAck("the end of the picture"));
+        }
+        Ok(())
     }
 
     /// True while a live stream is on (between the first frame and `live_stop`
@@ -878,6 +1043,8 @@ impl Nd75Device {
         // decides when to give up.
         if sent.is_err() && !self.live_refused {
             self.live_on = false;
+            // It may be waiting for the rest of the frame.
+            self.quiet = Some(Instant::now());
         }
         sent.map(|_| true)
     }
@@ -929,9 +1096,8 @@ impl Nd75Device {
         self.begin_with(&begin_tx_packet())
     }
 
-    /// Every read and write starts here, so all of them wait out live
-    /// lighting and a write that failed halfway.
-    fn begin_with(&mut self, begin: &Packet) -> Result<()> {
+    /// Nothing is sent to flash while the keyboard may still be streaming.
+    fn guard(&self) -> Result<()> {
         if let Some(t) = self.last_live {
             if t.elapsed() < crate::live::CONFIG_GUARD {
                 return Err(Error::Unexpected(
@@ -939,22 +1105,71 @@ impl Nd75Device {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Every read and write starts here, so all of them wait out live
+    /// lighting and a write that failed halfway.
+    fn begin_with(&mut self, begin: &Packet) -> Result<()> {
+        self.guard()?;
         self.settle();
         self.open = true;
         self.control.send_feature(begin)?;
         ms(STEP_MS);
-        self.control.receive_feature()?;
+        // Not acknowledged: it was taken as page data.
+        if !is_ack(&self.control.receive_feature()?) {
+            return Err(Error::NoAck("the start of a transfer"));
+        }
         Ok(())
     }
 
-    fn end_transaction(&mut self) -> Result<()> {
-        self.open = false;
-        self.quiet = None;
-        self.control.send_feature(&end_packet())?;
-        ms(STEP_MS);
-        self.control.receive_feature()?;
-        Ok(())
+    fn end_transaction(&mut self) -> Result<bool> {
+        self.end_with(&end_packet(), STEP_MS)
     }
+
+    /// Sends END. Unless it is acknowledged the keyboard is left alone for a
+    /// while: it may be waiting for more.
+    fn end_with(&mut self, end: &Packet, wait: u64) -> Result<bool> {
+        self.open = false;
+        let reply = (|| {
+            self.control.send_feature(end)?;
+            ms(wait);
+            self.control.receive_feature()
+        })();
+        self.quiet = match &reply {
+            Ok(r) if is_ack(r) => None,
+            _ => Some(Instant::now()),
+        };
+        reply.map(|r| is_ack(&r))
+    }
+}
+
+/// The device info page starts with the same bytes on every ND75: the USB
+/// vendor and product at `[4]`. Anything else is not that page, and the
+/// version in it decides where the ISO keys are.
+fn check_info(page: &Packet) -> Result<()> {
+    if page[4..8] == [0xb5, 0x36, 0xa7, 0x2b] {
+        Ok(())
+    } else {
+        Err(Error::Unexpected(
+            "the keyboard's device info looks wrong".into(),
+        ))
+    }
+}
+
+/// A clock payload `secs` later, for a second try. Left alone across midnight
+/// (the date fields are not worked out again) and for other payloads.
+fn later(payload: &Packet, secs: u64) -> Packet {
+    let mut p = *payload;
+    if p[2] == 0x5a {
+        let t = u64::from(p[6]) * 3600 + u64::from(p[7]) * 60 + u64::from(p[8]) + secs;
+        if t < 86_400 {
+            p[6] = (t / 3600) as u8;
+            p[7] = (t / 60 % 60) as u8;
+            p[8] = (t % 60) as u8;
+        }
+    }
+    p
 }
 
 #[cfg(test)]

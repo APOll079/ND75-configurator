@@ -10,13 +10,14 @@ use crate::profiles::Profile;
 use crate::screen::{self, Job};
 use crate::{autoswitch, link};
 use eframe::egui;
+use nd75_protocol::commands::{op, read_keymap_op};
 use nd75_protocol::keymap::{
     changed_slots, patch_slot, raw_layer_problems, read_slot_bytes, Layer9,
 };
 use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep};
 use nd75_protocol::perkey::{decode_perkey, LED_SLOTS};
 use nd75_protocol::rgb::RgbState;
-use nd75_protocol::settings_page::{debounce_preset, flags, sleep_preset, Flag};
+use nd75_protocol::settings_page::{damaged, debounce_preset, flags, sleep_preset, Flag};
 use nd75_protocol::shadow::Shadow;
 use nd75_protocol::tft::rgba_to_rgb565;
 use nd75_protocol::{Layer, Nd75Device, Packet};
@@ -412,6 +413,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
     // Why the last try by itself failed, so it is said only once.
     let mut said = String::new();
     let mut slept = SleepWatch::new();
+    // A write was cut off (cable pulled): the next device waits it out.
+    let mut unsettled: Option<Instant> = None;
     loop {
         if slept.woke(Instant::now(), SystemTime::now()) {
             keep.woke();
@@ -471,6 +474,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                 Some((e, radio)) => dev.is_none().then(|| Follow::Emulator(e.clone(), *radio)),
                 None => match watch.look(link::bus()) {
                     Some(link::Do::Lost) => {
+                        unsettled = dev.as_ref().and_then(|d| d.unsettled()).or(unsettled);
                         dev = None;
                         battery_due = None;
                         said.clear();
@@ -552,12 +556,12 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                         Follow::Emulator(..) => None,
                     };
                     before = link::bus();
-                    connecting = follow(to, &mut dev, &mut keep, &emit, &mut said);
+                    connecting = follow(to, &mut dev, &mut keep, &mut unsettled, &emit, &mut said);
                     if let Some(on) = over.filter(|_| connecting) {
                         watch.now_on(on, before);
                     }
                 }
-                cmd => handle(cmd, &mut dev, &mut keep, &emit),
+                cmd => handle(cmd, &mut dev, &mut keep, &mut unsettled, &emit),
             }
             if real {
                 let on = match &dev {
@@ -594,8 +598,14 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                     });
                     emit(Event::Flags {
                         wrote: false,
-                        result: page.map(|p| flags(&p)),
+                        result: page.clone().map(|p| flags(&p)),
                     });
+                    if page.is_ok_and(|p| damaged(&p)) {
+                        emit(Event::Debounce {
+                            wrote: false,
+                            result: Err("The keyboard's settings are damaged: a write was cut off. Press Apply to write them again.".into()),
+                        });
+                    }
                     if d.is_radio() {
                         // The dongle poll below reports the percent instead.
                         battery_due = None;
@@ -677,8 +687,9 @@ impl SleepWatch {
 /// unanswered while the keyboard is still starting up, so try a few times.
 fn read_settings_retry(d: &mut Nd75Device) -> Result<nd75_protocol::Packet, String> {
     let mut last = String::new();
-    // Over 2.4G this is the saved copy: no point asking again.
-    let tries = if d.is_radio() { 1 } else { 4 };
+    // Over 2.4G this is the saved copy: no point asking again. A USB read
+    // already tries twice, with a pause.
+    let tries = if d.is_radio() { 1 } else { 2 };
     for attempt in 0..tries {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(600));
@@ -691,8 +702,17 @@ fn read_settings_retry(d: &mut Nd75Device) -> Result<nd75_protocol::Packet, Stri
     Err(last)
 }
 
-fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn Fn(Event)) {
+fn handle(
+    cmd: Cmd,
+    dev: &mut Option<Nd75Device>,
+    keep: &mut Keeper,
+    unsettled: &mut Option<Instant>,
+    emit: &dyn Fn(Event),
+) {
     {
+        if let Some(t) = dev.as_ref().and_then(|d| d.unsettled()) {
+            *unsettled = Some(t);
+        }
         match cmd {
             // Handled by `follow`.
             Cmd::Follow(_) => {}
@@ -700,7 +720,10 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 *dev = None;
                 keep.forget_sent();
                 match open(fake) {
-                    Ok(d) => connected(d, fake, dev, emit),
+                    Ok(mut d) => {
+                        d.set_unsettled(unsettled.take());
+                        connected(d, fake, dev, emit)
+                    }
                     Err(e) => emit(Event::ConnectFailed(e)),
                 }
             }
@@ -1090,6 +1113,7 @@ fn follow(
     to: Follow,
     dev: &mut Option<Nd75Device>,
     keep: &mut Keeper,
+    unsettled: &mut Option<Instant>,
     emit: &dyn Fn(Event),
     said: &mut String,
 ) -> bool {
@@ -1102,7 +1126,10 @@ fn follow(
     let quiet = matches!(to, Follow::Radio);
     match to {
         Follow::Usb => match open(false) {
-            Ok(d) => connected(d, false, &mut found, &report),
+            Ok(mut d) => {
+                d.set_unsettled(unsettled.take());
+                connected(d, false, &mut found, &report)
+            }
             Err(e) => report(Event::ConnectFailed(e)),
         },
         Follow::Radio => {
@@ -1110,10 +1137,20 @@ fn follow(
                 connected_radio(d, 1, &mut found, &report);
             }
         }
-        Follow::Emulator(e, false) => handle(Cmd::ConnectEmulator(e), &mut found, keep, &report),
-        Follow::Emulator(e, true) => {
-            handle(Cmd::ConnectEmulatorRadio(e), &mut found, keep, &report)
-        }
+        Follow::Emulator(e, false) => handle(
+            Cmd::ConnectEmulator(e),
+            &mut found,
+            keep,
+            unsettled,
+            &report,
+        ),
+        Follow::Emulator(e, true) => handle(
+            Cmd::ConnectEmulatorRadio(e),
+            &mut found,
+            keep,
+            unsettled,
+            &report,
+        ),
     }
     if found.is_some() {
         *dev = found;
@@ -1224,8 +1261,9 @@ pub(crate) fn write(
             "The keyboard changed since your last read. Nothing was written, try again.".into(),
         );
     }
+    // A whole good layer may replace a damaged one; nothing of it is kept.
     let problems = raw_layer_problems(&fresh);
-    if !problems.is_empty() {
+    if !problems.is_empty() && !matches!(change, Change::Restore(_)) {
         return Err(format!(
             "Not writing: the layer read back looks wrong ({}).",
             problems.join("; ")
@@ -1256,9 +1294,8 @@ pub(crate) fn write(
         Change::Restore(before) => *before,
     };
     step("Writing");
-    d.write_keymap_raw(layer, &target).map_err(e)?;
-    step("Reading back to check");
-    let after = d.read_keymap_raw(layer).map_err(e)?;
+    // It reads the layer back itself and writes again until it matches.
+    let after = d.write_keymap_raw(layer, &target).map_err(e)?;
     Ok(Written {
         layer,
         before: Box::new(fresh),
@@ -1313,8 +1350,11 @@ pub(crate) fn apply_profile(
     let mut changes = 0usize;
 
     let steps: Vec<Vec<MacroStep>> = p.macros.iter().map(|m| m.steps.clone()).collect();
-    let macros_before = decode_macros(&d.read_macros().map_err(e).map_err(|m| fail("macros", m))?)
-        .map_err(|x| fail("macros", x.to_string()))?;
+    // A damaged macro area can't be decoded: write over it.
+    let held = d.read_macros().map_err(e).map_err(|m| fail("macros", m))?;
+    let held = decode_macros(&held);
+    let damaged = held.is_err();
+    let macros_before = held.unwrap_or_default();
     let mut cur_base = d
         .read_keymap_raw(Layer::Base)
         .map_err(e)
@@ -1323,10 +1363,16 @@ pub(crate) fn apply_profile(
         .read_keymap_raw(Layer::Fn)
         .map_err(e)
         .map_err(|m| fail("keymap", m))?;
-    if cur_base != p.base || cur_fn != p.fn_layer {
+    let doubt = |d: &Nd75Device| d.doubtful(op::READ_KEYMAP_L0) || d.doubtful(op::READ_KEYMAP_L1);
+    // A damaged layer is not worth keeping, and would push out good copies.
+    let whole = |l: &Layer9| raw_layer_problems(l).is_empty();
+    if (cur_base != p.base || cur_fn != p.fn_layer || doubt(d))
+        && whole(&cur_base)
+        && whole(&cur_fn)
+    {
         backup(&cur_base, &cur_fn).map_err(|x| fail("keymap backup", x.to_string()))?;
     }
-    if macros_before != steps {
+    if damaged || macros_before != steps || d.doubtful(op::READ_MACROS) {
         let packets = encode_macros(&steps).map_err(|x| fail("macros", x.to_string()))?;
         // A key whose macro number is about to mean another macro is cleared
         // first, so that it never plays the wrong one if this stops halfway.
@@ -1344,7 +1390,8 @@ pub(crate) fn apply_profile(
                 })
                 .map(|s| (s, [0; 4]))
                 .collect();
-            if !stale.is_empty() {
+            // A damaged one is replaced whole below.
+            if !stale.is_empty() && whole(cur) {
                 let w = write(d, layer, cur, Change::Slots(stale), &|_| {})
                     .map_err(|m| fail("keymap", m))?;
                 *cur = *w.after;
@@ -1356,12 +1403,12 @@ pub(crate) fn apply_profile(
         changes += 1;
     }
 
-    if cur_base != p.base || cur_fn != p.fn_layer {
+    if cur_base != p.base || cur_fn != p.fn_layer || doubt(d) {
         for (layer, cur, target) in [
             (Layer::Base, &cur_base, &p.base),
             (Layer::Fn, &cur_fn, &p.fn_layer),
         ] {
-            if cur != target {
+            if cur != target || d.doubtful(read_keymap_op(layer)) {
                 let w = write(d, layer, cur, Change::Restore(Box::new(*target)), &|_| {})
                     .map_err(|m| fail("keymap", m))?;
                 let wrong = changed_slots(&w.target, &w.after).len();
@@ -1378,7 +1425,7 @@ pub(crate) fn apply_profile(
         .read_perkey()
         .map_err(e)
         .map_err(|m| fail("lighting", m))?;
-    if perkey_map(&page) != p.perkey {
+    if perkey_map(&page) != p.perkey || d.doubtful(op::READ_PERKEY) {
         let list: Vec<_> = LED_SLOTS
             .iter()
             .map(|s| (*s, p.perkey.get(s).copied()))
@@ -1390,7 +1437,7 @@ pub(crate) fn apply_profile(
             .map_err(e)
             .map_err(|m| fail("lighting", m))?;
         changes += 1;
-    } else if d.read_rgb_state().ok() != Some(p.rgb) {
+    } else if d.read_rgb_state().ok() != Some(p.rgb) || d.doubtful(op::READ_RGB_STATE) {
         d.set_rgb_state(&p.rgb)
             .map_err(e)
             .map_err(|m| fail("lighting", m))?;
@@ -1436,7 +1483,7 @@ pub(crate) fn apply_profile(
 mod tests {
     use super::*;
     use nd75_protocol::fake::FakeNd75;
-    use nd75_protocol::keymap::read_slot_bytes;
+    use nd75_protocol::keymap::{read_slot_bytes, stock_layer};
 
     fn device() -> (
         Nd75Device,
@@ -1665,9 +1712,33 @@ mod tests {
         let mut p = capture_profile(&mut d).unwrap();
         p.name = "Web".into();
         p.base = patch_slot(&p.base, 65, [2, 0, 0x68, 0]);
-        state.lock().unwrap().faults.push_back(Fault::Garble(2));
+        // Every try goes wrong.
+        state.lock().unwrap().faults.extend([Fault::Garble(2); 3]);
         let r = apply_profile(&mut d, &p, &|_, _| Ok(std::path::PathBuf::new()));
-        assert_eq!(r.unwrap_err(), "Web: keymap failed. 1 key read back wrong.");
+        let e = r.unwrap_err();
+        assert!(
+            e.starts_with("Web: keymap failed.") && e.contains("reads back differently"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_damaged_layer_can_only_be_replaced_whole() {
+        let (mut d, state) = device();
+        // Power went after three of the nine packets.
+        state.lock().unwrap().base[3..].fill([0xff; 64]);
+        let read = d.read_keymap_raw(Layer::Base).unwrap();
+        let change = Change::Slot {
+            slot: 1,
+            bytes: [2, 0, 4, 0],
+        };
+        let r = write(&mut d, Layer::Base, &read, change, &|_| {});
+        assert!(matches!(r, Err(e) if e.contains("looks wrong")));
+        assert_eq!(state.lock().unwrap().writes_base, 0);
+        let stock = Box::new(stock_layer());
+        let w = write(&mut d, Layer::Base, &read, Change::Restore(stock), &|_| {}).unwrap();
+        assert_eq!(*w.after, stock_layer());
+        assert_eq!(state.lock().unwrap().base, stock_layer());
     }
 
     #[test]

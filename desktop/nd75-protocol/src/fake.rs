@@ -2,6 +2,12 @@
 //! (`ND75_FAKE=1`). It answers DEVICE_INFO, keymap reads/writes (keeping what
 //! was written), RGB/config writes, and TFT uploads.
 //!
+//! It follows the firmware where that matters to the app: a write erases the
+//! page (0xFF) and takes whatever comes next as its data until it gives up
+//! after 2 s; END is only acknowledged when a transfer is waiting for it;
+//! an unknown command is refused (0xFF) and the read after it loses its
+//! acknowledgement until a quiet moment.
+//!
 //! Default layers: `nd75-layout-base.json` has labels per slot but its
 //! `keycode` fields are not reliable HID usages (some are bitmasks, some are
 //! blank or mixed hex/decimal), so the layers here are built from the *labels*
@@ -13,8 +19,7 @@
 use crate::commands::{op, KEYMAP_PACKET_COUNT, MAX_KEY_SLOTS};
 use crate::keymap::Layer9;
 use crate::packet::{
-    ack_packet, apply_terminator, begin_tx_packet, begin_tx_rgb_packet, command_packet,
-    empty_packet,
+    apply_terminator, begin_tx_packet, begin_tx_rgb_packet, command_packet, empty_packet,
 };
 use crate::settings_page::factory_settings_page;
 use crate::{Error, Layer, Packet, Result, Transport};
@@ -42,6 +47,15 @@ pub enum Fault {
     Data(usize),
     /// Data packet `n` of a write is stored with its first byte changed.
     Garble(usize),
+    /// This command arrives, but the reply to it is lost.
+    Reply(u8),
+    /// The keyboard gives up on the write before data packet `n` (the computer
+    /// was silent for too long).
+    Gap(usize),
+    /// The cable comes out instead of data packet `n`; see [`FakeState::plug`].
+    CableOut(usize),
+    /// Power goes while data packet `n` is programmed: half of it lands.
+    PowerCut(usize),
 }
 
 pub struct FakeState {
@@ -85,8 +99,20 @@ pub struct FakeState {
     pub live_frames: Vec<Vec<(u8, [u8; 3])>>,
     /// USB failures to come, in this order. Each happens once.
     pub faults: VecDeque<Fault>,
+    /// Off the bus: every call fails.
+    pub unplugged: bool,
     last_live: Option<Instant>,
     responses: VecDeque<Packet>,
+    /// The feature buffer: what a read without a pending reply returns.
+    buffer: Packet,
+    /// A reply that will not arrive.
+    lose_reply: bool,
+    /// A transfer is done and only END is accepted.
+    ending: bool,
+    /// Set by a refused command: the next read loses its acknowledgement.
+    stale: bool,
+    /// When the computer last did anything.
+    seen: Instant,
     screen_inputs: VecDeque<Vec<u8>>,
     payload: Option<Payload>,
 }
@@ -106,8 +132,6 @@ struct Payload {
     kind: PayloadKind,
     remaining: usize,
     packets: Vec<Packet>,
-    /// When the keyboard last got something of this write.
-    at: Instant,
 }
 
 /// Slot -> wire bytes of the default base layer.
@@ -256,17 +280,16 @@ impl FakeState {
             allow_live: false,
             live_frames: Vec::new(),
             faults: VecDeque::new(),
+            unplugged: false,
             last_live: None,
             responses: VecDeque::new(),
+            buffer: empty_packet(),
+            lose_reply: false,
+            ending: false,
+            stale: false,
+            seen: Instant::now(),
             screen_inputs: VecDeque::new(),
             payload: None,
-        }
-    }
-
-    fn layer(&self, layer: Layer) -> &Layer9 {
-        match layer {
-            Layer::Base => &self.base,
-            Layer::Fn => &self.fn_layer,
         }
     }
 
@@ -279,30 +302,111 @@ impl FakeState {
         hit
     }
 
+    /// Pull the cable. The keyboard runs on, so a write it is waiting for
+    /// stays waiting until it times out.
+    pub fn unplug(&mut self) {
+        self.unplugged = true;
+        self.responses.clear();
+    }
+
+    pub fn plug(&mut self) {
+        self.unplugged = false;
+    }
+
+    /// Switched off and on: what was in flash stays.
+    pub fn power_cycle(&mut self) {
+        self.abandon_write();
+        self.responses.clear();
+        self.buffer = empty_packet();
+        self.last_live = None;
+    }
+
+    /// Two quiet seconds end whatever was going on.
+    fn expire(&mut self) {
+        if self.seen.elapsed() > DATA_TIMEOUT {
+            self.abandon_write();
+            self.responses.clear();
+        }
+        self.seen = Instant::now();
+    }
+
     /// `Err` when the packet was lost on the way.
     fn handle_feature(&mut self, data: &Packet) -> Result<()> {
-        if self
-            .payload
-            .as_ref()
-            .is_some_and(|p| p.at.elapsed() > DATA_TIMEOUT)
-        {
-            self.abandon_write();
+        if self.unplugged {
+            return Err(gone());
+        }
+        self.expire();
+        self.lose_reply = false;
+        if let Some(n) = self.payload.as_ref().map(|p| p.packets.len()) {
+            if self.fault(Fault::Gap(n)) {
+                self.abandon_write();
+            } else if self.fault(Fault::CableOut(n)) {
+                self.unplug();
+                return Err(gone());
+            } else if self.fault(Fault::PowerCut(n)) {
+                let mut half = [0xFF; 64];
+                half[..32].copy_from_slice(&data[..32]);
+                self.program(&half);
+                self.power_cycle();
+                self.unplug();
+                return Err(gone());
+            }
         }
         let lost = match &self.payload {
             Some(p) => Fault::Data(p.packets.len()),
             None => Fault::Command(data[1]),
         };
         if self.fault(lost) {
-            return Err(Error::Unexpected("USB error".into()));
+            return Err(Error::Io("ioctl (SFEATURE): Connection timed out".into()));
         }
+        let command = self.payload.is_none();
         self.take_feature(data);
+        if command && self.fault(Fault::Reply(data[1])) {
+            self.lose_reply = true;
+        }
         Ok(())
     }
 
+    fn receive(&mut self) -> Result<Packet> {
+        if self.unplugged {
+            return Err(gone());
+        }
+        self.expire();
+        let reply = self.responses.pop_front().unwrap_or(self.buffer);
+        if std::mem::take(&mut self.lose_reply) {
+            return Err(Error::Io("ioctl (GFEATURE): Connection timed out".into()));
+        }
+        Ok(reply)
+    }
+
+    /// The reply to a command: itself with `[3]` set.
+    fn reply(&mut self, data: &Packet, status: u8) {
+        let mut p = empty_packet();
+        p[..2].copy_from_slice(&data[..2]);
+        p[3] = status;
+        self.responses.push_back(p);
+    }
+
+    fn refuse(&mut self, data: &Packet) {
+        self.stale = true;
+        self.reply(data, 0xff);
+    }
+
+    /// The reply to a read command, then its packets. After a refused command
+    /// the first reply is gone.
+    fn answer(&mut self, data: &Packet, packets: impl IntoIterator<Item = Packet>) {
+        if !std::mem::take(&mut self.stale) {
+            self.reply(data, 1);
+        }
+        self.responses.extend(packets);
+        self.ending = true;
+    }
+
     fn take_feature(&mut self, data: &Packet) {
+        self.buffer = *data;
         let nth = self.payload.as_ref().map(|p| p.packets.len());
         let garble = nth.is_some_and(|n| self.fault(Fault::Garble(n)));
-        if let Some(pl) = self.payload.as_mut() {
+        if self.payload.is_some() {
             // A lone command in the middle of a write is stored as page data.
             if [
                 command_packet(op::READ_BATTERY),
@@ -314,16 +418,11 @@ impl FakeState {
                 self.violations
                     .push(format!("command {:#04x} sent during a write", data[1]));
             }
-            pl.at = Instant::now();
-            pl.packets.push(*data);
+            let mut stored = *data;
             if garble {
-                pl.packets[nth.unwrap_or(0)][0] ^= 0xff;
+                stored[0] ^= 0xff;
             }
-            pl.remaining -= 1;
-            if pl.remaining == 0 {
-                let pl = self.payload.take().unwrap();
-                self.finish_payload(pl);
-            }
+            self.program(&stored);
             return;
         }
         if data[..8] == BOOTLOADER_MAGIC {
@@ -335,19 +434,14 @@ impl FakeState {
         }
         let opcode = data[1];
         self.ops.push(opcode);
+        // Whatever was not fetched of the last reply is gone.
+        self.responses.clear();
         if self.fault(Fault::Refuse(opcode)) {
-            self.responses.push_back(empty_packet());
+            self.refuse(data);
             return;
         }
-        if opcode == crate::live::OP_LIVE && self.allow_live {
-            let n = data[8] as usize;
-            if n == 0 || n > crate::live::MAX_PACKETS {
-                self.violations.push(format!("live frame of {n} packets"));
-            }
-            self.last_live = Some(Instant::now());
-            self.responses.push_back(ack_packet());
-            self.expect(PayloadKind::Live, n);
-            return;
+        if FORBIDDEN_OPS.contains(&opcode) && !(opcode == crate::live::OP_LIVE && self.allow_live) {
+            self.violations.push(format!("opcode {opcode:#04x}"));
         }
         let config_write = [
             op::WRITE_KEYMAP_L0,
@@ -367,28 +461,54 @@ impl FakeState {
             self.violations
                 .push(format!("opcode {opcode:#04x} within 6 s of a live frame"));
         }
-        if FORBIDDEN_OPS.contains(&opcode) {
-            self.violations.push(format!("opcode {opcode:#04x}"));
+        if opcode == op::END {
+            if std::mem::take(&mut self.ending) {
+                self.reply(data, 1);
+            } else {
+                self.refuse(data);
+            }
+            return;
         }
+        // Waiting for END, nothing else is taken.
+        if self.ending {
+            self.refuse(data);
+            return;
+        }
+        if opcode == crate::live::OP_LIVE && self.allow_live {
+            let n = data[8] as usize;
+            if n == 0 || n > crate::live::MAX_PACKETS {
+                self.violations.push(format!("live frame of {n} packets"));
+            }
+            self.last_live = Some(Instant::now());
+            self.reply(data, 1);
+            self.expect(PayloadKind::Live, n);
+            return;
+        }
+        const ERASED: Packet = [0xFF; 64];
         match opcode {
             op::DEVICE_INFO => {
-                self.responses.push_back(ack_packet());
                 let mut info = empty_packet();
-                info[3] = 1;
+                info[4..8].copy_from_slice(&[0xb5, 0x36, 0xa7, 0x2b]);
                 info[8] = self.version % 10;
                 info[9] = self.version / 10;
-                self.responses.push_back(info);
-                self.responses.push_back(empty_packet());
+                self.answer(data, [info, empty_packet()]);
             }
-            op::READ_KEYMAP_L0 | op::READ_KEYMAP_L1 => {
-                let layer = if opcode == op::READ_KEYMAP_L0 {
-                    Layer::Base
-                } else {
-                    Layer::Fn
-                };
-                self.responses.push_back(ack_packet());
-                let packets = *self.layer(layer);
-                self.responses.extend(packets);
+            op::READ_KEYMAP_L0 => self.answer(data, self.base),
+            op::READ_KEYMAP_L1 => self.answer(data, self.fn_layer),
+            op::READ_PERKEY => self.answer(data, self.perkey),
+            op::READ_RGB_STATE => {
+                let p = self.last_rgb.unwrap_or_else(|| {
+                    crate::rgb::encode_rgb_state(&crate::rgb::DEFAULT_RGB_STATE)
+                });
+                self.answer(data, [p]);
+            }
+            op::READ_SETTINGS => self.answer(data, [self.settings]),
+            op::READ_MACROS => {
+                let n = (data[8] as usize).min(crate::macros::MAX_PACKETS);
+                let packets: Vec<Packet> = (0..n)
+                    .map(|i| self.macros.get(i).copied().unwrap_or_else(empty_packet))
+                    .collect();
+                self.answer(data, packets);
             }
             op::WRITE_KEYMAP_L0 | op::WRITE_KEYMAP_L1 => {
                 let layer = if opcode == op::WRITE_KEYMAP_L0 {
@@ -396,84 +516,66 @@ impl FakeState {
                 } else {
                     Layer::Fn
                 };
-                self.responses.push_back(ack_packet());
-                // The page is erased when the write begins: until every
-                // packet arrives the layer reads as the ROM defaults.
+                // The page is erased when the write begins.
                 match layer {
-                    Layer::Base => self.base = default_base_layer(),
-                    Layer::Fn => self.fn_layer = default_fn_layer(),
+                    Layer::Base => self.base = [ERASED; KEYMAP_PACKET_COUNT],
+                    Layer::Fn => self.fn_layer = [ERASED; KEYMAP_PACKET_COUNT],
                 }
-                self.expect(PayloadKind::Keymap(layer), KEYMAP_PACKET_COUNT);
-            }
-            op::READ_PERKEY => {
-                self.responses.push_back(ack_packet());
-                let page = self.perkey;
-                self.responses.extend(page);
+                self.accept(data, PayloadKind::Keymap(layer), KEYMAP_PACKET_COUNT);
             }
             op::WRITE_PERKEY => {
-                self.responses.push_back(ack_packet());
-                self.perkey = std::array::from_fn(|_| empty_packet());
-                self.expect(PayloadKind::Perkey, KEYMAP_PACKET_COUNT);
-            }
-            op::READ_RGB_STATE => {
-                self.responses.push_back(ack_packet());
-                let p = self.last_rgb.unwrap_or_else(|| {
-                    crate::rgb::encode_rgb_state(&crate::rgb::DEFAULT_RGB_STATE)
-                });
-                self.responses.push_back(p);
+                self.perkey = [ERASED; KEYMAP_PACKET_COUNT];
+                self.accept(data, PayloadKind::Perkey, KEYMAP_PACKET_COUNT);
             }
             op::WRITE_RGB_STATE => {
-                self.responses.push_back(ack_packet());
-                self.expect(PayloadKind::Rgb, 1);
-            }
-            op::WRITE_CONFIG => {
-                self.responses.push_back(ack_packet());
-                self.expect(PayloadKind::Config, 1);
-            }
-            op::READ_BATTERY => {
-                let mut p = ack_packet();
-                p[4] = self.battery;
-                self.responses.push_back(p);
-            }
-            op::READ_SETTINGS => {
-                self.responses.push_back(ack_packet());
-                self.responses.push_back(self.settings);
+                self.last_rgb = Some(ERASED);
+                self.accept(data, PayloadKind::Rgb, 1);
             }
             op::WRITE_SETTINGS => {
-                self.responses.push_back(ack_packet());
-                self.settings = factory_settings_page();
-                self.expect(PayloadKind::Settings, 1);
+                self.settings = ERASED;
+                self.accept(data, PayloadKind::Settings, 1);
             }
-            op::READ_MACROS => {
-                self.responses.push_back(ack_packet());
-                let n = (data[8] as usize).min(crate::macros::MAX_PACKETS);
-                for i in 0..n {
-                    self.responses
-                        .push_back(self.macros.get(i).copied().unwrap_or_else(empty_packet));
-                }
-            }
+            op::WRITE_CONFIG => self.accept(data, PayloadKind::Config, 1),
             op::WRITE_MACROS => {
-                self.responses.push_back(ack_packet());
                 if data[8] as usize > crate::macros::MAX_PACKETS {
                     self.violations
                         .push(format!("macro write of {} packets", data[8]));
                 }
-                self.macros.clear();
-                self.expect(PayloadKind::Macros, data[8] as usize);
+                self.accept(data, PayloadKind::Macros, data[8] as usize);
             }
-            // BEGIN_TX, BEGIN_TX_RGB, END, TFT_BEGIN and anything else: plain ACK.
+            op::READ_BATTERY => {
+                let mut p = command_packet(opcode);
+                p[3] = 1;
+                p[4] = self.battery;
+                self.responses.push_back(p);
+            }
             op::TFT_BEGIN => {
-                self.responses.push_back(ack_packet());
+                self.reply(data, 1);
                 self.uploads += 1;
+                self.ending = true;
             }
-            _ => self.responses.push_back(ack_packet()),
+            op::BEGIN_TX | op::BEGIN_TX_RGB => self.reply(data, 1),
+            // Accepted by the real keyboard too, or one the app must not send
+            // (noted above).
+            0x20 | 0x38 | 0xAB | 0xE0 | 0xF0..=0xF3 => self.reply(data, 1),
+            _ => self.refuse(data),
         }
     }
 
+    fn accept(&mut self, data: &Packet, kind: PayloadKind, packets: usize) {
+        // A write consumes the stale flag without harm.
+        self.stale = false;
+        self.reply(data, 1);
+        self.expect(kind, packets);
+    }
+
     /// The keyboard's data-phase timeout (about 2 s): the half-sent write is
-    /// dropped and the next packet is a command again.
+    /// dropped and the next packet is a command again. What was not written
+    /// stays erased.
     pub fn abandon_write(&mut self) {
         self.payload = None;
+        self.ending = false;
+        self.stale = false;
     }
 
     /// True while the keyboard is waiting for payload packets.
@@ -487,44 +589,71 @@ impl FakeState {
                 kind,
                 remaining,
                 packets: Vec::new(),
-                at: Instant::now(),
             });
         }
     }
 
-    fn finish_payload(&mut self, pl: Payload) {
+    /// One data packet of the running write lands in its page.
+    fn program(&mut self, data: &Packet) {
+        let Some(mut pl) = self.payload.take() else {
+            return;
+        };
+        let n = pl.packets.len();
+        pl.packets.push(*data);
+        pl.remaining -= 1;
+        let done = pl.remaining == 0;
         match pl.kind {
             PayloadKind::Keymap(layer) => {
-                let mut l: Layer9 = [[0; 64]; 9];
-                l.copy_from_slice(&pl.packets);
                 match layer {
-                    Layer::Base => {
-                        self.base = l;
-                        self.writes_base += 1;
-                    }
-                    Layer::Fn => {
-                        self.fn_layer = l;
-                        self.writes_fn += 1;
-                    }
+                    Layer::Base => self.base[n] = *data,
+                    Layer::Fn => self.fn_layer[n] = *data,
                 }
-                self.writes += 1;
+                if done {
+                    match layer {
+                        Layer::Base => self.writes_base += 1,
+                        Layer::Fn => self.writes_fn += 1,
+                    }
+                    self.writes += 1;
+                }
             }
-            PayloadKind::Live => self
-                .live_frames
-                .push(crate::live::decode_frame(&pl.packets)),
-            PayloadKind::Rgb => self.last_rgb = pl.packets.first().copied(),
-            PayloadKind::Config => self.configs.extend(pl.packets),
-            PayloadKind::Macros => self.macros = pl.packets,
             PayloadKind::Perkey => {
-                self.perkey.copy_from_slice(&pl.packets);
-                self.perkey_writes += 1;
+                self.perkey[n] = *data;
+                self.perkey_writes += usize::from(done);
             }
+            PayloadKind::Rgb => self.last_rgb = Some(*data),
             PayloadKind::Settings => {
-                self.settings = pl.packets[0];
+                self.settings = *data;
                 self.settings_writes += 1;
             }
+            PayloadKind::Config => self.configs.push(*data),
+            // Flash is erased 1 KB (16 packets) at a time, as it is reached.
+            PayloadKind::Macros => {
+                let end = (n / 16 + 1) * 16;
+                if self.macros.len() < end {
+                    self.macros.resize(end, empty_packet());
+                }
+                if n % 16 == 0 {
+                    self.macros[n..end].fill([0xFF; 64]);
+                }
+                self.macros[n] = *data;
+            }
+            PayloadKind::Live => {
+                if done {
+                    self.live_frames
+                        .push(crate::live::decode_frame(&pl.packets));
+                }
+            }
+        }
+        if done {
+            self.ending = true;
+        } else {
+            self.payload = Some(pl);
         }
     }
+}
+
+fn gone() -> Error {
+    Error::Io("ioctl: No such device".into())
 }
 
 struct FakeControl(Arc<Mutex<FakeState>>);
@@ -535,13 +664,7 @@ impl Transport for FakeControl {
         self.0.lock().unwrap().handle_feature(data)
     }
     fn receive_feature(&mut self) -> Result<Packet> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .responses
-            .pop_front()
-            .unwrap_or_else(ack_packet))
+        self.0.lock().unwrap().receive()
     }
     fn send_output(&mut self, _data: &[u8]) -> Result<()> {
         Ok(())
@@ -557,11 +680,14 @@ impl Transport for FakeScreen {
         Ok(())
     }
     fn receive_feature(&mut self) -> Result<Packet> {
-        Ok(ack_packet())
+        Ok(crate::packet::ack_packet())
     }
     /// Stores the chunk and queues the input report that tells the host to send the next one.
     fn send_output(&mut self, data: &[u8]) -> Result<()> {
         let mut s = self.0.lock().unwrap();
+        if s.unplugged {
+            return Err(gone());
+        }
         s.screen_chunks.push(data.to_vec());
         s.screen_inputs.push_back(vec![0; 64]);
         Ok(())
