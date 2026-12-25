@@ -123,6 +123,7 @@ impl ProfilesPanel {
         };
         let (mut yes, mut no) = (false, !connected);
         let title = format!("Apply {}?", p.name);
+        no |= crate::keymap::escaped(ctx);
         theme::dialog(ctx, "apply-profile", &title, 420.0, |ui| {
             ui.label(format!(
                 "Replaces the {what} here, including what isn't written."

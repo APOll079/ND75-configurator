@@ -739,7 +739,7 @@ impl KeymapTab {
         };
         let mut open: Option<std::path::PathBuf> = None;
         let mut browse = false;
-        let mut close = false;
+        let mut close = escaped(ctx);
         let mut save_as: Option<String> = None;
         let title = if d.official {
             "Import official profile"
@@ -1138,6 +1138,11 @@ impl KeymapTab {
         self.picker_ui(ui.ctx(), layout, legends, send);
         self.confirm_ui(ui.ctx(), layout, legends, send);
         self.ask_macro_ui(ui.ctx(), layout, legends);
+        // With no picker or dialog to take it, Escape closes the key's panel.
+        if (self.run.is_some() || self.selected.is_some()) && escaped(ui.ctx()) {
+            self.run = None;
+            self.selected = None;
+        }
     }
 
     fn ask_macro_ui(&mut self, ctx: &egui::Context, layout: &LayoutDef, legends: LegendSet) {
@@ -1897,7 +1902,7 @@ impl KeymapTab {
             _ => Vec::new(),
         };
         let mut confirm = false;
-        let mut cancel = false;
+        let mut cancel = !matches!(self.write, WriteStatus::Busy(_)) && escaped(ctx);
         let mut save = false;
         let title = match &p {
             Pending::Reset { .. } => "Reset the base layer?",

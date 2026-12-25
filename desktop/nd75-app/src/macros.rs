@@ -795,7 +795,7 @@ impl MacrosTab {
         };
         let (n_read, n_here) = (read.len(), self.list.len());
         let mut yes = false;
-        let mut no = false;
+        let mut no = crate::keymap::escaped(ctx);
         theme::dialog(ctx, "replace-macros", "Replace the list?", 420.0, |ui| {
             ui.label(format!(
                 "{n_read} on the keyboard, {n_here} here. Macros that are only here will be lost."
@@ -1278,7 +1278,7 @@ impl MacrosTab {
         let steps: Vec<Vec<MacroStep>> = self.list.iter().map(|m| m.steps.clone()).collect();
         let packets = encode_macros(&steps);
         let mut write = false;
-        let mut cancel = false;
+        let mut cancel = crate::keymap::escaped(ctx);
         theme::dialog(ctx, "confirm-macros", "Write the macros?", 420.0, |ui| {
             ui.label(format!(
                 "Replaces every macro on the keyboard with the {} here. Keys that play them are updated to match.",

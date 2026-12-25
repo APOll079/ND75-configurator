@@ -69,7 +69,7 @@ impl ResetBox {
             return;
         }
         let mut go = false;
-        let mut cancel = false;
+        let mut cancel = crate::keymap::escaped(ui.ctx());
         theme::dialog(ui.ctx(), "confirm-reset", "Reset keyboard?", 420.0, |ui| {
             ui.label("Keymap, lighting, macros and settings go back to defaults.");
             ui.label("Only the keymap is backed up first.");
