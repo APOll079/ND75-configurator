@@ -155,6 +155,21 @@ pub fn auto_backup(base: &Layer9, fn_layer: &Layer9) -> std::io::Result<PathBuf>
     Ok(path)
 }
 
+/// The newest automatic backup that loads.
+pub fn last_backup() -> Option<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder().join("backups"))
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("nd75-backup") && n.ends_with(".json"))
+        })
+        .collect();
+    files.sort();
+    files.into_iter().rev().find(|p| load(p).is_ok())
+}
+
 /// Deletes the oldest `prefix*.json` files in `dir` beyond `keep`.
 fn prune(dir: &Path, prefix: &str, keep: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
