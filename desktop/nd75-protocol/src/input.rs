@@ -57,6 +57,7 @@ pub use watcher::Watcher;
 mod watcher {
     use super::{parse_report, Held};
     use crate::commands::{PRODUCT_ID, VENDOR_ID};
+    use crate::dongle::DONGLE_IDS;
     use hidapi::HidApi;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -135,12 +136,20 @@ mod watcher {
 
     fn run(s: &Shared) -> Option<()> {
         let api = HidApi::new().ok()?;
+        // The cable, or the 2.4G dongle. A dongle goes by other makers' ids,
+        // so it has to have the dongle's vendor interface too.
+        let dongle = |id: (u16, u16)| {
+            DONGLE_IDS.contains(&id)
+                && api
+                    .device_list()
+                    .any(|d| (d.vendor_id(), d.product_id()) == id && d.usage_page() >= 0xff00)
+        };
         let devs: Vec<_> = api
             .device_list()
             .filter(|d| {
-                d.vendor_id() == VENDOR_ID
-                    && d.product_id() == PRODUCT_ID
-                    // Keyboard class only; never the 0xFF13 / 0xFF68 interfaces.
+                let id = (d.vendor_id(), d.product_id());
+                (id == (VENDOR_ID, PRODUCT_ID) || dongle(id))
+                    // Keyboard class only; never the vendor interfaces.
                     && d.usage_page() == 0x01
                     && d.usage() != 0x02
             })

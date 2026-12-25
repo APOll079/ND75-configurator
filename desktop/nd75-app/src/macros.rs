@@ -1,6 +1,7 @@
 //! Macros tab: record key presses, edit them, write them to the keyboard.
 //! Works like the official configurator's Macro tab. The list is kept here
 //! (saved with the app's settings); names aren't stored on the keyboard.
+use crate::keymap::MacroChoice;
 use crate::theme::{self, medium, MUTED, TEXT_2};
 use crate::worker::Cmd;
 use eframe::egui::{self, Key, Modifiers, RichText, Ui};
@@ -11,9 +12,12 @@ use nd75_protocol::macros::{
     encode_macros, encoded_len, packets_needed, MacroStep, RunMode, StepKind, MAX_MACROS,
     MAX_PACKETS, MAX_STEPS, MOUSE_BUTTONS,
 };
-use nd75_protocol::KeyBinding;
+use nd75_protocol::{KeyBinding, Layer};
 use std::time::Instant;
 
+#[cfg(test)]
+mod played;
+pub mod rekey;
 mod reset;
 
 pub const STORAGE_KEY: &str = "macros";
@@ -28,6 +32,11 @@ pub struct Macro {
     pub mode: RunMode,
     /// For RunMode::PlayTimes, 1..=255.
     pub count: u8,
+    /// The number it has on the keyboard, as last written or read.
+    pub slot: Option<u8>,
+    /// Keys (Fn layer?, slot) cleared for a write that didn't finish; they
+    /// get this macro with the next one.
+    pub waiting: Vec<(bool, u8)>,
 }
 
 /// How long the recorder waits between recorded steps.
@@ -123,13 +132,9 @@ fn keys_of(keys: &MacroKeys, n: usize) -> Vec<&str> {
         .collect()
 }
 
-/// Keys whose macro changes when macro `n` of `len` is deleted: those that
-/// play it or a later one.
-fn delete_affects(keys: &MacroKeys, n: usize, len: usize) -> Vec<&str> {
-    keys.iter()
-        .filter(|(m, _)| (n..len).contains(m))
-        .map(|(_, k)| k.as_str())
-        .collect()
+/// The keys that play this macro, by the number it has on the keyboard.
+fn keys_on<'a>(keys: &'a MacroKeys, m: &Macro) -> Vec<&'a str> {
+    m.slot.map_or_else(Vec::new, |n| keys_of(keys, n.into()))
 }
 
 /// The first `max` names, then how many more.
@@ -182,6 +187,10 @@ fn import_json(text: &str) -> Result<Vec<Macro>, String> {
     }
     let asked = v["macros"].as_array().map_or(0, Vec::len);
     let mut list = from_json(&v["macros"].to_string());
+    for m in &mut list {
+        m.slot = None;
+        m.waiting.clear();
+    }
     if list.is_empty() || list.len() != asked {
         return Err("The file has no usable macros.".into());
     }
@@ -216,8 +225,6 @@ pub struct MacrosTab {
     pub status: Option<Result<(), String>>,
     /// The list as last written, to tell whether the keyboard is behind.
     written: Option<Vec<Vec<MacroStep>>>,
-    /// What the write in flight sent.
-    sent: Option<Vec<Vec<MacroStep>>>,
     pub reading: bool,
     read_note: Option<Result<(), String>>,
     /// Read from the keyboard, waiting for the OK to replace the list.
@@ -238,12 +245,37 @@ pub struct MacrosTab {
     /// The list as it was when the last change was finished.
     settled: (Vec<Macro>, usize),
     reset: reset::ResetBox,
+    /// The list has been written to or read from a keyboard.
+    synced: bool,
+    /// What the keyboard holds now, as far as this run has seen.
+    on_keyboard: Option<Vec<Vec<MacroStep>>>,
+    /// A write failed after the keys were cleared: what their numbers refer
+    /// to.
+    failed: Option<Vec<Vec<MacroStep>>>,
+    /// What the write in flight was asked to do.
+    job: Option<(Vec<Macro>, Option<rekey::Bind>)>,
+    /// Keys the last write moved along.
+    moved: usize,
+    /// Run mode and count of each macro as its keys were last written.
+    modes: Option<Vec<(RunMode, u8)>>,
+}
+
+/// Forgets which number and keys a macro has on the keyboard.
+fn unplaced(m: &mut Macro) {
+    m.slot = None;
+    m.waiting.clear();
 }
 
 impl MacrosTab {
     pub fn new(saved: Option<String>) -> Self {
-        let list = saved.as_deref().map(from_json).unwrap_or_default();
+        let (list, synced) = saved.as_deref().map(from_saved).unwrap_or_default();
         Self {
+            synced,
+            on_keyboard: None,
+            failed: None,
+            job: None,
+            moved: 0,
+            modes: None,
             undo: Vec::new(),
             settled: (list.clone(), 0),
             list,
@@ -258,7 +290,6 @@ impl MacrosTab {
             keys: None,
             status: None,
             written: None,
-            sent: None,
             reading: false,
             read_note: None,
             pending: None,
@@ -287,15 +318,28 @@ impl MacrosTab {
         self.read_note = None;
         self.pending = None;
         self.sending = false;
-        self.sent = None;
         self.reading = false;
+        self.on_keyboard = None;
         if another {
             self.written = None;
+            self.failed = None;
+            self.synced = false;
+            self.each_macro(unplaced);
         }
     }
 
-    pub fn to_json(&self) -> String {
-        list_to_json(&self.list).to_string()
+    /// `emulated`: the emulated keyboard is in use. Where the macros are on
+    /// that one says nothing about the keyboard the next start finds.
+    pub fn to_json(&self, emulated: bool) -> String {
+        let mut list = self.list.clone();
+        if emulated {
+            list.iter_mut().for_each(unplaced);
+        }
+        serde_json::json!({
+            "synced": self.synced && !emulated,
+            "macros": list_to_json(&list),
+        })
+        .to_string()
     }
 
     /// A profile was applied: the keyboard now holds these macros. After an
@@ -305,15 +349,19 @@ impl MacrosTab {
         self.settle();
         let steps = steps_of(&list);
         let known = self.written.as_deref().or(before);
+        self.on_keyboard = Some(steps.clone());
+        self.failed = None;
+        self.synced = true;
         let keep = before.is_some()
             && (self.recording.is_some()
                 || steps_of(&self.list) != steps && known != Some(&steps_of(&self.list)[..]));
         self.written = Some(steps);
+        self.modes = Some(list.iter().map(|m| (m.mode, m.count)).collect());
         self.pending = None;
         self.status = None;
         if !keep {
             self.recording = None;
-            self.list = list;
+            self.list = numbered(list);
             self.selected = self.selected.min(self.list.len().saturating_sub(1));
             self.settle();
         }
@@ -328,6 +376,51 @@ impl MacrosTab {
         self.written
             .as_ref()
             .is_some_and(|w| *w != steps_of(&self.list))
+            || self.waiting() > 0
+            || self.mode_changed()
+    }
+
+    /// A macro that keys play has another run mode than they were written
+    /// with.
+    fn mode_changed(&self) -> bool {
+        let (Some(modes), Some(keys)) = (&self.modes, &self.keys) else {
+            return false;
+        };
+        self.list.iter().any(|m| {
+            !keys_on(keys, m).is_empty()
+                && m.slot
+                    .and_then(|n| modes.get(usize::from(n)))
+                    .is_some_and(|w| {
+                        w.0 != m.mode || (m.mode == RunMode::PlayTimes && w.1 != m.count)
+                    })
+        })
+    }
+
+    /// Keys cleared by a write that didn't finish.
+    pub fn waiting(&self) -> usize {
+        self.list.iter().map(|m| m.waiting.len()).sum()
+    }
+
+    /// The keyboard holds macro `n` of the list at that number.
+    pub fn is_on_keyboard(&self, n: usize) -> bool {
+        self.on_keyboard
+            .as_ref()
+            .and_then(|k| k.get(n))
+            .zip(self.list.get(n))
+            .is_some_and(|(k, m)| *k == m.steps)
+    }
+
+    /// What the keyboard holds, read without touching the list.
+    pub fn on_seen(&mut self, steps: Vec<Vec<MacroStep>>) {
+        if self.failed.is_none() {
+            // The same macros here and there have these numbers.
+            for (i, m) in self.list.iter_mut().enumerate() {
+                if steps.get(i) == Some(&m.steps) {
+                    m.slot = Some(i as u8);
+                }
+            }
+        }
+        self.on_keyboard = Some(steps);
     }
 
     /// These macros would replace some that may not be on the keyboard.
@@ -365,11 +458,17 @@ impl MacrosTab {
         }
     }
 
-    /// (name, mode, count) for the Keymap picker.
-    pub fn summary(&self) -> Vec<(String, RunMode, u8)> {
+    /// The macros for the Keymap picker.
+    pub fn summary(&self) -> Vec<MacroChoice> {
         self.list
             .iter()
-            .map(|m| (m.name.clone(), m.mode, m.count))
+            .enumerate()
+            .map(|(i, m)| MacroChoice {
+                name: m.name.clone(),
+                mode: m.mode,
+                count: m.count,
+                written: self.is_on_keyboard(i),
+            })
             .collect()
     }
 
@@ -383,14 +482,91 @@ impl MacrosTab {
         encode_macros(&steps).is_ok_and(|p| nd75_protocol::dongle::macros_fit(&p))
     }
 
-    pub fn on_done(&mut self, result: Result<(), String>) {
+    /// Writes the list, taking the keys that play macros along. `bind` also
+    /// gives one key a macro. False when it can't be started.
+    pub fn write(&mut self, bind: Option<rekey::Bind>, send: &dyn Fn(Cmd)) -> bool {
+        if self.sending || self.recording.is_some() {
+            return false;
+        }
+        if let Err(e) = encode_macros(&steps_of(&self.list)) {
+            self.status = Some(Err(format!("{e}.")));
+            return false;
+        }
+        self.confirm = false;
+        self.sending = true;
+        self.status = None;
+        let job = rekey::Job {
+            list: self.list.clone(),
+            synced: self.synced,
+            old: self.failed.clone(),
+            bind,
+        };
+        self.job = Some((job.list.clone(), bind));
+        send(Cmd::WriteMacros(Box::new(job)));
+        true
+    }
+
+    /// The write ended. Returns the key it was asked to give a macro, with
+    /// the macro's name.
+    pub fn on_written(&mut self, out: rekey::Outcome) -> Option<(rekey::Bind, String)> {
         self.sending = false;
-        if result.is_ok() {
-            if let Some(sent) = self.sent.take() {
-                self.written = Some(sent);
+        let (sent, bind) = self.job.take()?;
+        let steps = steps_of(&sent);
+        self.moved = out.keys;
+        if out.started {
+            // The key numbers now mean the list as it was sent.
+            self.relabel(&sent);
+        }
+        match &out.error {
+            None => {
+                self.written = Some(steps.clone());
+                self.on_keyboard = Some(steps);
+                self.modes = Some(sent.iter().map(|m| (m.mode, m.count)).collect());
+                self.failed = None;
+                self.synced = true;
+                self.each_macro(|m| m.waiting.clear());
+            }
+            Some(_) => {
+                if out.started {
+                    self.failed = Some(steps);
+                    self.on_keyboard = None;
+                    self.synced = true;
+                }
+                for (layer, slot, n) in &out.waiting {
+                    let key = (*layer == Layer::Fn, *slot as u8);
+                    if let Some(want) = sent.get(*n) {
+                        self.each_macro(|m| {
+                            if same(m, want) && !m.waiting.contains(&key) {
+                                m.waiting.push(key);
+                            }
+                        });
+                    }
+                }
             }
         }
-        self.status = Some(result);
+        self.status = Some(match out.error {
+            None => Ok(()),
+            Some(e) => Err(e),
+        });
+        let bind = bind?;
+        Some((bind, sent.get(bind.2)?.name.clone()))
+    }
+
+    /// The list and its undo history: an undo after a write must not bring
+    /// numbers back that the keyboard no longer has.
+    fn each_macro(&mut self, mut f: impl FnMut(&mut Macro)) {
+        let lists = std::iter::once(&mut self.list)
+            .chain(std::iter::once(&mut self.settled.0))
+            .chain(self.undo.iter_mut().map(|u| &mut u.0));
+        for list in lists {
+            list.iter_mut().for_each(&mut f);
+        }
+    }
+
+    fn relabel(&mut self, sent: &[Macro]) {
+        self.each_macro(|m| {
+            m.slot = sent.iter().position(|s| same(m, s)).map(|i| i as u8);
+        });
     }
 
     pub fn on_read(&mut self, result: Result<Vec<Vec<MacroStep>>, String>) {
@@ -398,6 +574,7 @@ impl MacrosTab {
         match result {
             Err(e) => self.read_note = Some(Err(e)),
             Ok(steps) => {
+                self.on_keyboard = Some(steps.clone());
                 let same = steps.len() == self.list.len()
                     && steps.iter().zip(&self.list).all(|(s, m)| *s == m.steps);
                 if self.list.is_empty() || same {
@@ -413,7 +590,10 @@ impl MacrosTab {
     /// macros is the same (the keyboard stores none of them).
     fn load(&mut self, steps: Vec<Vec<MacroStep>>) {
         self.settle();
-        let list = merge_read(&self.list, steps);
+        let list = numbered(merge_read(&self.list, steps));
+        self.synced = true;
+        self.failed = None;
+        self.modes = Some(list.iter().map(|m| (m.mode, m.count)).collect());
         self.written = Some(list.iter().map(|m| m.steps.clone()).collect());
         self.read_note = Some(Ok(()));
         self.list = list;
@@ -436,7 +616,11 @@ impl MacrosTab {
         } else if behind {
             Some("Not written".to_owned())
         } else if matches!(self.status, Some(Ok(()))) {
-            Some("Saved to the keyboard.".to_owned())
+            Some(match self.moved {
+                0 => "Saved to the keyboard.".to_owned(),
+                1 => "Saved to the keyboard, 1 key updated.".to_owned(),
+                n => format!("Saved to the keyboard, {n} keys updated."),
+            })
         } else if matches!(self.read_note, Some(Ok(()))) {
             Some(match self.list.len() {
                 0 => "No macros on the keyboard.".to_owned(),
@@ -486,6 +670,15 @@ impl MacrosTab {
         }
         if let Some(Err(e)) = &self.read_note {
             theme::note(ui, false, &format!("Couldn't read: {e}"));
+        }
+        let waiting = self.waiting();
+        if waiting > 0 && !self.sending {
+            let s = if waiting == 1 { "" } else { "s" };
+            theme::note(
+                ui,
+                false,
+                &format!("{waiting} key{s} cleared until the macros are written. Write again."),
+            );
         }
         ui.add_space(8.0);
 
@@ -631,7 +824,7 @@ impl MacrosTab {
         };
         let (n_read, n_here) = (read.len(), self.list.len());
         let mut yes = false;
-        let mut no = false;
+        let mut no = crate::keymap::escaped(ctx);
         theme::dialog(ctx, "replace-macros", "Replace the list?", 420.0, |ui| {
             ui.label(format!(
                 "{n_read} on the keyboard, {n_here} here. Macros that are only here will be lost."
@@ -667,9 +860,11 @@ impl MacrosTab {
                 .map(|(i, m)| format!("{}  {}", i + 1, m.name))
                 .collect();
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            let tails: Vec<String> = (0..self.list.len())
+            let tails: Vec<String> = self
+                .list
+                .iter()
                 .map(
-                    |i| match keys_of(self.keys.as_deref().unwrap_or_default(), i)[..] {
+                    |m| match keys_on(self.keys.as_deref().unwrap_or_default(), m)[..] {
                         [] => String::new(),
                         [one] => one.to_owned(),
                         ref many => format!("{} keys", many.len()),
@@ -694,6 +889,8 @@ impl MacrosTab {
                     steps: Vec::new(),
                     mode: RunMode::PlayOnce,
                     count: 1,
+                    slot: None,
+                    waiting: Vec::new(),
                 });
                 self.selected = self.list.len() - 1;
                 self.step_sel = None;
@@ -712,16 +909,11 @@ impl MacrosTab {
                 self.export_selected();
             }
         });
-        if !self.list.is_empty() {
-            let keys = self.keys.as_deref().unwrap_or_default();
-            let hit = delete_affects(keys, self.selected, self.list.len());
-            if hit.is_empty() {
-                theme::small(
-                    ui,
-                    "Keys use the number. Deleting a macro shifts the ones after it.",
-                );
-            } else {
-                theme::small(ui, &format!("Delete affects {}", short_list(&hit, 3)));
+        if let Some(m) = self.list.get(self.selected) {
+            let hit = keys_on(self.keys.as_deref().unwrap_or_default(), m);
+            if !hit.is_empty() {
+                let keys = short_list(&hit, 3);
+                theme::small(ui, &format!("Deleting it clears {keys}."));
             }
         }
         if let Some((ok, t)) = &self.io_note {
@@ -788,12 +980,15 @@ impl MacrosTab {
             if let Some(t) = disturb_warning(m.mode, self.keys.as_deref(), count) {
                 theme::note(ui, false, t);
             }
-            theme::small(ui, "After a change, update the key in Keymap.");
         });
         theme::row(ui, "Keys", |ui| {
             let text = match &self.keys {
                 None => "Keymap not read".to_owned(),
-                Some(keys) => match keys_of(keys, self.selected) {
+                Some(keys) => match self
+                    .list
+                    .get(self.selected)
+                    .map_or_else(Vec::new, |m| keys_on(keys, m))
+                {
                     names if names.is_empty() => "None".to_owned(),
                     names => names.join(", "),
                 },
@@ -1112,10 +1307,10 @@ impl MacrosTab {
         let steps: Vec<Vec<MacroStep>> = self.list.iter().map(|m| m.steps.clone()).collect();
         let packets = encode_macros(&steps);
         let mut write = false;
-        let mut cancel = false;
+        let mut cancel = crate::keymap::escaped(ctx);
         theme::dialog(ctx, "confirm-macros", "Write the macros?", 420.0, |ui| {
             ui.label(format!(
-                "Replaces every macro on the keyboard with the {} here.",
+                "Replaces every macro on the keyboard with the {} here. Keys that play them are updated to match.",
                 self.list.len()
             ));
             match &packets {
@@ -1144,13 +1339,7 @@ impl MacrosTab {
             self.confirm = false;
         }
         if write {
-            if let Ok(p) = packets {
-                self.confirm = false;
-                self.sending = true;
-                self.sent = Some(self.list.iter().map(|m| m.steps.clone()).collect());
-                self.status = None;
-                send(Cmd::WriteMacros(p));
-            }
+            self.write(None, send);
         }
     }
 
@@ -1254,9 +1443,41 @@ fn merge_read(local: &[Macro], read: Vec<Vec<MacroStep>>) -> Vec<Macro> {
                 steps,
                 mode: RunMode::PlayOnce,
                 count: 1,
+                slot: None,
+                waiting: Vec::new(),
             },
         })
         .collect()
+}
+
+/// Each macro has the number of its place: the keyboard holds this list.
+fn numbered(mut list: Vec<Macro>) -> Vec<Macro> {
+    for (i, m) in list.iter_mut().enumerate() {
+        m.slot = Some(i as u8);
+        m.waiting.clear();
+    }
+    list
+}
+
+/// The same macro, whatever its number.
+fn same(a: &Macro, b: &Macro) -> bool {
+    a.name == b.name && a.steps == b.steps
+}
+
+/// The list kept with the app's settings, and whether it has been on a
+/// keyboard. Versions before kept only the list, written in that order.
+fn from_saved(s: &str) -> (Vec<Macro>, bool) {
+    match serde_json::from_str::<serde_json::Value>(s) {
+        Ok(v) if v.is_object() => (
+            from_json(&v["macros"].to_string()),
+            v["synced"].as_bool().unwrap_or(false),
+        ),
+        _ => {
+            let list = numbered(from_json(s));
+            let synced = !list.is_empty();
+            (list, synced)
+        }
+    }
 }
 
 pub(crate) fn list_to_json(list: &[Macro]) -> serde_json::Value {
@@ -1264,6 +1485,8 @@ pub(crate) fn list_to_json(list: &[Macro]) -> serde_json::Value {
         list.iter()
             .map(|m| {
                 serde_json::json!({
+                    "slot": m.slot,
+                    "waiting": m.waiting.iter().map(|(f, s)| serde_json::json!([f, s])).collect::<Vec<_>>(),
                     "name": m.name,
                     "mode": m.mode as u8,
                     "count": m.count,
@@ -1308,6 +1531,13 @@ pub(crate) fn from_json(s: &str) -> Vec<Macro> {
                 steps,
                 mode: RunMode::from_byte(v["mode"].as_u64()? as u8)?,
                 count: (v["count"].as_u64().unwrap_or(1) as u8).max(1),
+                slot: v["slot"].as_u64().and_then(|n| u8::try_from(n).ok()),
+                waiting: v["waiting"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|w| Some((w[0].as_bool()?, u8::try_from(w[1].as_u64()?).ok()?)))
+                    .collect(),
             })
         })
         .take(MAX_MACROS)
@@ -1425,13 +1655,13 @@ mod tests {
     }
 
     #[test]
-    fn keys_of_a_macro_and_keys_a_delete_affects() {
+    fn keys_of_a_macro_follow_its_number_on_the_keyboard() {
         let keys = bound();
         assert_eq!(keys_of(&keys, 0), ["A", "Fn+F3"]);
-        assert!(keys_of(&keys, 1).is_empty());
-        // Macro 8 doesn't exist, so deleting changes nothing for C.
-        assert_eq!(delete_affects(&keys, 1, 3), ["B"]);
-        assert_eq!(delete_affects(&keys, 0, 3), ["A", "B", "Fn+F3"]);
+        let mut m = macro_of(1);
+        assert!(keys_on(&keys, &m).is_empty());
+        m.slot = Some(2);
+        assert_eq!(keys_on(&keys, &m), ["B"]);
         assert_eq!(short_list(&["A", "B", "C"], 2), "A, B +1");
         assert_eq!(short_list(&["A", "B"], 2), "A, B");
     }
@@ -1477,8 +1707,10 @@ mod tests {
             ],
             mode: RunMode::PlayTimes,
             count: 4,
+            slot: Some(0),
+            waiting: vec![(true, 3)],
         });
-        let back = MacrosTab::new(Some(t.to_json()));
+        let back = MacrosTab::new(Some(t.to_json(false)));
         assert_eq!(back.list, t.list);
     }
 
@@ -1511,6 +1743,8 @@ mod tests {
                     steps: steps.clone(),
                     mode: RunMode::PlayTimes,
                     count: 1,
+                    slot: None,
+                    waiting: Vec::new(),
                 })
                 .collect();
             flagged |= t.too_big_for_radio();
@@ -1539,6 +1773,8 @@ mod tests {
             steps: vec![step(4, true)],
             mode: RunMode::PlayTimes,
             count: 3,
+            slot: None,
+            waiting: Vec::new(),
         });
         t.reading = true;
         t.on_read(Ok(vec![vec![step(5, true), step(5, false)]]));
@@ -1578,6 +1814,8 @@ mod tests {
             steps: (0..n).map(|i| step(4, (n - i).is_multiple_of(2))).collect(),
             mode: RunMode::PlayOnce,
             count: 1,
+            slot: None,
+            waiting: Vec::new(),
         }
     }
 
@@ -1702,6 +1940,67 @@ mod tests {
     }
 
     #[test]
+    fn a_macro_write_moves_the_numbers_and_remembers_cleared_keys() {
+        let mut t = MacrosTab::new(None);
+        t.list = vec![macro_of(2), macro_of(4)];
+        t.settle();
+        let sent = std::cell::RefCell::new(None);
+        let send = |c| {
+            if let Cmd::WriteMacros(job) = c {
+                *sent.borrow_mut() = Some(job);
+            }
+        };
+        assert!(t.write(None, &send));
+        t.on_written(rekey::Outcome {
+            started: true,
+            ..Default::default()
+        });
+        assert_eq!((t.list[0].slot, t.list[1].slot), (Some(0), Some(1)));
+        assert!(t.is_on_keyboard(1) && !t.unwritten());
+        t.list.remove(0);
+        t.settle();
+        assert!(t.write(None, &send));
+        t.on_written(rekey::Outcome {
+            error: Some("unplugged".into()),
+            started: false,
+            waiting: vec![(Layer::Base, 65, 0)],
+            keys: 0,
+        });
+        assert_eq!(t.list[0].waiting, [(false, 65)]);
+        assert!(t.unwritten());
+        // Kept across a restart of the app.
+        let mut back = MacrosTab::new(Some(t.to_json(false)));
+        assert_eq!(back.list, t.list);
+        // But not from the emulated keyboard to the real one.
+        let mut other = MacrosTab::new(Some(t.to_json(true)));
+        assert!(!other.synced && other.waiting() == 0);
+        other = MacrosTab::new(Some(t.to_json(false)));
+        other.new_keyboard(false);
+        assert_eq!(other.waiting(), 1);
+        other.new_keyboard(true);
+        assert!(!other.synced && other.waiting() == 0);
+        assert!(back.write(None, &send));
+        assert!(sent.borrow().as_ref().is_some_and(|j| j.synced));
+        back.on_written(rekey::Outcome {
+            started: true,
+            ..Default::default()
+        });
+        assert_eq!((back.list[0].slot, back.waiting()), (Some(0), 0));
+        // What an undo brings back has no number on the keyboard.
+        t.undo_step();
+        assert_eq!(t.list.len(), 2);
+    }
+
+    #[test]
+    fn a_list_saved_by_an_older_version_keeps_its_order_as_numbers() {
+        let old = list_to_json(&[macro_of(2), macro_of(4)]).to_string();
+        let t = MacrosTab::new(Some(old));
+        assert_eq!((t.list[0].slot, t.list[1].slot), (Some(0), Some(1)));
+        assert!(t.synced);
+        assert!(!MacrosTab::new(Some("garbage".into())).synced);
+    }
+
+    #[test]
     fn an_automatic_profile_leaves_unwritten_macros_alone() {
         let new = vec![macro_of(6)];
         let on_board = [macro_of(2).steps];
@@ -1709,7 +2008,7 @@ mod tests {
         let mut t = MacrosTab::new(None);
         t.list = vec![macro_of(2)];
         t.on_profile(new.clone(), Some(&on_board));
-        assert_eq!(t.list, new);
+        assert_eq!(t.list, numbered(new.clone()));
         assert!(!t.unwritten());
         // Not what the keyboard had: kept.
         let mut t = MacrosTab::new(None);
@@ -1719,7 +2018,7 @@ mod tests {
         assert!(t.unwritten() && t.replaced_by(&new[..0]));
         // By hand it replaces, and Undo has the old ones.
         t.on_profile(new.clone(), None);
-        assert_eq!(t.list, new);
+        assert_eq!(t.list, numbered(new.clone()));
         t.undo_step();
         assert_eq!(t.list, [macro_of(4)]);
     }

@@ -5,11 +5,14 @@
 //! [`Cmd::Write`] and [`Cmd::ApplyProfile`].
 
 use crate::config_file;
+use crate::macros::rekey;
 use crate::profiles::Profile;
 use crate::screen::{self, Job};
 use crate::{autoswitch, link};
 use eframe::egui;
-use nd75_protocol::keymap::{changed_slots, patch_slot, raw_layer_problems, Layer9};
+use nd75_protocol::keymap::{
+    changed_slots, patch_slot, raw_layer_problems, read_slot_bytes, Layer9,
+};
 use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep};
 use nd75_protocol::perkey::{decode_perkey, LED_SLOTS};
 use nd75_protocol::rgb::RgbState;
@@ -89,10 +92,13 @@ pub enum Cmd {
         what: &'static str,
         payload: Packet,
     },
-    /// Replace every macro on the keyboard (macros::encode_macros output).
-    WriteMacros(Vec<Packet>),
+    /// Replace every macro on the keyboard and bring the keys that play them
+    /// along.
+    WriteMacros(Box<rekey::Job>),
     /// Read the macros back (read-only, 0x14).
     ReadMacros,
+    /// The same, only to know what the keyboard holds.
+    PeekMacros,
     /// Set the key debounce preset (1..=5): read, change that byte, write, read back.
     SetDebounce(u8),
     /// Set the sleep preset (0 = off, 1..=3): same steps, byte `[6]`.
@@ -281,6 +287,8 @@ pub enum Event {
     },
     /// The macros as stored on the keyboard.
     MacrosRead(Result<Vec<Vec<MacroStep>>, String>),
+    MacrosSeen(Vec<Vec<MacroStep>>),
+    MacrosWritten(rekey::Outcome),
     /// The keyboard's setup, from `Cmd::CaptureProfile` (the name is empty).
     Captured(Result<Box<Profile>, String>),
     /// The result of `Cmd::ApplyProfile`, and the profile.
@@ -890,6 +898,15 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                 };
                 emit(Event::MacrosRead(result));
             }
+            Cmd::PeekMacros => {
+                let held = dev
+                    .as_mut()
+                    .and_then(|d| d.read_macros().ok())
+                    .and_then(|p| decode_macros(&p).ok());
+                if let Some(steps) = held {
+                    emit(Event::MacrosSeen(steps));
+                }
+            }
             Cmd::CaptureProfile => {
                 let r = match dev.as_mut() {
                     Some(d) => capture_profile(d).map(Box::new),
@@ -916,15 +933,15 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
             }
             // Ends the loop before it gets here.
             Cmd::Quit => {}
-            Cmd::WriteMacros(packets) => {
-                let result = match dev.as_mut() {
-                    Some(d) => d.write_macros(&packets).map_err(|e| e.to_string()),
-                    None => Err("Not connected".into()),
+            Cmd::WriteMacros(job) => {
+                let out = match dev.as_mut() {
+                    Some(d) => rekey::write(d, &job, &config_file::auto_backup),
+                    None => rekey::Outcome {
+                        error: Some("Not connected".into()),
+                        ..Default::default()
+                    },
                 };
-                emit(Event::Done {
-                    what: "macros",
-                    result,
-                });
+                emit(Event::MacrosWritten(out));
             }
         }
     }
@@ -1189,7 +1206,7 @@ fn open_radio() -> Result<Nd75Device, String> {
 }
 
 /// Re-read, check nothing moved since the UI's read, patch, write, read back.
-fn write(
+pub(crate) fn write(
     d: &mut Nd75Device,
     layer: Layer,
     expect: &Layer9,
@@ -1295,24 +1312,48 @@ pub(crate) fn apply_profile(
     let steps: Vec<Vec<MacroStep>> = p.macros.iter().map(|m| m.steps.clone()).collect();
     let macros_before = decode_macros(&d.read_macros().map_err(e).map_err(|m| fail("macros", m))?)
         .map_err(|x| fail("macros", x.to_string()))?;
+    let mut cur_base = d
+        .read_keymap_raw(Layer::Base)
+        .map_err(e)
+        .map_err(|m| fail("keymap", m))?;
+    let mut cur_fn = d
+        .read_keymap_raw(Layer::Fn)
+        .map_err(e)
+        .map_err(|m| fail("keymap", m))?;
+    if cur_base != p.base || cur_fn != p.fn_layer {
+        backup(&cur_base, &cur_fn).map_err(|x| fail("keymap backup", x.to_string()))?;
+    }
     if macros_before != steps {
         let packets = encode_macros(&steps).map_err(|x| fail("macros", x.to_string()))?;
+        // A key whose macro number is about to mean another macro is cleared
+        // first, so that it never plays the wrong one if this stops halfway.
+        for (layer, cur, target) in [
+            (Layer::Base, &mut cur_base, &p.base),
+            (Layer::Fn, &mut cur_fn, &p.fn_layer),
+        ] {
+            let stale: Vec<_> = (0..143)
+                .filter(|s| {
+                    let k = read_slot_bytes(cur, *s);
+                    let n = usize::from(k[1]);
+                    k[0] == 6
+                        && k != read_slot_bytes(target, *s)
+                        && macros_before.get(n) != steps.get(n)
+                })
+                .map(|s| (s, [0; 4]))
+                .collect();
+            if !stale.is_empty() {
+                let w = write(d, layer, cur, Change::Slots(stale), &|_| {})
+                    .map_err(|m| fail("keymap", m))?;
+                *cur = *w.after;
+            }
+        }
         d.write_macros(&packets)
             .map_err(e)
             .map_err(|m| fail("macros", m))?;
         changes += 1;
     }
 
-    let cur_base = d
-        .read_keymap_raw(Layer::Base)
-        .map_err(e)
-        .map_err(|m| fail("keymap", m))?;
-    let cur_fn = d
-        .read_keymap_raw(Layer::Fn)
-        .map_err(e)
-        .map_err(|m| fail("keymap", m))?;
     if cur_base != p.base || cur_fn != p.fn_layer {
-        backup(&cur_base, &cur_fn).map_err(|x| fail("keymap backup", x.to_string()))?;
         for (layer, cur, target) in [
             (Layer::Base, &cur_base, &p.base),
             (Layer::Fn, &cur_fn, &p.fn_layer),
@@ -1536,6 +1577,8 @@ mod tests {
             ],
             mode: nd75_protocol::macros::RunMode::PlayOnce,
             count: 1,
+            slot: None,
+            waiting: Vec::new(),
         }];
         b.debounce = 4;
         b.sleep = 3;
@@ -1641,6 +1684,46 @@ mod tests {
         // Settings after the keymap were not touched.
         assert_ne!(debounce_preset(&d.read_settings_page().unwrap()), 5);
         assert!(state.lock().unwrap().violations.is_empty());
+    }
+
+    #[test]
+    fn a_profile_that_stops_halfway_leaves_no_key_on_the_wrong_macro() {
+        use nd75_protocol::macros::{RunMode, StepKind};
+        let typing = |usage| crate::macros::Macro {
+            name: String::new(),
+            steps: [true, false]
+                .map(|down| MacroStep {
+                    usage,
+                    down,
+                    delay: 2,
+                    kind: StepKind::Key,
+                })
+                .to_vec(),
+            mode: RunMode::PlayOnce,
+            count: 1,
+            slot: None,
+            waiting: Vec::new(),
+        };
+        let (mut d, state) = device();
+        let mut p = capture_profile(&mut d).unwrap();
+        d.write_macros(&encode_macros(&[typing(4).steps, typing(5).steps]).unwrap())
+            .unwrap();
+        for (slot, n) in [(65, 0), (66, 1)] {
+            let mut s = state.lock().unwrap();
+            s.base = patch_slot(&s.base, slot, [6, n, 0, 0]);
+        }
+        // Macro 0 stays, macro 1 becomes another one.
+        p.macros = vec![typing(4), typing(6)];
+        let faults = vec![nd75_protocol::fake::Fault::Refuse(0x15); 40];
+        state.lock().unwrap().faults.extend(faults);
+        let backup = |_: &Layer9, _: &Layer9| Ok(std::path::PathBuf::new());
+        assert!(apply_profile(&mut d, &p, &backup).is_err());
+        state.lock().unwrap().faults.clear();
+        let base = state.lock().unwrap().base;
+        assert_eq!(read_slot_bytes(&base, 65), [6, 0, 0, 0]);
+        assert_eq!(read_slot_bytes(&base, 66), [0; 4]);
+        apply_profile(&mut d, &p, &backup).unwrap();
+        assert_eq!(d.read_keymap_raw(Layer::Base).unwrap(), p.base);
     }
 
     fn calendar_job() -> Job {

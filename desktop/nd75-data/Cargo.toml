@@ -10,3 +10,4 @@ nd75-protocol = { path = "../nd75-protocol", default-features = false }
 
 [dev-dependencies]
 serde_json = "1"
+nd75-emu = { path = "../nd75-emu" }

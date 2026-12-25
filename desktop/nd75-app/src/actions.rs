@@ -364,8 +364,14 @@ pub fn shell_line(a: &Action, have: &dyn Fn(&str) -> bool) -> Option<String> {
     (!c.is_empty()).then(|| c.to_string())
 }
 
-pub fn path() -> PathBuf {
-    crate::config_file::folder().join("actions.json")
+/// The emulated keyboard's actions are kept apart: its keys never run
+/// anything, and they mustn't change what the real keyboard's keys do.
+pub fn path(emulated: bool) -> PathBuf {
+    crate::config_file::folder().join(if emulated {
+        "actions-emulated.json"
+    } else {
+        "actions.json"
+    })
 }
 
 const FORMAT: &str = "nd75-actions/1";
@@ -422,14 +428,14 @@ pub fn from_json(text: &str) -> Vec<Action> {
     out
 }
 
-pub fn load() -> Vec<Action> {
-    std::fs::read_to_string(path())
+pub fn load(emulated: bool) -> Vec<Action> {
+    std::fs::read_to_string(path(emulated))
         .map(|t| from_json(&t))
         .unwrap_or_default()
 }
 
-pub fn save(actions: &[Action]) -> std::io::Result<()> {
-    let p = path();
+pub fn save(actions: &[Action], emulated: bool) -> std::io::Result<()> {
+    let p = path(emulated);
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -444,9 +450,13 @@ pub fn with_action(mut list: Vec<Action>, a: Action) -> Vec<Action> {
     list
 }
 
-/// The first of F13..F24 not in `used`.
-pub fn free_code(used: &[u8]) -> Option<u8> {
-    CODES.into_iter().find(|c| !used.contains(c))
+/// A code for a new action: the first of F13..F24 that no key sends and
+/// that has no action, else one whose action no key uses any more.
+pub fn free_code(in_keys: &[u8], saved: &[Action]) -> Option<u8> {
+    let free = || CODES.into_iter().filter(|c| !in_keys.contains(c));
+    free()
+        .find(|c| saved.iter().all(|a| a.code != *c))
+        .or_else(|| free().next())
 }
 
 /// Hyprland bind lines, one per action.
@@ -556,6 +566,13 @@ fn pid_path() -> PathBuf {
 
 #[cfg(unix)]
 fn alive(pid: i32) -> bool {
+    // A pid file left from before a restart can point at any process.
+    #[cfg(target_os = "linux")]
+    if !std::fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|c| c.split(|b| *b == 0).any(|a| a == b"--helper"))
+    {
+        return false;
+    }
     // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc::kill(pid, 0) == 0 }
 }
@@ -572,6 +589,155 @@ fn already_running() -> bool {
         .is_some_and(|p| p != std::process::id() as i32 && alive(p))
 }
 
+fn config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
+
+/// The window manager's own config takes in the exported binds, so it runs
+/// the actions and this app mustn't run them a second time.
+fn bound_by_the_desktop_in(config: &std::path::Path) -> bool {
+    ["niri/config.kdl", "hypr/hyprland.conf"]
+        .iter()
+        .any(|f| std::fs::read_to_string(config.join(f)).is_ok_and(|t| t.contains("nd75-actions.")))
+}
+
+pub fn bound_by_the_desktop() -> bool {
+    config_home().is_some_and(|c| bound_by_the_desktop_in(&c))
+}
+
+/// Start `nd75 --helper` on its own, so the keys work with the window closed.
+#[cfg(unix)]
+fn spawn_helper() -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    if already_running() {
+        return Ok(());
+    }
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("--helper")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and only detaches the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn spawn_helper() -> std::io::Result<()> {
+    Err(std::io::Error::other("not on this system"))
+}
+
+fn login_entry() -> Option<PathBuf> {
+    config_home().map(|c| c.join("autostart/nd75-actions.desktop"))
+}
+
+/// Start it again at login, so the keys also work after a restart.
+fn start_at_login() -> std::io::Result<()> {
+    let Some(entry) = login_entry() else {
+        return Ok(());
+    };
+    let exe = std::env::current_exe()?;
+    let exe = exe
+        .to_string_lossy()
+        .replace('\\', "\\\\\\\\")
+        .replace('"', "\\\\\"");
+    if let Some(dir) = entry.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(
+        entry,
+        format!(
+            "[Desktop Entry]\nType=Application\nName=ND75 keys\nExec=\"{exe}\" --helper\nTerminal=false\nNoDisplay=true\n"
+        ),
+    )
+}
+
+/// Whether actions can run at all here: they are shell commands.
+pub const SUPPORTED: bool = cfg!(target_os = "linux");
+
+/// Whatever has to happen for the saved actions to run, without being asked.
+pub fn run_in_background() -> std::io::Result<()> {
+    if !SUPPORTED || cfg!(test) {
+        return Ok(());
+    }
+    if load(false).is_empty() || bound_by_the_desktop() {
+        // Nothing left for it to do.
+        if let Some(entry) = login_entry() {
+            let _ = std::fs::remove_file(entry);
+        }
+        return Ok(());
+    }
+    start_at_login()?;
+    spawn_helper()
+}
+
+/// What this computer lacks to run the action, in words for the user.
+pub fn missing(a: &Action, have: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+    let typist = have("wtype") || have("ydotool");
+    match a.kind {
+        Kind::Text if !typist => Some(if have("wl-copy") {
+            "Without wtype or ydotool the text is only copied: install one to have it typed."
+        } else {
+            "Install wtype or ydotool, or nothing will be typed."
+        }),
+        Kind::MultiKey if !typist => Some("Install wtype or ydotool, or nothing will be pressed."),
+        Kind::Website | Kind::File | Kind::Mail if !have("xdg-open") => {
+            Some("Install xdg-utils (xdg-open), or nothing will open.")
+        }
+        _ => None,
+    }
+}
+
+/// What to tell someone who just saved an action.
+pub fn saved_note(a: &Action, emulated: bool) -> (bool, String) {
+    let key = a.key_name();
+    let what = a.kind.name();
+    if emulated {
+        return (
+            true,
+            format!("The key now sends {key}. {what} runs only from a real keyboard."),
+        );
+    }
+    if !SUPPORTED {
+        return (
+            false,
+            format!("The key now sends {key}, but running actions works only on Linux so far."),
+        );
+    }
+    if bound_by_the_desktop() {
+        let done = export_binds(&load(false));
+        return match done {
+            Ok(_) => (
+                true,
+                format!("{key} runs {what} through your desktop's binds."),
+            ),
+            Err(e) => (false, format!("Couldn't update the exported binds: {e}")),
+        };
+    }
+    if let Err(e) = run_in_background() {
+        return (false, format!("Saved, but {what} can't be run: {e}"));
+    }
+    match missing(a, &on_path) {
+        Some(m) => (false, format!("{key} is set to {what}. {m}")),
+        None => (
+            true,
+            format!("{key} runs {what}, also with ND75 closed. If it stops after a restart, open ND75 once."),
+        ),
+    }
+}
+
 /// `nd75 --helper`: runs the bound action when its key is pressed. Reads the
 /// keyboard's input reports only; never writes to it.
 pub fn run_helper() {
@@ -580,7 +746,7 @@ pub fn run_helper() {
     }
     let _ = std::fs::create_dir_all(crate::paths::state_dir());
     let _ = std::fs::write(pid_path(), std::process::id().to_string());
-    let mut actions = load();
+    let mut actions = load(false);
     let mut loaded = Instant::now();
     let mut before = Held::new();
     let mut watcher = Watcher::start();
@@ -588,7 +754,11 @@ pub fn run_helper() {
     loop {
         std::thread::sleep(Duration::from_millis(25));
         if loaded.elapsed() > Duration::from_secs(2) {
-            actions = load();
+            actions = if bound_by_the_desktop() {
+                Vec::new()
+            } else {
+                load(false)
+            };
             loaded = Instant::now();
         }
         if watcher.done() {
@@ -740,10 +910,30 @@ mod tests {
 
     #[test]
     fn free_codes() {
-        assert_eq!(free_code(&[]), Some(0x68));
-        assert_eq!(free_code(&[0x68, 0x6a]), Some(0x69));
+        assert_eq!(free_code(&[], &[]), Some(0x68));
+        assert_eq!(free_code(&[0x68, 0x6a], &[]), Some(0x69));
         let all: Vec<u8> = CODES.collect();
-        assert_eq!(free_code(&all), None);
+        assert_eq!(free_code(&all, &[]), None);
+        // Actions no key sends don't use the codes up for good.
+        let saved: Vec<Action> = CODES.map(|c| Action::new(c, Kind::Lock, "")).collect();
+        assert_eq!(free_code(&[0x68], &saved), Some(0x69));
+        assert_eq!(free_code(&[], &saved[..1]), Some(0x69));
+    }
+
+    #[test]
+    fn missing_tools_are_named() {
+        let a = |k, t| Action::new(0x68, k, t);
+        assert_eq!(missing(&a(Kind::Text, "x"), &|_| true), None);
+        assert!(missing(&a(Kind::Text, "x"), &none)
+            .unwrap()
+            .contains("wtype"));
+        assert!(missing(&a(Kind::MultiKey, "ctrl+t"), &none)
+            .unwrap()
+            .contains("ydotool"));
+        assert!(missing(&a(Kind::Website, "a.org"), &none)
+            .unwrap()
+            .contains("xdg-open"));
+        assert_eq!(missing(&a(Kind::Program, "foot"), &none), None);
     }
 
     #[test]
@@ -780,6 +970,20 @@ mod tests {
         let new = from_json(&t("hyprctl dispatch killactive"));
         assert!(new[0].command.contains("niri msg action close-window"));
         assert_eq!(from_json(&t("my-own"))[0].command, "my-own");
+    }
+
+    #[test]
+    fn exported_binds_in_the_desktop_config_are_noticed() {
+        let d = std::env::temp_dir().join(format!("nd75-wm-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("niri")).unwrap();
+        assert!(!bound_by_the_desktop_in(&d));
+        std::fs::write(
+            d.join("niri/config.kdl"),
+            "include \"~/x/nd75-actions.kdl\"\n",
+        )
+        .unwrap();
+        assert!(bound_by_the_desktop_in(&d));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

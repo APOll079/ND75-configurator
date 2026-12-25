@@ -261,12 +261,10 @@ pub fn build_catalog(set: LegendSet) -> Vec<CatalogGroup> {
             .iter()
             .map(|(l, b, sub)| plain(format!("m-{l}"), l, mouse(*b, *sub)))
             .chain(std::iter::once({
-                // The Windows driver's "Double Click" sends mask 03 (Left and
-                // Right together); no timing is involved.
-                let mut e = plain("m-Double click".into(), "Double click", mouse(0x03, 0));
-                e.note = Some(
-                    "Sends Left and Right together, as the Windows driver does. Not a timed double click.".into(),
-                );
+                // The Windows driver calls mask 03 "Double Click"; on the
+                // wire it is Left and Right together, with no timing.
+                let mut e = plain("m-LR".into(), "Left + right click", mouse(0x03, 0));
+                e.note = Some("The official driver calls this Double Click.".into());
                 e
             }))
             .collect(),
@@ -329,6 +327,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("cc-Forward", "browser web"),
     ("cc-Favourites", "favorites bookmarks browser web"),
     ("cc-Calculator", "calc"),
+    ("m-LR", "double click"),
     ("empty", "none unbound clear"),
 ];
 
@@ -390,11 +389,11 @@ mod search_tests {
     }
 
     #[test]
-    fn double_click_is_the_drivers_left_plus_right() {
+    fn the_drivers_double_click_is_named_for_what_it_sends() {
         let e = build_catalog(LegendSet::default())
             .into_iter()
             .flat_map(|g| g.entries)
-            .find(|e| e.id == "m-Double click")
+            .find(|e| e.id == "m-LR")
             .unwrap();
         assert_eq!(
             nd75_protocol::keymap::encode_binding(&e.binding),
@@ -402,7 +401,7 @@ mod search_tests {
         );
         assert_eq!(
             binding_label(&e.binding, LegendSet::default()),
-            "Double click"
+            "Left + right click"
         );
     }
 

@@ -210,6 +210,10 @@ impl App {
         if let Some(job) = &saved_job {
             screen.resume(&cc.egui_ctx, job);
         }
+        // "Run on this PC" keys work from a plain start, nothing to set up.
+        if !want_fake {
+            let _ = actions::run_in_background();
+        }
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.send(Cmd::Connect { fake: want_fake });
         // The window may not be drawn for a long time (started hidden).
@@ -346,7 +350,25 @@ impl App {
                     self.lighting.live.stop();
                     self.macros.stop_recording();
                 }
-                Event::Read(r) => self.keymap.on_read(r),
+                Event::Read(r) => {
+                    // To know whether a macro picked for a key is there yet.
+                    if r.is_ok() && !self.macros.list.is_empty() {
+                        self.worker.send(Cmd::PeekMacros);
+                    }
+                    self.keymap.on_read(r)
+                }
+                Event::MacrosSeen(steps) => self.macros.on_seen(steps),
+                Event::MacrosWritten(out) => {
+                    let changed = out.keys > 0 || out.started;
+                    let failed = out.error.clone();
+                    let picked = self.macros.on_written(out);
+                    self.keymap
+                        .on_macros_written(picked, failed, &self.layout, self.legends);
+                    if changed && !matches!(self.keymap.read, keymap::ReadState::Idle) {
+                        let worker = &self.worker;
+                        self.keymap.start_read(&|c| worker.send(c));
+                    }
+                }
                 Event::Step(worker::Source::Keymap, s) => self.keymap.on_step(s),
                 Event::Wrote(worker::Source::Keymap, r) => {
                     self.keymap.on_written(r, &self.layout, self.legends)
@@ -383,10 +405,6 @@ impl App {
                     }
                     self.profiles.on_applied(result.map(|a| a.text));
                 }
-                Event::Done {
-                    what: "macros",
-                    result,
-                } => self.macros.on_done(result),
                 Event::Done {
                     what: "lighting",
                     result,
@@ -1174,6 +1192,18 @@ impl eframe::App for App {
             let worker = &self.worker;
             self.screen.tick(ctx, &|c| worker.send(c));
             self.keymap.pump(&|c| worker.send(c));
+            if let Some(bind) = self.keymap.macro_bind.take() {
+                if !self.macros.write(Some(bind), &|c| worker.send(c)) {
+                    let e = Some("the macros can't be written right now.".into());
+                    let name = String::new();
+                    self.keymap.on_macros_written(
+                        Some((bind, name)),
+                        e,
+                        &self.layout,
+                        self.legends,
+                    );
+                }
+            }
         }
         if self.quitting {
             self.quit(ctx, frame);
@@ -1285,6 +1315,8 @@ impl eframe::App for App {
                                     return;
                                 }
                                 self.keymap.macros = self.macros.summary();
+                                self.keymap.waiting = self.macros.waiting();
+                                self.keymap.emulated = self.want_fake || self.machine.is_some();
                                 self.macros.keys =
                                     self.keymap.macro_keys(&self.layout, self.legends);
                                 let radio = self.radio();
@@ -1405,7 +1437,10 @@ impl eframe::App for App {
         storage.set_string(user_font::STORAGE_KEY, self.font.saved());
         storage.set_string(emulator::STORAGE_KEY, self.firmware.saved());
         storage.set_string(K_CLOSE, self.close.key().into());
-        storage.set_string(macros::STORAGE_KEY, self.macros.to_json());
+        storage.set_string(
+            macros::STORAGE_KEY,
+            self.macros.to_json(self.machine.is_some()),
+        );
         storage.set_string(lighting::STORAGE_KEY, self.lighting.to_json());
         storage.set_string(lighting::PERKEY_KEY, self.lighting.perkey_json());
         storage.set_string(
