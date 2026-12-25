@@ -884,7 +884,7 @@ impl MacrosTab {
             let hit = keys_on(self.keys.as_deref().unwrap_or_default(), m);
             if !hit.is_empty() {
                 let keys = short_list(&hit, 3);
-                theme::small(ui, &format!("Deleting and writing frees {keys}."));
+                theme::small(ui, &format!("Deleting it clears {keys}."));
             }
         }
         if let Some((ok, t)) = &self.io_note {
