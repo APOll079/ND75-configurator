@@ -2,6 +2,8 @@
 //! screen shows (text, weather, a picture or a widget), preview it, and send it
 //! only when asked.
 mod editor;
+#[cfg(test)]
+mod emu_tests;
 mod ical;
 mod info;
 mod live;
