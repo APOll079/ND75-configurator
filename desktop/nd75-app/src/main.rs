@@ -25,6 +25,8 @@ mod keymap;
 mod leave;
 mod light_preview;
 mod lighting;
+#[cfg(test)]
+mod lighting_emu_tests;
 mod lighting_tools;
 mod live_fx;
 mod live_music;

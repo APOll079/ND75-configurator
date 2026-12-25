@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// An emulated keyboard running no faster than a real one, as in the app.
-struct Keyboard {
-    emu: Emulator,
+pub(crate) struct Keyboard {
+    pub(crate) emu: Emulator,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Keyboard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let path = std::env::var_os("ND75_FIRMWARE").expect("ND75_FIRMWARE is not set");
         let file = std::fs::read(path).expect("ND75_FIRMWARE cannot be read");
         let mut emu = Emu::new(find_firmware(&file).expect("no V1.03 image"));
@@ -41,7 +41,7 @@ impl Keyboard {
         }
     }
 
-    fn device(&self) -> Nd75Device {
+    pub(crate) fn device(&self) -> Nd75Device {
         let (control, screen) = self.emu.open();
         Nd75Device::new(control, Some(screen))
     }

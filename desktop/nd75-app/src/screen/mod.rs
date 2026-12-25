@@ -3,7 +3,7 @@
 //! only when asked.
 mod editor;
 #[cfg(test)]
-mod emu_tests;
+pub(crate) mod emu_tests;
 mod ical;
 mod info;
 mod live;
