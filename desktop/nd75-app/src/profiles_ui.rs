@@ -77,6 +77,7 @@ impl ProfilesPanel {
                 match profiles::save(&p) {
                     Ok(old) => {
                         self.name.clear();
+                        autoswitch::forget();
                         self.undo = old.map(Gone::replaced).or(self.undo.take());
                         Ok(format!("Saved {name}."))
                     }
@@ -85,6 +86,14 @@ impl ProfilesPanel {
             }
         });
         self.list = profiles::list();
+    }
+
+    /// What was said about the keyboard that was here before.
+    pub fn new_keyboard(&mut self) {
+        self.status = None;
+        self.saving = None;
+        self.applying = false;
+        self.ask = None;
     }
 
     pub fn on_applied(&mut self, r: Result<String, String>) {
@@ -161,6 +170,7 @@ impl ProfilesPanel {
             }
         });
         self.list = profiles::list();
+        autoswitch::forget();
     }
 
     fn list_ui(
@@ -382,6 +392,7 @@ impl ProfilesPanel {
     }
 
     fn save_auto(&mut self) {
+        autoswitch::forget();
         if let Err(e) = autoswitch::save(&self.auto) {
             self.status = Some(Err(format!("Couldn't save: {e}")));
         }
@@ -401,6 +412,7 @@ impl ProfilesPanel {
             }),
         );
         self.list = profiles::list();
+        autoswitch::forget();
     }
 
     fn export(&self, p: &Profile) -> Option<Result<String, String>> {

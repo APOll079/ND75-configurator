@@ -133,13 +133,53 @@ impl Debounce {
     }
 }
 
+/// What the USB thread knows and the switching needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feed {
+    /// A keyboard connected: it may not hold what was put on it before.
+    Reconnected,
+    /// Something was put on it from the app.
+    ByHand,
+    /// How the last profile sent by itself went.
+    Applied,
+    Failed,
+    /// It couldn't be sent now; try again.
+    Later,
+}
+
+static FEED: Mutex<Vec<Feed>> = Mutex::new(Vec::new());
+
+pub fn feed(f: Feed) {
+    FEED.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+/// Profiles were saved, renamed or deleted, or the rules changed: what is on
+/// the keyboard may no longer be what a name means.
+pub fn forget() {
+    feed(Feed::ByHand);
+}
+
+fn fed() -> Vec<Feed> {
+    std::mem::take(&mut *FEED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// How often a profile that failed is sent again, while its program stays in
+/// front.
+const RETRIES: u8 = 2;
+
 /// Which profile goes on the keyboard next.
 #[derive(Default)]
 pub struct Switcher {
     db: Debounce,
+    /// The program in front.
+    class: Option<String>,
+    /// What the keyboard holds, as far as known.
     applied: Option<String>,
+    /// Sent, and not answered yet.
+    sent: Option<String>,
     /// Waits until nothing is held back.
     next: Option<String>,
+    retries: u8,
 }
 
 impl Switcher {
@@ -147,27 +187,72 @@ impl Switcher {
         self.db.changed(class, now);
     }
 
+    /// The profile of the program in front, unless the keyboard has it.
+    fn wanted(&self, cfg: &Config) -> Option<String> {
+        let on = self.sent.as_deref().or(self.applied.as_deref());
+        cfg.profile_for(self.class.as_deref()?)
+            .filter(|n| cfg.enabled && on != Some(n))
+            .map(str::to_owned)
+    }
+
     /// The profile to apply now. `held` keeps it for later.
     pub fn step(&mut self, now: Instant, cfg: &dyn Fn() -> Config, held: bool) -> Option<String> {
         if let Some(class) = self.db.due(now) {
-            let cfg = cfg();
-            self.next = cfg
-                .profile_for(&class)
-                .filter(|n| cfg.enabled && self.applied.as_deref() != Some(n))
-                .map(str::to_owned);
+            // The same program telling its new title is not a switch.
+            if self.class.as_ref() != Some(&class) {
+                self.class = Some(class);
+                self.retries = 0;
+                self.next = self.wanted(&cfg());
+            }
         }
         if held || self.next.is_none() || !cfg().enabled {
             return None;
         }
-        let name = self.next.take();
-        self.applied.clone_from(&name);
+        self.sent = self.next.take();
         self.db.applied(now);
-        name
+        self.sent.clone()
+    }
+
+    pub fn hear(&mut self, f: Feed, cfg: &dyn Fn() -> Config) {
+        match f {
+            Feed::Reconnected => {
+                self.applied = None;
+                self.sent = None;
+                self.retries = 0;
+                self.next = self.wanted(&cfg());
+            }
+            // What the user just put there stays until the program changes.
+            Feed::ByHand => {
+                self.applied = None;
+                self.next = None;
+            }
+            Feed::Applied => {
+                if let Some(s) = self.sent.take() {
+                    self.applied = Some(s);
+                }
+            }
+            Feed::Failed => {
+                self.applied = None;
+                if let Some(s) = self.sent.take() {
+                    if self.retries < RETRIES && self.next.is_none() {
+                        self.retries += 1;
+                        self.next = self.wanted(&cfg()).filter(|w| *w == s);
+                    }
+                }
+            }
+            Feed::Later => {
+                self.sent = None;
+                if self.next.is_none() {
+                    self.next = self.wanted(&cfg());
+                }
+            }
+        }
     }
 
     /// The profile couldn't be loaded.
     pub fn failed(&mut self) {
         self.applied = None;
+        self.sent = None;
     }
 
     pub fn waiting(&self) -> Option<&str> {
@@ -387,18 +472,19 @@ mod watch {
         }
     }
 
-    fn hyprland(tx: &Sender<String>) {
+    fn hyprland_socket() -> Option<PathBuf> {
+        let run = std::env::var_os("XDG_RUNTIME_DIR")?;
+        let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+        Some(
+            PathBuf::from(run)
+                .join("hypr")
+                .join(sig)
+                .join(".socket2.sock"),
+        )
+    }
+
+    pub(super) fn hyprland(sock: &Path, tx: &Sender<String>) {
         use std::os::unix::net::UnixStream;
-        let (Some(run), Some(sig)) = (
-            std::env::var_os("XDG_RUNTIME_DIR"),
-            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
-        ) else {
-            return;
-        };
-        let sock = PathBuf::from(run)
-            .join("hypr")
-            .join(sig)
-            .join(".socket2.sock");
         let Ok(stream) = UnixStream::connect(sock) else {
             return;
         };
@@ -412,12 +498,10 @@ mod watch {
         }
     }
 
-    fn niri(tx: &Sender<String>) {
+    pub(super) fn niri(sock: &Path, tx: &Sender<String>) {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
-        let Some(mut stream) =
-            std::env::var_os("NIRI_SOCKET").and_then(|p| UnixStream::connect(p).ok())
-        else {
+        let Ok(mut stream) = UnixStream::connect(sock) else {
             return;
         };
         if stream.write_all(b"\"EventStream\"\n").is_err() {
@@ -437,8 +521,8 @@ mod watch {
         }
     }
 
-    fn sway(tx: &Sender<String>) {
-        let Ok(mut child) = Command::new("swaymsg")
+    pub(super) fn sway(swaymsg: &str, tx: &Sender<String>) {
+        let Ok(mut child) = Command::new(swaymsg)
             .args(["-t", "subscribe", "-m", "[\"window\"]"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -482,9 +566,17 @@ mod watch {
     /// Returns when the source ends or fails.
     pub fn read(b: Backend, tx: &Sender<String>) {
         match b {
-            Backend::Hyprland => hyprland(tx),
-            Backend::Niri => niri(tx),
-            Backend::Sway => sway(tx),
+            Backend::Hyprland => {
+                if let Some(s) = hyprland_socket() {
+                    hyprland(&s, tx);
+                }
+            }
+            Backend::Niri => {
+                if let Some(s) = std::env::var_os("NIRI_SOCKET") {
+                    niri(Path::new(&s), tx);
+                }
+            }
+            Backend::Sway => sway("swaymsg", tx),
             Backend::X11 => x11(tx),
             Backend::Kde => kde(tx),
         }
@@ -515,6 +607,9 @@ pub fn spawn(send: crate::worker::Handle) {
                     Ok(c) => sw.changed(&c, Instant::now()),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
+                }
+                for f in fed() {
+                    sw.hear(f, &load);
                 }
                 let mut h = held();
                 let name = sw.step(Instant::now(), &load, h.0);
@@ -748,5 +843,133 @@ mod tests {
 
     fn p_missing() -> PathBuf {
         std::env::temp_dir().join("nd75-as-missing.json")
+    }
+
+    fn rules() -> Config {
+        Config {
+            enabled: true,
+            rules: vec![
+                ("firefox".into(), "Web".into()),
+                ("foot".into(), "Term".into()),
+            ],
+        }
+    }
+
+    /// Focus goes to `class` at `t` seconds; what is sent two seconds later.
+    fn focus(w: &mut Switcher, t0: Instant, class: &str, t: u64) -> Option<String> {
+        w.changed(class, t0 + Duration::from_secs(t));
+        w.step(t0 + Duration::from_secs(t + 2), &rules, false)
+    }
+
+    #[test]
+    fn a_failed_profile_is_tried_again_but_not_for_ever() {
+        let t0 = Instant::now();
+        let mut w = Switcher::default();
+        assert_eq!(focus(&mut w, t0, "firefox", 0), Some("Web".into()));
+        for t in [20, 40] {
+            w.hear(Feed::Failed, &rules);
+            let now = t0 + Duration::from_secs(t);
+            assert_eq!(w.step(now, &rules, false), Some("Web".into()));
+        }
+        w.hear(Feed::Failed, &rules);
+        assert_eq!(w.step(t0 + Duration::from_secs(60), &rules, false), None);
+        // A new title of the same window is no reason to write again.
+        assert_eq!(focus(&mut w, t0, "firefox", 70), None);
+        // Coming back to the program is.
+        assert_eq!(focus(&mut w, t0, "nd75", 80), None);
+        assert_eq!(focus(&mut w, t0, "firefox", 90), Some("Web".into()));
+    }
+
+    #[test]
+    fn a_reconnect_or_a_change_by_hand_applies_again() {
+        let t0 = Instant::now();
+        let mut w = Switcher::default();
+        assert_eq!(focus(&mut w, t0, "firefox", 0), Some("Web".into()));
+        w.hear(Feed::Applied, &rules);
+        assert_eq!(focus(&mut w, t0, "nd75", 20), None);
+        assert_eq!(focus(&mut w, t0, "firefox", 40), None);
+        // Replugged while the program is in front: at once.
+        w.hear(Feed::Reconnected, &rules);
+        let now = t0 + Duration::from_secs(60);
+        assert_eq!(w.step(now, &rules, false), Some("Web".into()));
+        w.hear(Feed::Applied, &rules);
+        // Changed by hand: that stays until the program is switched to again.
+        assert_eq!(focus(&mut w, t0, "nd75", 80), None);
+        w.hear(Feed::ByHand, &rules);
+        assert_eq!(w.step(t0 + Duration::from_secs(95), &rules, false), None);
+        assert_eq!(focus(&mut w, t0, "firefox", 100), Some("Web".into()));
+    }
+
+    #[test]
+    fn a_profile_that_couldnt_be_sent_waits() {
+        let t0 = Instant::now();
+        let mut w = Switcher::default();
+        assert_eq!(focus(&mut w, t0, "foot", 0), Some("Term".into()));
+        for t in [20, 40, 60, 80] {
+            w.hear(Feed::Later, &rules);
+            let now = t0 + Duration::from_secs(t);
+            assert_eq!(w.step(now, &rules, false), Some("Term".into()));
+        }
+    }
+
+    /// The window class sources against stand-ins for the compositors.
+    #[cfg(unix)]
+    #[test]
+    fn follows_each_compositor() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc::channel;
+
+        let dir = std::env::temp_dir().join(format!("nd75-wm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let serve = |name: &str, lines: &'static str, ask: bool| {
+            let path = dir.join(name);
+            let _ = std::fs::remove_file(&path);
+            let l = UnixListener::bind(&path).unwrap();
+            std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                if ask {
+                    let mut request = String::new();
+                    BufReader::new(&s).read_line(&mut request).unwrap();
+                    assert_eq!(request, "\"EventStream\"\n");
+                }
+                s.write_all(lines.as_bytes()).unwrap();
+            });
+            path
+        };
+        let got = |read: &dyn Fn(&std::sync::mpsc::Sender<String>)| {
+            let (tx, rx) = channel();
+            // Returns when the other end closes.
+            read(&tx);
+            drop(tx);
+            rx.iter().collect::<Vec<_>>()
+        };
+
+        let niri = serve(
+            "niri",
+            "{\"Ok\":\"Handled\"}\n\
+             {\"WindowsChanged\":{\"windows\":[{\"id\":1,\"app_id\":\"foot\",\"is_focused\":true},{\"id\":2,\"app_id\":\"firefox\",\"is_focused\":false}]}}\n\
+             {\"WindowFocusChanged\":{\"id\":2}}\n",
+            true,
+        );
+        assert_eq!(got(&|tx| watch::niri(&niri, tx)), ["foot", "firefox"]);
+        let hypr = serve(
+            "hypr",
+            "activewindow>>foot,a\nworkspace>>2\nactivewindow>>firefox,b\n",
+            false,
+        );
+        assert_eq!(got(&|tx| watch::hyprland(&hypr, tx)), ["foot", "firefox"]);
+
+        let sway = dir.join("swaymsg");
+        std::fs::write(
+            &sway,
+            "#!/bin/sh\necho '{\"change\":\"focus\",\"container\":{\"app_id\":\"foot\"}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sway, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sway = sway.to_str().unwrap().to_owned();
+        assert_eq!(got(&|tx| watch::sway(&sway, tx)), ["foot"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

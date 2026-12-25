@@ -413,8 +413,12 @@ pub struct ScreenTab {
 
     /// What "Keep updated" is sending, fixed when it was started.
     keeping: Option<Job>,
-    /// The job last handed to the USB thread for "Keep it up to date".
-    kept: Option<Job>,
+    /// The job last handed to the USB thread for "Keep it up to date";
+    /// None when it has to be handed over again.
+    kept: Option<Option<Job>>,
+    /// The emulated keyboard is in use, and `parked` is the real one's job.
+    emulated: bool,
+    parked: Option<Job>,
     /// (sent, total) while an upload is running.
     sending: Option<(usize, usize)>,
     status: Status,
@@ -480,6 +484,8 @@ impl ScreenTab {
             frame_at: Instant::now(),
             keeping: None,
             kept: None,
+            emulated: false,
+            parked: None,
             sending: None,
             status: Status::None,
             tex: None,
@@ -493,6 +499,40 @@ impl ScreenTab {
     /// background helper when the window closes.
     pub fn background_job(&self) -> Option<Job> {
         self.keeping.clone()
+    }
+
+    /// Each keyboard has its own "Keep updated": the emulated one starts with
+    /// none, and the real one's comes back afterwards.
+    pub fn use_emulated(&mut self, on: bool) {
+        if on == self.emulated {
+            return;
+        }
+        self.emulated = on;
+        if on {
+            self.parked = self.keeping.take();
+        } else {
+            self.keeping = self.parked.take();
+        }
+        // Nothing asked for on one keyboard is sent to the other.
+        self.push_after_weather = false;
+        self.push_after_picture = false;
+        self.kept = None;
+    }
+
+    /// The real keyboard's job, also while the emulated one is in use.
+    pub fn real_job(&self) -> Option<Job> {
+        if self.emulated {
+            self.parked.clone()
+        } else {
+            self.keeping.clone()
+        }
+    }
+
+    /// What was said about the keyboard that was here before.
+    pub fn new_keyboard(&mut self) {
+        self.sending = None;
+        self.pending_history = None;
+        self.status = Status::None;
     }
 
     /// One line for the top bar while updates run.
@@ -1092,9 +1132,9 @@ impl ScreenTab {
         self.draw.tick();
         self.poll(ctx, send);
         let want = self.background_job();
-        if want != self.kept {
+        if self.kept.as_ref() != Some(&want) {
             send(Cmd::Keep(want.clone()));
-            self.kept = want;
+            self.kept = Some(want);
         }
     }
 
@@ -1795,6 +1835,22 @@ mod tests {
             x: Extra::default(),
             animate: true,
         }
+    }
+
+    #[test]
+    fn each_keyboard_has_its_own_keep_updated() {
+        let mut t = ScreenTab::new();
+        t.keeping = Some(job());
+        t.use_emulated(true);
+        assert_eq!(t.keeping, None, "the emulated one starts with none");
+        assert_eq!(t.real_job(), Some(job()));
+        t.use_emulated(true);
+        let mut other = job();
+        other.inverted = false;
+        t.keeping = Some(other);
+        t.use_emulated(false);
+        assert_eq!(t.keeping, Some(job()));
+        assert_eq!(t.real_job(), Some(job()));
     }
 
     #[test]

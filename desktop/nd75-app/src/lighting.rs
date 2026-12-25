@@ -282,6 +282,13 @@ impl LightingTab {
         self.status = None;
     }
 
+    /// What was said about the keyboard that was here before.
+    pub fn new_keyboard(&mut self) {
+        self.status = None;
+        self.sending = false;
+        self.sent = None;
+    }
+
     /// A keyboard connected: load its lighting when the tab is shown.
     pub fn on_connect(&mut self) {
         self.wireless = false;

@@ -73,6 +73,12 @@ impl SettingsTab {
         }
     }
 
+    /// What was said about the keyboard that was here before.
+    pub fn new_keyboard(&mut self) {
+        self.results.clear();
+        self.last_flag = None;
+    }
+
     /// The keyboard's debounce preset, after a read (on connect) or a write.
     pub fn on_debounce(&mut self, wrote: bool, r: Result<u8, String>) {
         match r {

@@ -14,7 +14,7 @@ use crate::screen::{self, Job};
 use nd75_protocol::tft::rgba_to_rgb565;
 use nd75_protocol::Nd75Device;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 fn dir() -> PathBuf {
     crate::paths::state_dir()
@@ -40,6 +40,13 @@ pub fn save_job(job: &Job) -> std::io::Result<()> {
 
 pub fn clear_job() {
     let _ = std::fs::remove_file(job_path());
+}
+
+/// The app is starting: stops a running helper and returns what it was, or
+/// after a reboot would have been, showing. The file stays.
+pub fn take_over() -> Option<Job> {
+    stop_running();
+    load_job()
 }
 
 /// Start `nd75 --background`, detached from this process and its terminal.
@@ -201,7 +208,8 @@ pub fn run() {
 
     let mut dev: Option<Nd75Device> = None;
     let mut live = screen::Live::new();
-    let mut remote: Option<(screen::Remote, Instant)> = None;
+    // Fetched weather or price, and when by the wall clock: the PC may sleep.
+    let mut remote: Option<(screen::Remote, SystemTime)> = None;
     let mut last: Option<Vec<u8>> = None;
     let mut shown_job: Option<Job> = None;
     // Stops once the app removes the job file.
@@ -223,14 +231,14 @@ pub fn run() {
         let frames = if screen::is_remote(&job) {
             if remote
                 .as_ref()
-                .is_none_or(|(_, at)| at.elapsed() >= job.ttl())
+                .is_none_or(|(_, at)| at.elapsed().map_or(true, |age| age >= job.ttl()))
             {
                 let known = match &remote {
                     Some((screen::Remote::Weather(_, p), _)) => Some(p.clone()),
                     _ => None,
                 };
                 if let Ok(r) = screen::fetch_remote(&job, known) {
-                    remote = Some((r, Instant::now()));
+                    remote = Some((r, SystemTime::now()));
                 }
             }
             remote

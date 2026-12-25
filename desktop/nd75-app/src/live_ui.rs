@@ -34,6 +34,17 @@ impl LiveUi {
         }
     }
 
+    /// Frames are going out, so the keyboard takes no other writes.
+    pub fn running(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| e.running())
+    }
+
+    /// Stops it and forgets what went wrong on the keyboard before.
+    pub fn new_keyboard(&mut self) {
+        self.stop();
+        self.error = None;
+    }
+
     /// The keyboard went away or refused a frame.
     pub fn on_done(&mut self, result: Result<(), String>) {
         if let Err(e) = result {
