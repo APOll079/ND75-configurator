@@ -1973,6 +1973,7 @@ impl KeymapTab {
         let load_rows: Vec<(String, String, String)> = match &p {
             Pending::Load { layer, target, .. } => {
                 let now = read.raw(*layer);
+                let whole = raw_layer_problems(now).is_empty();
                 changed_slots(now, target)
                     .into_iter()
                     .map(|s| {
@@ -1990,6 +1991,8 @@ impl KeymapTab {
                         };
                         (name, show(now), show(target))
                     })
+                    // A damaged layer differs in bytes that mean nothing.
+                    .filter(|(_, now, new)| whole || now != new)
                     .collect()
             }
             _ => Vec::new(),

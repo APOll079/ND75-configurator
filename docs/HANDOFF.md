@@ -259,11 +259,12 @@ the radio module's own firmware.
 Seen in the emulator, not checked on a keyboard:
 
 - After a write cut off by the cable, the keyboard stores whatever it is sent
-  as page data until two quiet seconds have passed. The app waits 2.5 s before
-  connecting to the emulated keyboard; its reconnect to a real one does not.
+  as page data until two quiet seconds have passed. The app waits that long
+  before it sends anything to a keyboard that comes back after such a cut.
 - A command in the first moments after a radio mode can leave the firmware
   answering none until it restarts.
-- A lost reply to a write command leaves that page erased.
+- A lost reply to a write command leaves that page erased. The app waits it
+  out and writes the page again.
 
 ## 5. Protocol facts we rely on (and how sure we are)
 
@@ -309,7 +310,9 @@ keyboard.
   settings into `ScreenTab.keeping`. Changing colours/mode afterwards does
   not affect it until pressed again. "Show on keyboard" clears it (the
   keyboard then shows something else). Stop is in the Screen tab and in the
-  status bar at the bottom. Disconnect also stops.
+  status bar at the bottom. Disconnect also stops. The real and the emulated
+  keyboard each have their own; it waits out an unplugged cable. The job file
+  is kept in step while the app runs, so it goes on after a reboot.
   `forget_kept()` on connect/disconnect makes the tab re-send the job.
 - Weather jobs use the **looked-up place** (`place.query`), not the raw text
   field, so typing doesn't trigger a fetch per keystroke. No job exists until
@@ -321,9 +324,37 @@ keyboard.
   (Linux only), signal 0, SIGTERM, waits ≤3 s. Windows: spawned with
   `DETACHED_PROCESS|CREATE_NO_WINDOW`, liveness via `OpenProcess`, stopped
   with `taskkill /F` (compiles clean, **never run on Windows**). The app
-  on start calls `stop_running()`, then `resume(job)`, then `clear_job()`. Helper exits when the
+  on start calls `stop_running()`, then `resume(job)` (`take_over()`). Helper exits when the
   job file disappears; single instance via pid file. Retries USB every 20 s.
   Works on the owner's Hyprland setup.
+- **Connecting** (`link.rs`, asked every 2 s by the worker): the real keyboard
+  is opened when it turns up, over the cable if it can, else over the dongle,
+  which is asked every 6 s. A replug or a PC that slept shows as a new USB
+  device number (Linux only). After Disconnect nothing is opened. The keymap
+  is read on connecting.
+- **Writes** (`device.rs`): every page is read back and written again, up to 3
+  tries. A write whose fate can't be told ends in `Error::Unfinished`, and the
+  saved copy of that page is marked doubtful. The clock has no read-back.
+- **2.4G** (`dongle.rs`): a reply names only command, length and chunk. After a
+  missed one the app sends info reads with a number of its own and waits for
+  that number, so a late reply can't stand in for a later one. If the number
+  never comes back, two plain answers and a pause count. There is no read-back.
+- **A damaged layer** (missing `AA 55`, 0xFF slots) is pointed out in Keymap,
+  with "Reset this layer" and "Restore last backup". Damaged per-key, lighting
+  or macro pages are not pointed out.
+- **Macros and their keys** (`macros/rekey.rs`): a key holds only a macro's
+  number. A macro write clears the keys whose number changes, writes the
+  macros, then sets the keys. Applying a profile does the same.
+- **Run on this PC** (`actions.rs`): the app starts `nd75 --helper` by itself
+  when there are saved actions and adds `~/.config/autostart/nd75-actions.desktop`,
+  unless the niri or Hyprland config includes the exported binds. The helper
+  and the key tester listen to the cable and the dongle.
+- **Automatic profiles** never go to the emulated keyboard, are sent again
+  after a reconnect, wait while the keyboard can't take them, and are tried
+  three times.
+- **Next event** (`screen/ical.rs`): RRULE, EXDATE, RDATE, changed and
+  cancelled instances, time zones (`chrono-tz`). Not BYWEEKNO or
+  RANGE=THISANDFUTURE.
 - Only one process can drive the keyboard at a time: the app or the helper.
   The official web configurator open in a browser also conflicts.
 - Keymap writes always: back up (auto, newest 10 kept), re-read layer → refuse if it changed since the UI's
@@ -598,7 +629,7 @@ macro.
 
 Screen: stocks (needs a keyless source).
 
-App: profiles; tray/Waybar module; start helper at login; auto-reconnect;
+App: Waybar module;
 dark mode; packaging (AUR, Flatpak); diagnostics log; update checker; guided
 hardware test mode; support bundle (dump + logs); reset-to-factory button;
 toast when background sends keep failing;
@@ -606,10 +637,9 @@ toast when background sends keep failing;
 
 ## Unplug handling
 
-The worker checks every 2 s that the ND75 is on the USB bus (`hid::is_present`).
-If it vanishes the app shows the connect screen ("Keyboard unplugged") and retries
-the connection by itself every 2 s. Never tried on a real unplug (the fake keyboard
-can't be unplugged). Fn-layer slots 2.10 and 2.9 are labelled USB and 2.4G (the
+If the keyboard leaves the USB bus the app shows the connect screen ("Keyboard
+unplugged") and connects by itself when it is back (section 6, "Connecting").
+Tried with the emulator and in tests, not on a real unplug. Fn-layer slots 2.10 and 2.9 are labelled USB and 2.4G (the
 manual and the firmware agree: Fn+Q/W/E = BT1-3, Fn+R = 2.4G, Fn+T = USB).
 
 ## Per key tools

@@ -7,12 +7,12 @@ An app for configuring the Chilkey ND75 (ISO and ANSI) over the USB cable or the
 | Keymap | Remap keys on the base and Fn layers (search, drag to swap), undo, reset the base layer, save and load configs, import a profile from the official configurator |
 | Lighting | 19 effects, single colour or rainbow, brightness, speed, direction, per-key colours. Shows what the keyboard is set to when you connect. Live section (USB): effects played from the PC, music (spectrum bars) and screen-colour lighting |
 | Macros | Record (also while another window has focus), type text, edit and assign macros; read them back from the keyboard |
-| Screen | Show a clock, text (scrolling too), weather, picture/gif, next calendar event or unread mail on the keyboard's screen |
+| Screen | Show text (scrolling too), weather, a picture or gif, a drawing, the next calendar event or unread mail on the keyboard's screen |
 | Settings | Clock, sleep, key debounce, layout, key labels, case colour, a font file of your own |
 
 ## 2.4G dongle
 
-Pick "2.4G dongle" on the connect screen (Fn+R on the keyboard). Keymap, macros, lighting, settings and the screen clock are written over the radio, and the music bars work too. Screen pictures and live lighting need the cable.
+Press Fn+R on the keyboard. With no cable in, the app connects through the dongle by itself; "2.4G dongle" on the connect screen does the same. Keymap, macros, lighting, settings and the screen clock are written over the radio, and the music bars work too. Screen pictures and live lighting need the cable.
 
 The radio can't read the keyboard back (the firmware has no such command). Over 2.4G the app shows the copy it saved the last time it read the keyboard over the cable, so connect once with the cable first. Writes over 2.4G update that copy. The keyboard goes to sleep after its sleep setting; press a key to wake it before writing.
 
@@ -58,7 +58,9 @@ This puts `nd75` in `~/.cargo/bin`, which must be on your `PATH`.
 
 - The app never flashes firmware.
 - Changing or swapping keys writes at once. The app first backs the keymap up and checks the keyboard hasn't changed since the last read, then reads the layer back and shows the old and new bytes. Undo restores the previous layer. Loading a config and resetting the base layer ask first.
-- Writing macros replaces all macros on the keyboard. "Read from keyboard" loads what is on it first, and the app caps a write at the size that is safe.
+- Writing macros replaces all macros on the keyboard; the keys that play them follow. "Read from keyboard" loads what is on it first, and the app caps a write at the size that is safe.
+- Every write over the cable is read back, and done again if it didn't arrive whole. If a cut cable leaves a key layer damaged, Keymap says so and can reset it or restore the last backup.
+- Keys set to "Run on this PC" need a small helper. The app starts it, also at login, once such a key exists (Linux only).
 - Save config writes both layers to `~/Documents/ND75 configs/`.
 
 ## Development
