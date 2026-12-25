@@ -7,7 +7,9 @@ use nd75_protocol::input::parse_report;
 use nd75_protocol::keymap::{encode_binding, patch_slot, read_slot_bytes};
 use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep, StepKind};
 use nd75_protocol::rgb::{RgbState, DEFAULT_RGB_STATE};
-use nd75_protocol::settings_page::{sleep_preset, with_debounce, with_sleep};
+use nd75_protocol::settings_page::{
+    factory_settings_page, sleep_preset, with_debounce, with_sleep,
+};
 use nd75_protocol::shadow::Shadow;
 use nd75_protocol::{KeyBinding, Layer, Nd75Device, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -630,4 +632,146 @@ fn the_apps_2_4g_device_writes_every_page() {
     let back = decode_macros(&usb.read_macros().unwrap()).unwrap();
     assert_eq!(back, decode_macros(&macros).unwrap());
     let _ = std::fs::remove_file(&path);
+}
+
+/// A small generator, so that a failure can be run again from its seed.
+fn next(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+/// The first `len` bytes of the flash page at `at`, if it was ever written.
+fn flash_page(emu: &Emulator, at: usize, len: usize) -> Option<Vec<u8>> {
+    let saved = emu.lock().memory();
+    saved[8..]
+        .chunks(5 + 1024)
+        .find(|r| r[0] == 0 && r[1..5] == ((at / 1024) as u32).to_le_bytes())
+        .map(|r| r[5..5 + len].to_vec())
+}
+
+/// Replies that are lost, or late enough to turn up while a later frame waits
+/// for its own. A write reported done is on the keyboard, whatever the
+/// weather; one that isn't says so.
+#[test]
+#[ignore = "needs ND75_FIRMWARE"]
+fn lost_and_late_replies_never_pass_for_a_write() {
+    let seeds: u64 = std::env::var("ND75_SOAK").map_or(16, |v| v.parse().unwrap());
+    let b = board();
+    let firmware = b.firmware.clone();
+    let emu = Emulator::new(b.emu);
+    // No faster than a real one, so that "late" means late to the app too.
+    let stop = Arc::new(AtomicBool::new(false));
+    let runner = std::thread::spawn({
+        let (emu, stop) = (emu.clone(), stop.clone());
+        move || {
+            let began = std::time::Instant::now();
+            let base = emu.lock().millis();
+            while !stop.load(Ordering::Relaxed) {
+                let due = base + began.elapsed().as_millis() as u64;
+                {
+                    let mut e = emu.lock();
+                    let behind = due.saturating_sub(e.millis()).min(20);
+                    e.run_ms(behind);
+                }
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        }
+    });
+    let wait = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+    let chord = |key: Key| {
+        for (k, down) in [(FN, true), (key, true), (key, false), (FN, false)] {
+            emu.lock().key(slot(&firmware, k), down);
+            wait(80);
+        }
+        wait(5000);
+    };
+
+    let (control, screen) = emu.open();
+    let mut usb = Nd75Device::new(control, Some(screen));
+    let dir = std::env::temp_dir().join(format!("nd75-emu-late-{}", std::process::id()));
+    let path = dir.join("shadow.bin");
+    let _ = std::fs::remove_file(&path);
+    usb.set_shadow(Shadow::load(path.clone()));
+    usb.firmware_version().unwrap();
+    let base = usb.read_keymap_raw(Layer::Base).unwrap();
+    chord(R);
+
+    let mut air =
+        Nd75Device::new_radio(Dongle::over(emu.open_dongle()), Shadow::load(path.clone()));
+    air.firmware_version().unwrap();
+
+    let (mut done, mut failed) = (0, 0);
+    for seed in 1..=seeds {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let loss = (next(&mut rng) % 4) as u8;
+        let weather = Arc::new(AtomicBool::new(true));
+        let changes = std::thread::spawn({
+            let (emu, weather, mut rng) = (emu.clone(), weather.clone(), rng);
+            move || {
+                while weather.load(Ordering::Relaxed) {
+                    let late = [0, 0, 0, 0, 500, 700, 1500][next(&mut rng) as usize % 7];
+                    emu.lock().set_radio_conditions(Conditions {
+                        reply_delay_ms: late,
+                        loss_percent: loss,
+                        seed,
+                        ..Default::default()
+                    });
+                    std::thread::sleep(Duration::from_millis(30 + next(&mut rng) % 300));
+                }
+            }
+        });
+        let key = slot(&firmware, A);
+        let value = [2, 0, 4 + (seed % 26) as u8, 0];
+        let map = patch_slot(&base, key, value);
+        let mut page = factory_settings_page();
+        page[8] = 1 + (seed % 5) as u8;
+        let keymap = seed % 3 != 0;
+        let result = if keymap {
+            air.write_keymap_raw(Layer::Base, &map).map(|_| ())
+        } else {
+            air.write_settings_page(&page)
+        };
+        weather.store(false, Ordering::Relaxed);
+        changes.join().unwrap();
+        emu.lock().set_radio_conditions(Conditions::default());
+        wait(2000);
+        let held = if keymap {
+            flash_page(&emu, 0x9400, 576)
+        } else {
+            // A page like a new keyboard's isn't in what is saved.
+            flash_page(&emu, 0x9000, 28).or_else(|| Some(factory_settings_page()[..28].to_vec()))
+        };
+        let wanted: Vec<u8> = if keymap {
+            map.iter().flatten().copied().collect()
+        } else {
+            page[..28].to_vec()
+        };
+        match &result {
+            Ok(()) => {
+                done += 1;
+                assert_eq!(held, Some(wanted), "seed {seed}: reported done");
+            }
+            Err(e) => {
+                failed += 1;
+                assert!(e.to_string().contains("write it again"), "seed {seed}: {e}");
+                assert!(
+                    air.doubtful(if keymap { 0x10 } else { 0x16 }),
+                    "seed {seed}"
+                );
+                // Back in fair weather the same write goes through.
+                if keymap {
+                    air.write_keymap_raw(Layer::Base, &map).unwrap();
+                    assert_eq!(flash_page(&emu, 0x9400, 576), Some(wanted), "seed {seed}");
+                } else {
+                    air.write_settings_page(&page).unwrap();
+                }
+            }
+        }
+    }
+    println!("{done} written, {failed} reported as not confirmed");
+    stop.store(true, Ordering::Relaxed);
+    runner.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }

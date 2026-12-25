@@ -5,7 +5,7 @@ use nd75_emu::{find_firmware, Emu, Emulator, Memory};
 use nd75_protocol::keymap::{encode_binding, patch_slot, Layer9};
 use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep, StepKind};
 use nd75_protocol::tft::{rgba_to_rgb565, FRAME_BYTES};
-use nd75_protocol::{KeyBinding, Layer, Nd75Device};
+use nd75_protocol::{KeyBinding, Layer, Nd75Device, Packet, Result, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -345,4 +345,50 @@ fn memory_saved_by_the_old_8_mb_emulator_loads() {
     assert_eq!(e.flash_chip().len(), 16 << 20);
     assert_eq!(e.flash_chip()[PICTURE + 0x100], 9);
     assert_eq!(e.flash_chip()[0x7F_FD00], 9);
+}
+
+/// A screen interface that stops reporting after a few chunks.
+struct Deaf(Box<dyn Transport>, usize);
+
+impl Transport for Deaf {
+    fn send_feature(&mut self, p: &Packet) -> Result<()> {
+        self.0.send_feature(p)
+    }
+    fn receive_feature(&mut self) -> Result<Packet> {
+        self.0.receive_feature()
+    }
+    fn send_output(&mut self, data: &[u8]) -> Result<()> {
+        self.0.send_output(data)
+    }
+    fn read_input(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        if self.1 == 0 {
+            std::thread::sleep(timeout);
+            return Ok(None);
+        }
+        let got = self.0.read_input(timeout)?;
+        self.1 -= usize::from(got.is_some());
+        Ok(got)
+    }
+}
+
+/// The app gives up on a picture when something else is asked for. What comes
+/// next must not be lost on a keyboard still waiting for the rest.
+#[test]
+#[ignore = "needs ND75_FIRMWARE"]
+fn a_write_right_after_a_cancelled_picture() {
+    let f = firmware();
+    let slot = a_slot(&f);
+    let mut l = live(started(&f, None));
+    let map = l.remapped(slot);
+    let bytes = frame(0);
+    let (control, screen) = l.emu.open();
+    let mut d = Nd75Device::new(control, Some(Box::new(Deaf(screen, 5))));
+    d.firmware_version().unwrap();
+    let r = d.upload_image_cancel(&bytes, &[100], &mut |_, _| {}, &|| true);
+    assert!(r.unwrap_err().to_string().contains("cancelled"));
+    d.write_keymap_raw(Layer::Base, &map).unwrap();
+    assert_eq!(d.read_keymap_raw(Layer::Base).unwrap(), map);
+    l.device
+        .upload_image(&bytes, &[100], &mut |_, _| {})
+        .unwrap();
 }

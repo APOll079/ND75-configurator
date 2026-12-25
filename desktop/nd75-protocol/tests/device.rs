@@ -213,3 +213,14 @@ fn write_config_applies_terminator_and_sends_payload() {
     assert_eq!(m.sent[1][1], op::WRITE_CONFIG);
     assert_eq!((m.sent[2][62], m.sent[2][63]), (0xaa, 0x55));
 }
+
+#[test]
+fn a_reply_left_from_an_earlier_upload_does_not_count() {
+    let (_c, s, mut d) = setup();
+    // Came in after the last upload had given up.
+    s.lock().queue_input(vec![0; 64]);
+    let err = d
+        .upload_image(&[0u8; 100], &[0], &mut |_, _| {})
+        .unwrap_err();
+    assert!(err.to_string().contains("chunk 0"), "{err}");
+}

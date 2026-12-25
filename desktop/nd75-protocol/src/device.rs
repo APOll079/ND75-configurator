@@ -8,7 +8,7 @@ use crate::packet::{
 use crate::perkey::patch_perkey;
 use crate::rgb::{decode_rgb_state, encode_rgb_state, RgbState};
 use crate::settings_page::{
-    debounce_preset, factory_settings_page, flags, sleep_preset, with_debounce, with_flag,
+    damaged, debounce_preset, factory_settings_page, flags, sleep_preset, with_debounce, with_flag,
     with_sleep, Flag,
 };
 use crate::tft::{chunk_image, tft_begin_packet};
@@ -560,13 +560,13 @@ impl Nd75Device {
     fn read_settings_for_edit(&mut self) -> Result<Packet> {
         let mut page = self.read_settings_page()?;
         for _ in 0..3 {
-            if !page.iter().all(|&b| b == 0) && !settings_damaged(&page) {
+            if !page.iter().all(|&b| b == 0) && !damaged(&page) {
                 break;
             }
             ms(300);
             page = self.read_settings_page()?;
         }
-        Ok(if settings_damaged(&page) {
+        Ok(if damaged(&page) {
             factory_settings_page()
         } else {
             page
@@ -1152,12 +1152,6 @@ fn check_info(page: &Packet) -> Result<()> {
             "the keyboard's device info looks wrong".into(),
         ))
     }
-}
-
-/// Power lost while the settings page was written leaves 0xFF in it, or no
-/// end marker.
-fn settings_damaged(page: &Packet) -> bool {
-    !page.iter().all(|&b| b == 0) && (page[62..] == [0xff, 0xff] || page[..9].contains(&0xff))
 }
 
 /// A clock payload `secs` later, for a second try. Left alone across midnight

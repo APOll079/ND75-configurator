@@ -2105,6 +2105,32 @@ mod tests {
         t
     }
 
+    #[test]
+    fn a_damaged_layer_is_reset_whole() {
+        let l = layout(Variant::Iso);
+        let mut t = read_tab();
+        let mut base = default_base_layer();
+        base[3..].fill([0xff; 64]);
+        let damaged = Box::new(base);
+        t.on_read(Ok((damaged.clone(), Box::new(default_base_layer()))));
+        t.start_reset(&l);
+        assert!(matches!(
+            t.pending,
+            Some(Pending::Repair { layer: Layer::Base })
+        ));
+        let sent = std::cell::RefCell::new(None);
+        let p = t.pending.clone().unwrap();
+        t.start_write(p, &|c| {
+            if let Cmd::Write { change, .. } = c {
+                *sent.borrow_mut() = Some(change);
+            }
+        });
+        assert!(matches!(
+            sent.into_inner(),
+            Some(Change::Restore(t)) if *t == stock_layer()
+        ));
+    }
+
     /// Writes `p` and answers with what the keyboard then holds.
     fn write(t: &mut KeymapTab, l: &LayoutDef, p: Pending, spoil: bool) {
         t.send_write(p, &|_| {});

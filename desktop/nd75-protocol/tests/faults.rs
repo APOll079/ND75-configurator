@@ -99,3 +99,13 @@ fn every_write_waits_for_live_lighting() {
     assert_eq!(s.ops.len(), sent, "nothing was sent");
     assert!(s.violations.is_empty(), "{:?}", s.violations);
 }
+
+#[test]
+fn a_settings_page_left_half_erased_is_repaired_by_the_next_change() {
+    let (mut d, st) = device(&[]);
+    st.lock().unwrap().settings[..5].fill(0xff);
+    assert_eq!(d.set_debounce(4).unwrap(), 4);
+    let mut want = nd75_protocol::settings_page::factory_settings_page();
+    want[8] = 4;
+    assert_eq!(st.lock().unwrap().settings, want);
+}

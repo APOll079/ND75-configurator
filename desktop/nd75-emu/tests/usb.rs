@@ -1,13 +1,15 @@
 //! The USB cable with the real firmware: enumeration, unplugging, suspend and
 //! faults. Needs `ND75_FIRMWARE`; run with `-- --include-ignored`.
 
-use nd75_emu::{find_firmware, Emu, Emulator, UsbFault};
+use nd75_emu::{find_firmware, Emu, Emulator, Memory, UsbFault};
 use nd75_protocol::commands::op;
 use nd75_protocol::config::{time_sync_payload, ClockTime};
 use nd75_protocol::keymap::{patch_slot, raw_layer_problems, stock_layer, Layer9};
 use nd75_protocol::macros::{encode_macros, MacroStep, StepKind};
-use nd75_protocol::rgb::{RgbState, DEFAULT_RGB_STATE};
 use nd75_protocol::packet::{command_packet, command_packet_param};
+use nd75_protocol::perkey::{blank_perkey, patch_perkey};
+use nd75_protocol::rgb::{RgbState, DEFAULT_RGB_STATE};
+use nd75_protocol::settings_page::factory_settings_page;
 use nd75_protocol::{Error, Layer, Nd75Device, Packet, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -670,4 +672,228 @@ fn replugged_within_two_seconds_it_is_still_taking_page_data() {
     l.send(&command_packet(op::BEGIN_TX));
     // Stored, not acknowledged.
     assert_eq!(l.get()[3], 0);
+}
+
+/// A small generator, so that a failure can be run again from its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Keymap(Layer),
+    PerKey,
+    Macros,
+    Rgb,
+    Settings,
+    Clock,
+}
+
+impl Kind {
+    fn command(self) -> u8 {
+        match self {
+            Kind::Keymap(Layer::Base) => op::WRITE_KEYMAP_L0,
+            Kind::Keymap(Layer::Fn) => op::WRITE_KEYMAP_L1,
+            Kind::PerKey => op::WRITE_PERKEY,
+            Kind::Macros => op::WRITE_MACROS,
+            Kind::Rgb => op::WRITE_RGB_STATE,
+            Kind::Settings => op::WRITE_SETTINGS,
+            Kind::Clock => op::WRITE_CONFIG,
+        }
+    }
+
+    fn packets(self) -> u64 {
+        match self {
+            Kind::Keymap(_) | Kind::PerKey => 9,
+            Kind::Macros => 3,
+            _ => 1,
+        }
+    }
+
+    /// What the keyboard holds, as the app reads it. `None`: it can't make
+    /// sense of it (or there is nothing to read back).
+    fn read(self, d: &mut Nd75Device) -> Option<Vec<u8>> {
+        let flat = |p: &[Packet]| p.concat();
+        match self {
+            Kind::Keymap(l) => Some(flat(&d.read_keymap_raw(l).unwrap())),
+            Kind::PerKey => Some(flat(&d.read_perkey().unwrap())),
+            Kind::Macros => Some(flat(&d.read_macros().unwrap()[..3])),
+            Kind::Rgb => Some(d.read_raw(op::READ_RGB_STATE, 1).unwrap()[1].to_vec()),
+            Kind::Settings => Some(d.read_settings_page().unwrap().to_vec()),
+            Kind::Clock => None,
+        }
+    }
+
+    /// New content, different for every `n`, and the write of it.
+    fn write(self, d: &mut Nd75Device, n: u64) -> (Vec<u8>, nd75_protocol::Result<()>) {
+        let byte = (n % 250) as u8 + 1;
+        match self {
+            Kind::Keymap(l) => {
+                let mut page = stock_layer();
+                for s in 1..40 {
+                    page = patch_slot(&page, s, [2, 0, 4 + (byte % 26), 0]);
+                }
+                page = patch_slot(&page, 100, [2, 0, byte, 0]);
+                (page.concat(), d.write_keymap_raw(l, &page).map(|_| ()))
+            }
+            Kind::PerKey => {
+                let changes: Vec<_> = nd75_protocol::perkey::LED_SLOTS
+                    .iter()
+                    .map(|s| (*s, Some([byte, 2, 3])))
+                    .collect();
+                let page = patch_perkey(&blank_perkey(), &changes);
+                (page.concat(), d.write_perkey(&page))
+            }
+            Kind::Macros => {
+                let mut m = macros_of(8);
+                m.resize(3, [0; 64]);
+                m[2][60] = byte;
+                (m.concat(), d.write_macros(&m))
+            }
+            Kind::Rgb => {
+                let state = RgbState {
+                    brightness: byte % 5,
+                    speed: byte % 4,
+                    color: nd75_protocol::rgb::Color {
+                        r: byte,
+                        g: 0,
+                        b: 9,
+                    },
+                    ..DEFAULT_RGB_STATE
+                };
+                (
+                    nd75_protocol::rgb::encode_rgb_state(&state).to_vec(),
+                    d.set_rgb_state(&state),
+                )
+            }
+            Kind::Settings => {
+                let mut page = factory_settings_page();
+                page[20] = byte;
+                (page.to_vec(), d.write_settings_page(&page))
+            }
+            Kind::Clock => (Vec::new(), d.write_config(&clock())),
+        }
+    }
+}
+
+/// Hundreds of writes of every kind, each with one thing going wrong or none:
+/// a transfer lost, spoilt or slow, the cable pulled, the power cut. What the
+/// app is told is true, what is left is the old or the new content unless the
+/// app says it may be neither, and writing again always repairs it.
+///
+/// `ND75_SOAK` sets the number of writes, `ND75_SEED` the sequence.
+#[test]
+#[ignore = "needs ND75_FIRMWARE"]
+fn soak() {
+    let number = |name, or| std::env::var(name).map_or(or, |v| v.parse::<u64>().unwrap());
+    let (writes, seed) = (number("ND75_SOAK", 30), number("ND75_SEED", 1));
+    let l = Live::new();
+    let mut d = l.device();
+    let kinds = [
+        Kind::Keymap(Layer::Base),
+        Kind::Keymap(Layer::Fn),
+        Kind::PerKey,
+        Kind::Macros,
+        Kind::Rgb,
+        Kind::Settings,
+        Kind::Clock,
+    ];
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let (mut ok, mut unconfirmed, mut refused) = (0, 0, 0);
+    for n in 0..writes {
+        let kind = kinds[rng.below(kinds.len() as u64) as usize];
+        let old = kind.read(&mut d);
+        let data = rng.below(kind.packets()) as usize;
+        let slow = Duration::from_millis(2500);
+        let fault = match rng.below(16) {
+            0 => Some(UsbFault::LoseCommand(op::BEGIN_TX)),
+            1 => Some(UsbFault::LoseCommand(kind.command())),
+            2 => Some(UsbFault::LoseReply(kind.command())),
+            3 => Some(UsbFault::LoseCommand(op::END)),
+            4 => Some(UsbFault::LoseReply(op::END)),
+            5 => Some(UsbFault::LoseData(data)),
+            6 => Some(UsbFault::CorruptData(data)),
+            7 => Some(UsbFault::CableOut(data)),
+            8 => Some(UsbFault::SlowData(data, slow)),
+            _ => None,
+        };
+        // A power cut somewhere in the erasing or programming.
+        let cut = fault.is_none() && kind != Kind::Clock && rng.below(3) == 0;
+        if let Some(f) = fault {
+            l.emu.lock().arm_usb_fault(f);
+        }
+        if cut {
+            let bytes = rng.below(2 * 1024 + kind.packets() * 64);
+            l.emu
+                .lock()
+                .arm_power_cut(Memory::Processor, bytes as usize);
+        }
+        let cuts = l.emu.lock().power_cuts();
+        let flash = l.emu.lock().writes();
+        let (new, result) = kind.write(&mut d, n);
+        let struck = l.emu.lock().power_cuts() > cuts;
+        {
+            let mut e = l.emu.lock();
+            e.disarm_power_cut();
+            e.clear_usb_faults();
+        }
+        // Without anything wrong it is written once: two erases and the 72
+        // units of one page.
+        if fault.is_none() && !struck && matches!(kind, Kind::Keymap(_)) {
+            l.rest(100);
+            let n_ops = l.emu.lock().writes() - flash;
+            assert!(
+                n_ops <= 74,
+                "seed {seed}, write {n}: {n_ops} flash operations"
+            );
+        }
+        // Back on the bus, as the app reconnects.
+        let cable_out = !l.emu.lock().cable_plugged();
+        if cable_out {
+            l.emu.lock().plug_cable();
+        }
+        if cable_out || struck {
+            l.until("enumeration", |e| e.usb_info().is_some());
+            let cut_off = d.unsettled();
+            let (control, screen) = l.emu.open();
+            d = Nd75Device::new(control, Some(screen));
+            d.set_unsettled(cut_off);
+            d.firmware_version()
+                .unwrap_or_else(|e| panic!("seed {seed}, write {n}: reconnect: {e}"));
+        }
+        let what = format!("seed {seed}, write {n}, {kind:?}, {fault:?}, cut {struck}: {result:?}");
+        let held = kind.read(&mut d);
+        match &result {
+            Ok(()) => {
+                ok += 1;
+                if held.is_some() {
+                    assert_eq!(held, Some(new.clone()), "{what}");
+                }
+            }
+            Err(Error::Unfinished(_)) => {
+                unconfirmed += 1;
+                println!("not confirmed: {what}");
+                // Old, new or part written; the way out is to write again.
+                let (again, r) = kind.write(&mut d, n);
+                assert!(r.is_ok(), "{what}; again: {r:?}");
+                if let Some(held) = kind.read(&mut d) {
+                    assert_eq!(held, again, "{what}");
+                }
+            }
+            Err(_) => {
+                refused += 1;
+                // Then nothing was changed.
+                assert_eq!(held, old, "{what}");
+            }
+        }
+        assert_eq!(l.emu.lock().stopped(), None, "{what}");
+    }
+    println!("{writes} writes: {ok} done, {unconfirmed} not confirmed, {refused} not started");
 }

@@ -13,7 +13,7 @@ use nd75_protocol::keymap::{changed_slots, patch_slot, raw_layer_problems, Layer
 use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep};
 use nd75_protocol::perkey::{decode_perkey, LED_SLOTS};
 use nd75_protocol::rgb::RgbState;
-use nd75_protocol::settings_page::{debounce_preset, flags, sleep_preset, Flag};
+use nd75_protocol::settings_page::{damaged, debounce_preset, flags, sleep_preset, Flag};
 use nd75_protocol::shadow::Shadow;
 use nd75_protocol::tft::rgba_to_rgb565;
 use nd75_protocol::{Layer, Nd75Device, Packet};
@@ -511,8 +511,14 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                     });
                     emit(Event::Flags {
                         wrote: false,
-                        result: page.map(|p| flags(&p)),
+                        result: page.clone().map(|p| flags(&p)),
                     });
+                    if page.is_ok_and(|p| damaged(&p)) {
+                        emit(Event::Debounce {
+                            wrote: false,
+                            result: Err("The keyboard's settings are damaged: a write was cut off. Press Apply to write them again.".into()),
+                        });
+                    }
                     if d.is_radio() {
                         // The dongle poll below reports the percent instead.
                         battery_due = None;
@@ -578,8 +584,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
 /// unanswered while the keyboard is still starting up, so try a few times.
 fn read_settings_retry(d: &mut Nd75Device) -> Result<nd75_protocol::Packet, String> {
     let mut last = String::new();
-    // Over 2.4G this is the saved copy: no point asking again.
-    let tries = if d.is_radio() { 1 } else { 4 };
+    // Over 2.4G this is the saved copy: no point asking again. A USB read
+    // already tries twice, with a pause.
+    let tries = if d.is_radio() { 1 } else { 2 };
     for attempt in 0..tries {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(600));
@@ -1261,7 +1268,7 @@ pub(crate) fn apply_profile(
 mod tests {
     use super::*;
     use nd75_protocol::fake::FakeNd75;
-    use nd75_protocol::keymap::read_slot_bytes;
+    use nd75_protocol::keymap::{read_slot_bytes, stock_layer};
 
     fn device() -> (
         Nd75Device,
@@ -1461,6 +1468,25 @@ mod tests {
             e.starts_with("Web: keymap failed.") && e.contains("reads back differently"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_damaged_layer_can_only_be_replaced_whole() {
+        let (mut d, state) = device();
+        // Power went after three of the nine packets.
+        state.lock().unwrap().base[3..].fill([0xff; 64]);
+        let read = d.read_keymap_raw(Layer::Base).unwrap();
+        let change = Change::Slot {
+            slot: 1,
+            bytes: [2, 0, 4, 0],
+        };
+        let r = write(&mut d, Layer::Base, &read, change, &|_| {});
+        assert!(matches!(r, Err(e) if e.contains("looks wrong")));
+        assert_eq!(state.lock().unwrap().writes_base, 0);
+        let stock = Box::new(stock_layer());
+        let w = write(&mut d, Layer::Base, &read, Change::Restore(stock), &|_| {}).unwrap();
+        assert_eq!(*w.after, stock_layer());
+        assert_eq!(state.lock().unwrap().base, stock_layer());
     }
 
     #[test]
