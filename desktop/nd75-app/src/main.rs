@@ -325,6 +325,7 @@ impl App {
                     self.keymap.on_written(r, &self.layout, self.legends)
                 }
                 Event::UploadProgress(sent, total) => self.screen.on_progress(sent, total),
+                Event::UploadStopped => self.screen.on_stopped(),
                 Event::Done {
                     what: "screen",
                     result,

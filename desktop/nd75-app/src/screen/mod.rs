@@ -348,6 +348,11 @@ impl Job {
     }
 }
 
+#[cfg(test)]
+pub fn default_theme() -> &'static str {
+    THEMES[DEFAULT_THEME].id
+}
+
 /// Shown on the Screen tab over 2.4G.
 pub const WIRELESS_NOTE: &str = "Nothing here can be sent over 2.4G. Use the cable.";
 
@@ -533,7 +538,11 @@ impl ScreenTab {
         let mode = self.mode.job_mode()?;
         let filled = |s: &str| !s.trim().is_empty();
         let ready = match mode {
-            JobMode::Weather => self.place.is_some(),
+            // The place looked up has to be the one that is typed.
+            JobMode::Weather => self
+                .place
+                .as_ref()
+                .is_some_and(|p| p.query == self.location.trim()),
             JobMode::Calendar => filled(&self.x.calendar),
             JobMode::Mail => filled(&self.x.mail),
         };
@@ -547,14 +556,22 @@ impl ScreenTab {
             .position(|t| t.id == job.theme)
             .unwrap_or(DEFAULT_THEME);
         self.inverted = job.inverted;
+        self.use_custom = job.custom.is_some();
         if let Some(c) = job.custom {
             self.custom = c;
-            self.use_custom = true;
         }
-        self.location = job.location.clone();
+        self.picking = None;
+        // Saved before a place or path was filled in: keep what is there.
+        let keep = |to: &mut String, from: &str| {
+            if !from.is_empty() {
+                from.clone_into(to);
+            }
+        };
+        keep(&mut self.location, &job.location);
+        keep(&mut self.x.calendar, &job.x.calendar);
+        keep(&mut self.x.mail, &job.x.mail);
         self.unit = job.unit;
         self.page = job.page;
-        self.x = job.x.clone();
         self.animate_send = job.animate;
         self.dirty = true;
     }
@@ -568,7 +585,12 @@ impl ScreenTab {
 
     /// Carry on where the background helper was, with "Keep it up to date" on.
     pub fn resume(&mut self, ctx: &Context, job: &Job) {
+        // Only a weather job knows about the page and the animation.
+        let mine = (self.page, self.animate_send);
         self.apply(job);
+        if job.mode != JobMode::Weather {
+            (self.page, self.animate_send) = mine;
+        }
         self.mode = job.mode.mode();
         self.keeping = Some(job.clone());
         self.start_fetch(ctx);
@@ -649,7 +671,9 @@ impl ScreenTab {
                 self.custom
             }
         } else {
-            colors_at(self.theme(), self.inverted, self.phase)
+            // Sent as one picture, it is the theme's first colours.
+            let phase = if self.animating() { self.phase } else { 0.0 };
+            colors_at(self.theme(), self.inverted, phase)
         }
     }
 
@@ -751,6 +775,9 @@ impl ScreenTab {
         self.mode = mode;
         self.status = Status::None;
         self.dirty = true;
+        // What was still waiting to be sent belongs to the screen just left.
+        self.push_after_picture = false;
+        self.push_after_weather = false;
         self.live = Live::new();
         if mode == Mode::Weather {
             self.start_weather(ctx, false);
@@ -783,32 +810,41 @@ impl ScreenTab {
         });
     }
 
-    fn poll(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
-        if let Some(rx) = &self.weather_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.weather_rx = None;
-                self.weather_busy = false;
-                self.dirty = true;
-                let push = std::mem::take(&mut self.push_after_weather);
-                match res {
-                    Ok((data, place)) => {
-                        self.weather = WeatherState::Ok(data);
-                        self.place = Some(place);
-                        if push && self.mode == Mode::Weather {
-                            self.push_widget(send);
-                        }
-                    }
-                    Err(e) => {
-                        self.weather = WeatherState::Err(e.clone());
-                        if push {
-                            self.status = Status::Error(e);
-                        }
-                    }
-                }
-                if std::mem::take(&mut self.refetch_weather) {
-                    self.start_weather(ctx, false);
+    fn on_weather(&mut self, ctx: &Context, res: WeatherResult, send: &dyn Fn(Cmd)) {
+        self.weather_rx = None;
+        self.weather_busy = false;
+        self.dirty = true;
+        // The place or unit changed while this was on its way.
+        if std::mem::take(&mut self.refetch_weather) {
+            self.start_weather(ctx, false);
+            return;
+        }
+        let push = std::mem::take(&mut self.push_after_weather);
+        match res {
+            Ok((data, place)) => {
+                self.weather = WeatherState::Ok(data);
+                self.place = Some(place);
+                if push && self.mode == Mode::Weather {
+                    self.push_widget(send);
                 }
             }
+            Err(e) => {
+                // Another place than the one now typed is not it.
+                let typed = self.location.trim();
+                if self.place.as_ref().is_some_and(|p| p.query != typed) {
+                    self.place = None;
+                }
+                self.weather = WeatherState::Err(e.clone());
+                if push {
+                    self.status = Status::Error(e);
+                }
+            }
+        }
+    }
+
+    fn poll(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
+        if let Some(res) = self.weather_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.on_weather(ctx, res, send);
         }
         if let Some(rx) = &self.picture_rx {
             if let Ok(res) = rx.try_recv() {
@@ -826,11 +862,16 @@ impl ScreenTab {
                         }
                         self.picture = Some(p);
                         self.status = Status::None;
-                        if std::mem::take(&mut self.push_after_picture) {
+                        if std::mem::take(&mut self.push_after_picture)
+                            && self.mode == Mode::Picture
+                        {
                             self.push_picture(send);
                         }
                     }
-                    Err(e) => self.status = Status::Error(e),
+                    Err(e) => {
+                        self.forget_pending_picture();
+                        self.status = Status::Error(e);
+                    }
                 }
             }
         }
@@ -846,7 +887,20 @@ impl ScreenTab {
 
     // ---- picture -------------------------------------------------------
 
+    /// Drop the edit, name and sending that wait for a file being read.
+    fn forget_pending_picture(&mut self) {
+        self.pending_edit = None;
+        self.pending_name = None;
+        self.push_after_picture = false;
+    }
+
+    /// Open a file the user chose.
     fn load_picture(&mut self, ctx: &Context, path: PathBuf) {
+        self.forget_pending_picture();
+        self.read_picture(ctx, path);
+    }
+
+    fn read_picture(&mut self, ctx: &Context, path: PathBuf) {
         self.status = Status::None;
         let (tx, rx) = channel();
         self.picture_rx = Some(rx);
@@ -904,6 +958,7 @@ impl ScreenTab {
                     path: p.path.to_string_lossy().into_owned(),
                     name: p.name.clone(),
                     edit: p.edit,
+                    data: p.original.clone(),
                 }),
         }
     }
@@ -913,13 +968,14 @@ impl ScreenTab {
         self.restore(ctx, &saved.settings);
         self.live = Live::new();
         self.status = Status::None;
+        self.forget_pending_picture();
         if let Some(p) = &saved.picture {
             self.mode = Mode::Picture;
             self.pending_edit = Some(p.edit);
             self.pending_name = Some(p.name.clone());
             self.push_after_picture = push;
             let path = self.history.resolve(p);
-            self.load_picture(ctx, path);
+            self.read_picture(ctx, path);
         }
     }
 
@@ -927,6 +983,8 @@ impl ScreenTab {
         let Some(item) = self.history.items.iter().find(|i| i.id == id).cloned() else {
             return;
         };
+        // Like Show on keyboard, this replaces what was being kept up to date.
+        self.stop_before_sending(send);
         self.apply_saved(ctx, &item.saved, true);
         if item.saved.picture.is_none() {
             self.show_on_keyboard(ctx, send);
@@ -959,7 +1017,7 @@ impl ScreenTab {
                         delete = Some(p.name.clone());
                     }
                     if theme::quiet(ui, "Apply", true).clicked() {
-                        apply = Some(p.saved.clone());
+                        apply = Some(p.name.clone());
                     }
                     rest_of_row(ui, &p.name);
                 });
@@ -968,7 +1026,7 @@ impl ScreenTab {
         if let Some(name) = delete {
             self.presets.remove(&name);
         }
-        if let Some(saved) = apply {
+        if let Some(saved) = apply.and_then(|name| self.presets.saved(&name)) {
             self.apply_saved(ctx, &saved, false);
         }
     }
@@ -976,6 +1034,7 @@ impl ScreenTab {
     fn history_section(&mut self, ui: &mut Ui, ctx: &Context) {
         theme::heading(ui, "History");
         let mut remove = None;
+        let can_send = !self.busy() && !self.wireless;
         for item in &self.history.items {
             if !self.thumbs.contains_key(&item.id) {
                 if let Ok(img) = image::open(self.history.thumb_file(item.id)) {
@@ -1002,7 +1061,7 @@ impl ScreenTab {
                     if theme::quiet(ui, "Remove", true).clicked() {
                         remove = Some(item.id);
                     }
-                    if theme::quiet(ui, "Send again", true).clicked() {
+                    if theme::quiet(ui, "Send again", can_send).clicked() {
                         self.resend = Some(item.id);
                     }
                     let at = DateTime::from_timestamp(item.at, 0)
@@ -1066,10 +1125,18 @@ impl ScreenTab {
         });
     }
 
+    /// End "Keep updated" before an upload, so it can't come after it.
+    fn stop_before_sending(&mut self, send: &dyn Fn(Cmd)) {
+        self.keeping = None;
+        if self.kept.take().is_some() {
+            send(Cmd::Keep(None));
+        }
+    }
+
     /// "Show on keyboard" for the current mode.
     fn show_on_keyboard(&mut self, ctx: &Context, send: &dyn Fn(Cmd)) {
         // Showing something once replaces what was being kept up to date.
-        self.keeping = None;
+        self.stop_before_sending(send);
         match self.mode {
             Mode::Picture => self.push_picture(send),
             Mode::Draw => self.push_draw(send),
@@ -1084,7 +1151,7 @@ impl ScreenTab {
     }
 
     fn busy(&self) -> bool {
-        self.sending.is_some() || self.push_after_weather
+        self.sending.is_some() || self.push_after_weather || self.push_after_picture
     }
 
     /// Called every frame, on every tab. The updates themselves run on the
@@ -1106,6 +1173,11 @@ impl ScreenTab {
 
     pub fn on_progress(&mut self, sent: usize, total: usize) {
         self.sending = Some((sent, total));
+    }
+
+    /// An update gave way to something else before it was through.
+    pub fn on_stopped(&mut self) {
+        self.sending = None;
     }
 
     pub fn on_done(&mut self, result: Result<(), String>) {
@@ -1139,7 +1211,8 @@ impl ScreenTab {
             Mode::Calendar => !self.x.calendar.trim().is_empty(),
             Mode::Mail => !self.x.mail.trim().is_empty(),
         };
-        if theme::primary(ui, "Show on keyboard", can && !self.busy()).clicked() {
+        let can = can && !self.busy() && !self.wireless;
+        if theme::primary(ui, "Show on keyboard", can).clicked() {
             self.show_on_keyboard(ctx, send);
         }
     }
@@ -1185,9 +1258,9 @@ impl ScreenTab {
             if now.duration_since(self.last_phase) >= Duration::from_millis(50) {
                 self.phase = (self.phase + 0.012) % 1.0;
                 self.last_phase = now;
-                self.dirty |= self.animated();
+                self.dirty |= self.animating();
             }
-            if self.animated() {
+            if self.animating() {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
@@ -1522,7 +1595,7 @@ impl ScreenTab {
                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && !self.path_input.trim().is_empty()
                 {
-                    let path = PathBuf::from(self.path_input.trim());
+                    let path = sources::expand(&self.path_input);
                     self.load_picture(ctx, path);
                 }
                 if theme::secondary(ui, "Browse", !loading && self.file_rx.is_none()).clicked() {
@@ -1613,7 +1686,8 @@ impl ScreenTab {
         theme::row(ui, "Custom", |ui| {
             if self.swatch(ui, &own, self.use_custom) && !self.use_custom {
                 // Start from the colours picked so far.
-                self.custom = colors_at(self.theme(), false, self.phase);
+                let phase = if self.animating() { self.phase } else { 0.0 };
+                self.custom = colors_at(self.theme(), false, phase);
                 self.use_custom = true;
                 self.dirty = true;
             }
@@ -1641,7 +1715,9 @@ impl ScreenTab {
                 self.dirty = true;
             }
             if self.mode_can_animate() && self.animated() {
-                theme::check(ui, &mut self.animate_send, "Send as animation");
+                if theme::check(ui, &mut self.animate_send, "Send as animation").changed() {
+                    self.dirty = true;
+                }
             }
         });
     }
@@ -1726,7 +1802,12 @@ impl ScreenTab {
             let job = self.current_job();
             let running = job.is_some() && job == self.keeping;
             if !running
-                && theme::secondary(ui, "Keep updated", job.is_some() && !self.busy()).clicked()
+                && theme::secondary(
+                    ui,
+                    "Keep updated",
+                    job.is_some() && !self.busy() && !self.wireless,
+                )
+                .clicked()
             {
                 self.keeping = job;
                 self.status = Status::None;
@@ -1956,12 +2037,202 @@ mod tests {
         a.mode = Mode::Text;
         a.theme = 0;
         a.x.calendar.clear();
-        let preset = a.presets.items[0].saved.clone();
+        let preset = a.presets.saved("Focus").unwrap();
         a.apply_saved(&ctx, &preset, false);
         assert!(a.mode == Mode::Calendar);
         assert_eq!((a.theme, a.x.calendar.as_str()), (4, "~/c.ics"));
         let b = ScreenTab::with_dir(dir.clone());
         assert_eq!(b.presets.items[0].name, "Focus");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tab(tag: &str) -> (ScreenTab, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nd75-tab-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (ScreenTab::with_dir(dir.clone()), dir)
+    }
+
+    /// Read files in the background until nothing is being read.
+    fn read_files(t: &mut ScreenTab, ctx: &Context, send: &dyn Fn(Cmd)) {
+        while t.picture_rx.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+            t.poll(ctx, send);
+        }
+    }
+
+    fn png(path: &std::path::Path) {
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([9, 99, 199, 255]))
+            .save(path)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_missing_picture_does_not_send_the_next_one() {
+        let ctx = Context::default();
+        let (mut t, dir) = tab("gone");
+        let sent = std::cell::Cell::new(0);
+        let send = |c: Cmd| {
+            if matches!(c, Cmd::Upload { .. }) {
+                sent.set(sent.get() + 1);
+            }
+        };
+        let mut s = t.saved();
+        s.picture = Some(PictureRef {
+            path: dir.join("gone.png").to_string_lossy().into_owned(),
+            name: "old name".into(),
+            edit: picture::Edit {
+                turns: 1,
+                ..Default::default()
+            },
+            data: None,
+        });
+        t.apply_saved(&ctx, &s, true);
+        read_files(&mut t, &ctx, &send);
+        assert!(matches!(t.status, Status::Error(_)));
+        png(&dir.join("other.png"));
+        t.load_picture(&ctx, dir.join("other.png"));
+        read_files(&mut t, &ctx, &send);
+        let p = t.picture.as_ref().unwrap();
+        assert_eq!(
+            (p.name.as_str(), p.edit.turns, sent.get()),
+            ("other.png", 0, 0)
+        );
+        // Leaving for another screen while a picture is read sends nothing.
+        let again = t.saved();
+        t.apply_saved(&ctx, &again, true);
+        t.choose_mode(&ctx, Mode::Text);
+        read_files(&mut t, &ctx, &send);
+        assert_eq!(sent.get(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sending_a_picture_again_ends_keep_updated() {
+        let ctx = Context::default();
+        let (mut t, dir) = tab("keep-pic");
+        let cmds = std::cell::RefCell::new(Vec::new());
+        let send = |c: Cmd| {
+            cmds.borrow_mut().push(match c {
+                Cmd::Keep(None) => "stop",
+                Cmd::Keep(Some(_)) => "keep",
+                Cmd::Upload { .. } => "upload",
+                _ => "other",
+            })
+        };
+        png(&dir.join("p.png"));
+        t.mode = Mode::Picture;
+        t.load_picture(&ctx, dir.join("p.png"));
+        read_files(&mut t, &ctx, &send);
+        t.push_picture(&send);
+        t.on_done(Ok(()));
+        t.mode = Mode::Mail;
+        t.x.mail = dir.to_string_lossy().into_owned();
+        t.keeping = t.current_job();
+        t.tick(&ctx, &send);
+        cmds.borrow_mut().clear();
+        t.resend_item(&ctx, t.history.items[0].id, &send);
+        read_files(&mut t, &ctx, &send);
+        t.tick(&ctx, &send);
+        assert!(t.keeping.is_none());
+        assert_eq!(*cmds.borrow(), ["stop", "upload"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn weather(temp: i32) -> WeatherData {
+        WeatherData {
+            temp,
+            feels_like: temp,
+            high: temp,
+            low: temp,
+            code: 0,
+            place: "Somewhere".into(),
+            wind: None,
+            wind_unit: "KM/H",
+            rain: None,
+            days: Vec::new(),
+        }
+    }
+
+    fn place(query: &str) -> Place {
+        Place {
+            query: query.into(),
+            lat: 0.0,
+            lng: 0.0,
+            label: query.into(),
+        }
+    }
+
+    #[test]
+    fn only_the_place_that_is_typed_is_sent() {
+        let ctx = Context::default();
+        let (mut t, dir) = tab("city");
+        let sent = std::cell::Cell::new(0);
+        let send = |c: Cmd| {
+            if matches!(c, Cmd::Upload { .. }) {
+                sent.set(sent.get() + 1);
+            }
+        };
+        t.mode = Mode::Weather;
+        t.location = "Berlin".into();
+        t.on_weather(&ctx, Ok((weather(3), place("Berlin"))), &send);
+        assert_eq!(t.current_job().unwrap().location, "Berlin");
+        // Typed but not looked up yet.
+        t.location = "Berln".into();
+        assert!(t.current_job().is_none());
+        t.on_weather(&ctx, Err("Couldn't find it".into()), &send);
+        assert!(t.current_job().is_none());
+        assert_eq!(t.job_for(JobMode::Weather).location, "");
+        // The same place failing for a while is still that place.
+        t.location = "Berlin".into();
+        t.place = Some(place("Berlin"));
+        t.on_weather(&ctx, Err("Couldn't reach it".into()), &send);
+        assert!(t.current_job().is_some());
+        // Show pressed for a new place while the old one is still coming.
+        t.location = "Oslo".into();
+        (t.weather_busy, t.refetch_weather, t.push_after_weather) = (true, true, true);
+        t.on_weather(&ctx, Ok((weather(3), place("Berlin"))), &send);
+        assert_eq!(sent.get(), 0);
+        assert!(t.push_after_weather && t.weather_busy);
+        t.on_weather(&ctx, Ok((weather(-2), place("Oslo"))), &send);
+        assert_eq!(sent.get(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preset_brings_its_own_colours() {
+        let ctx = Context::default();
+        let (mut t, dir) = tab("own-colours");
+        t.theme = 2;
+        t.presets.put("Theme", t.saved());
+        t.use_custom = true;
+        t.custom.bg = [1, 2, 3];
+        t.presets.put("Mine", t.saved());
+        let theme = t.presets.saved("Theme").unwrap();
+        t.x.calendar = "kept.ics".into();
+        t.apply_saved(&ctx, &theme, false);
+        assert!(!t.use_custom);
+        assert_eq!((t.theme, t.x.calendar.as_str()), (2, "kept.ics"));
+        t.custom.bg = [0; 3];
+        t.apply_saved(&ctx, &t.presets.saved("Mine").unwrap(), false);
+        assert!(t.use_custom);
+        assert_eq!(t.custom.bg, [1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_preview_of_a_still_theme_is_what_is_sent() {
+        let (mut t, dir) = tab("still");
+        t.theme = animated_theme();
+        t.phase = 0.4;
+        let shown = t.render().unwrap().rgba;
+        assert_eq!(shown, t.frames().unwrap().0.rgba);
+        t.phase = 0.7;
+        assert_eq!(t.render().unwrap().rgba, shown);
+        // The weather that "Keep updated" draws has the same colours.
+        assert_eq!(t.colors(), t.job_for(JobMode::Weather).colors());
+        t.animate_send = true;
+        assert_ne!(t.render().unwrap().rgba, shown);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -233,6 +233,8 @@ pub enum Event {
     Read(Result<(Box<Layer9>, Box<Layer9>), String>),
     Step(Source, &'static str),
     Wrote(Source, Result<Written, String>),
+    /// A "Keep updated" upload gave way to a command.
+    UploadStopped,
     /// Screen upload progress: chunks sent, total chunks.
     UploadProgress(usize, usize),
     /// Battery bucket 0..=5; None when the keyboard didn't answer.
@@ -942,6 +944,7 @@ impl Keeper {
         };
         if result.is_err() && busy() {
             // Gave way to a command; try again right after it.
+            emit(Event::UploadStopped);
             self.due = Some(Instant::now() + Duration::from_secs(1));
             return;
         }
@@ -1246,6 +1249,41 @@ mod tests {
     ) {
         let (c, s, state) = FakeNd75::new();
         (Nd75Device::new(c, Some(s)), state)
+    }
+
+    /// A screen that never asks for the next chunk.
+    struct Silent;
+    impl nd75_protocol::Transport for Silent {
+        fn send_feature(&mut self, _: &Packet) -> nd75_protocol::Result<()> {
+            Ok(())
+        }
+        fn receive_feature(&mut self) -> nd75_protocol::Result<Packet> {
+            Err(nd75_protocol::Error::NotFound)
+        }
+        fn send_output(&mut self, _: &[u8]) -> nd75_protocol::Result<()> {
+            Ok(())
+        }
+        fn read_input(&mut self, _: Duration) -> nd75_protocol::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn an_update_that_gives_way_says_so() {
+        let (c, _, _) = FakeNd75::new();
+        let mut d = Nd75Device::new(c, Some(Box::new(Silent)));
+        let job = Job::from_json(&format!(
+            r#"{{"mode":"mail","theme":"{}","mail":"/x"}}"#,
+            screen::default_theme()
+        ))
+        .expect("a job");
+        let mut keep = Keeper::default();
+        keep.set(Some(job));
+        let events = std::cell::RefCell::new(Vec::new());
+        let emit = |e: Event| events.borrow_mut().push(e);
+        keep.run(Some(&mut d), &emit, &|| true);
+        let events = events.into_inner();
+        assert!(matches!(events.last(), Some(Event::UploadStopped)));
     }
 
     #[test]

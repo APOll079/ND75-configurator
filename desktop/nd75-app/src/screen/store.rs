@@ -4,12 +4,36 @@ use super::picture::Edit;
 use super::raster::{H, W};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// How many sends are kept.
 pub const KEEP: usize = 20;
-/// Pictures bigger than this are not copied into the history.
-const MAX_COPY: u64 = 8 * 1024 * 1024;
+/// Pictures bigger than this are not copied.
+pub const MAX_COPY: u64 = 8 * 1024 * 1024;
 const THUMB: (u32, u32) = (54, 96);
+
+/// Put a copy of the picture at `dir`/`name` (plus its extension) and point
+/// at that, relative to `base`. Left as it was when that can't be done.
+fn keep_copy(p: &mut PictureRef, base: &Path, sub: &str, name: &str) {
+    let data = p.data.take();
+    let src = PathBuf::from(&p.path);
+    let ext = src
+        .extension()
+        .map_or("img".into(), |e| e.to_string_lossy().into_owned());
+    let kept = format!("{sub}{name}.{ext}");
+    let to = base.join(&kept);
+    let _ = to.parent().map(std::fs::create_dir_all);
+    let done = match data {
+        Some(d) => std::fs::write(&to, d.as_slice()).is_ok(),
+        None => {
+            let small = std::fs::metadata(&src).is_ok_and(|m| m.len() <= MAX_COPY);
+            src.is_absolute() && small && std::fs::copy(&src, &to).is_ok()
+        }
+    };
+    if done {
+        p.path = kept;
+    }
+}
 
 pub fn data_dir() -> PathBuf {
     crate::paths::data_dir()
@@ -22,6 +46,9 @@ pub struct PictureRef {
     pub path: String,
     pub name: String,
     pub edit: Edit,
+    /// The file as it was read, to copy from even when it is gone by now.
+    /// Not written to the list.
+    pub data: Option<Arc<Vec<u8>>>,
 }
 
 /// Enough to show the same thing again: the Screen tab's settings, and the
@@ -55,6 +82,7 @@ impl Saved {
                     .unwrap_or("picture")
                     .to_owned(),
                 edit: Edit::from_json(&v["picture"]["edit"]),
+                data: None,
             }),
         })
     }
@@ -141,15 +169,7 @@ impl History {
         let id = id.max(self.items.first().map_or(0, |i| i.id + 1));
         let _ = std::fs::create_dir_all(&self.dir);
         if let Some(p) = &mut saved.picture {
-            let src = PathBuf::from(&p.path);
-            let ext = src
-                .extension()
-                .map_or("img".into(), |e| e.to_string_lossy().into_owned());
-            let kept = format!("{id}-src.{ext}");
-            let small = std::fs::metadata(&src).is_ok_and(|m| m.len() <= MAX_COPY);
-            if src.is_absolute() && small && std::fs::copy(&src, self.dir.join(&kept)).is_ok() {
-                p.path = kept;
-            }
+            keep_copy(p, &self.dir, "", &format!("{id}-src"));
         }
         if let Some(img) = image::RgbaImage::from_raw(W as u32, H as u32, rgba.to_vec()) {
             let t = image::imageops::resize(
@@ -206,6 +226,9 @@ pub struct Presets {
     pub items: Vec<Preset>,
 }
 
+/// Where presets keep their pictures, next to the list.
+const PRESET_PICTURES: &str = "presets/";
+
 impl Presets {
     pub fn load(path: PathBuf) -> Self {
         let items = std::fs::read_to_string(&path)
@@ -225,7 +248,34 @@ impl Presets {
                 )
             })
             .unwrap_or_default();
-        Self { path, items }
+        let mut presets = Self { path, items };
+        presets.own_the_pictures();
+        presets
+    }
+
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
+    /// Presets saved before they had copies may point into the history,
+    /// which drops its files.
+    fn own_the_pictures(&mut self) {
+        let dir = self.dir().to_owned();
+        let history = dir.join("history");
+        let mut moved = false;
+        for i in 0..self.items.len() {
+            let Some(p) = &mut self.items[i].saved.picture else {
+                continue;
+            };
+            if Path::new(&p.path).starts_with(&history) {
+                let before = p.path.clone();
+                keep_copy(p, &dir, PRESET_PICTURES, &unique(i));
+                moved |= p.path != before;
+            }
+        }
+        if moved {
+            self.save();
+        }
     }
 
     fn save(&self) {
@@ -241,20 +291,59 @@ impl Presets {
         write_json(&self.path, &Value::Array(list));
     }
 
-    /// Add a preset, or replace the one with the same name.
-    pub fn put(&mut self, name: &str, saved: Saved) {
+    /// A preset's settings with its picture where it can be opened.
+    pub fn saved(&self, name: &str) -> Option<Saved> {
+        let mut s = self.items.iter().find(|p| p.name == name)?.saved.clone();
+        if let Some(p) = &mut s.picture {
+            p.path = self.dir().join(&p.path).to_string_lossy().into_owned();
+        }
+        Some(s)
+    }
+
+    /// Add a preset, or replace the one with the same name. Its picture is
+    /// copied, so it lasts as long as the preset.
+    pub fn put(&mut self, name: &str, mut saved: Saved) {
         let name = name.trim().to_owned();
-        match self.items.iter_mut().find(|p| p.name == name) {
-            Some(p) => p.saved = saved,
-            None => self.items.push(Preset { name, saved }),
+        if let Some(p) = &mut saved.picture {
+            let n = unique(self.items.len());
+            keep_copy(p, self.dir(), PRESET_PICTURES, &n);
+        }
+        let old = match self.items.iter_mut().find(|p| p.name == name) {
+            Some(p) => Some(std::mem::replace(&mut p.saved, saved)),
+            None => {
+                self.items.push(Preset { name, saved });
+                None
+            }
+        };
+        if let Some(old) = old {
+            self.delete_copy(&old);
         }
         self.save();
     }
 
     pub fn remove(&mut self, name: &str) {
-        self.items.retain(|p| p.name != name);
-        self.save();
+        if let Some(i) = self.items.iter().position(|p| p.name == name) {
+            let old = self.items.remove(i);
+            self.delete_copy(&old.saved);
+            self.save();
+        }
     }
+
+    fn delete_copy(&self, s: &Saved) {
+        if let Some(p) = &s.picture {
+            if p.path.starts_with(PRESET_PICTURES) {
+                let _ = std::fs::remove_file(self.dir().join(&p.path));
+            }
+        }
+    }
+}
+
+/// A file name no preset picture has yet.
+fn unique(i: usize) -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{t}-{i}")
 }
 
 #[cfg(test)]
@@ -332,6 +421,7 @@ mod tests {
             path: src.to_string_lossy().into_owned(),
             name: "original.png".into(),
             edit,
+            data: None,
         });
         h.add("pic".into(), s, &frame(), 5, 7);
         let item = h.items[0].clone();
@@ -357,6 +447,7 @@ mod tests {
             path: "/nonexistent/x.png".into(),
             name: "x".into(),
             edit: Edit::default(),
+            data: None,
         });
         h.add("x".into(), s, &frame(), 1, 1);
         assert_eq!(
@@ -383,6 +474,56 @@ mod tests {
         let last = Presets::load(path);
         assert_eq!(last.items.len(), 1);
         assert_eq!(last.items[0].name, "Night");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presets_keep_their_own_copy_of_a_picture() {
+        let dir = tmp("pre-pic");
+        std::fs::create_dir_all(dir.join("history")).unwrap();
+        let from_history = dir.join("history/7-src.png");
+        std::fs::write(&from_history, b"picture").unwrap();
+        let with = |path: &Path, data: Option<&[u8]>| {
+            let mut s = saved("picture");
+            s.picture = Some(PictureRef {
+                path: path.to_string_lossy().into_owned(),
+                name: "p".into(),
+                edit: Edit::default(),
+                data: data.map(|d| Arc::new(d.to_vec())),
+            });
+            s
+        };
+        let open = |p: &Presets, name: &str| {
+            std::fs::read(p.saved(name).unwrap().picture.unwrap().path).ok()
+        };
+        let mut p = Presets::load(dir.join("presets.json"));
+        p.put("a", with(&from_history, None));
+        // The file is gone already, but was read while it was there.
+        p.put("b", with(&dir.join("gone.png"), Some(b"read before")));
+        std::fs::remove_file(&from_history).unwrap();
+        let mut again = Presets::load(dir.join("presets.json"));
+        assert_eq!(open(&again, "a").unwrap(), b"picture");
+        assert_eq!(open(&again, "b").unwrap(), b"read before");
+        // Saving over and deleting take the old copy along.
+        let count = || std::fs::read_dir(dir.join("presets")).unwrap().count();
+        assert_eq!(count(), 2);
+        let same = again.saved("a").unwrap();
+        again.put("a", same);
+        assert_eq!(
+            (count(), open(&again, "a").unwrap()),
+            (2, b"picture".to_vec())
+        );
+        again.remove("a");
+        again.remove("b");
+        assert_eq!(count(), 0);
+        // One saved by an older version, pointing into the history.
+        std::fs::write(&from_history, b"old").unwrap();
+        let list = serde_json::json!([{"name": "o", "settings": {},
+            "picture": {"path": from_history, "name": "p", "edit": {}}}]);
+        std::fs::write(dir.join("presets.json"), list.to_string()).unwrap();
+        let old = Presets::load(dir.join("presets.json"));
+        std::fs::remove_file(&from_history).unwrap();
+        assert_eq!(open(&old, "o").unwrap(), b"old");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
