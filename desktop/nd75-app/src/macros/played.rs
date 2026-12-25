@@ -7,12 +7,14 @@ use nd75_data::layout::{layout, Variant};
 use nd75_data::legends::LegendSet;
 use nd75_data::typing::text_to_steps;
 use nd75_emu::{find_firmware, Emu, Emulator};
+use nd75_protocol::dongle::Dongle;
 use nd75_protocol::keymap::{patch_slot, Layer9};
 use nd75_protocol::macros::{
     decode_macros, encoded_len, packets_needed, MacroStep, RunMode, StepKind, MAX_PACKETS,
     MAX_STEPS,
 };
 use nd75_protocol::perkey::led_slot;
+use nd75_protocol::shadow::Shadow;
 use nd75_protocol::{Layer, Nd75Device};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,6 +83,15 @@ impl Board {
         }
         self.device.write_keymap_raw(Layer::Base, &map).unwrap();
         self.emu.lock().run_ms(100);
+    }
+
+    /// Fn and a key, as on the keyboard.
+    fn chord(&self, label: &str) {
+        for (l, down) in [("FN", true), (label, true), (label, false), ("FN", false)] {
+            let mut e = self.emu.lock();
+            e.key(led_slot(slot(l)).unwrap_or(slot(l)), down);
+            e.run_ms(60);
+        }
     }
 
     /// Press and release the key at these times (ms, `true` = down) and give
@@ -365,4 +376,48 @@ fn deleting_a_macro_leaves_the_other_keys_playing_their_own() {
     assert_eq!(types("Q"), [0x14]);
     assert_eq!(types("W"), [5]);
     assert_eq!(types("E"), [6]);
+}
+
+#[test]
+#[ignore = "needs ND75_FIRMWARE"]
+fn keys_follow_their_macros_when_written_over_2_4g() {
+    let path = std::env::temp_dir().join(format!("nd75-rekey-shadow-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut b = Board::new();
+    b.device.set_shadow(Shadow::load(path.clone()));
+    let tap = |u| vec![key(u, true, 20), key(u, false, 20)];
+    let list = vec![
+        named("a", tap(4), RunMode::PlayOnce, 1),
+        named("b", tap(5), RunMode::PlayOnce, 1),
+    ];
+    b.write(&list);
+    b.bind(&list, &[("Q", 0), ("W", 1)]);
+    // What the cable saw is what the app knows over 2.4G.
+    b.device.read_keymap_raw(Layer::Base).unwrap();
+    b.device.read_keymap_raw(Layer::Fn).unwrap();
+
+    b.chord("R");
+    let link = Dongle::over(b.emu.open_dongle());
+    let mut air = Nd75Device::new_radio(link, Shadow::load(path.clone()));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    air.firmware_version().unwrap();
+    let mut rest = list.clone();
+    for (i, m) in rest.iter_mut().enumerate() {
+        m.slot = Some(i as u8);
+    }
+    rest.remove(0);
+    let job = Job {
+        list: rest,
+        synced: true,
+        old: None,
+        bind: None,
+    };
+    let out = rekey::write(&mut air, &job, &|_, _| Ok(PathBuf::new()));
+    assert_eq!((out.error, out.keys), (None, 2));
+
+    b.chord("T");
+    b.emu.lock().run_ms(2000);
+    assert_eq!(usages(&b.play("W", &press(0), 400)), [5]);
+    assert_eq!(usages(&b.play("Q", &press(0), 400)), [0x14]);
+    let _ = std::fs::remove_file(&path);
 }
