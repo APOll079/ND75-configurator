@@ -7,6 +7,7 @@
 use crate::config_file;
 use crate::profiles::Profile;
 use crate::screen::{self, Job};
+use crate::{autoswitch, link};
 use eframe::egui;
 use nd75_protocol::keymap::{changed_slots, patch_slot, raw_layer_problems, Layer9};
 use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep};
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
 const DONGLE_EVERY: Duration = Duration::from_secs(15);
@@ -43,6 +44,14 @@ pub enum Source {
     Keymap,
 }
 
+#[derive(Clone)]
+pub enum Follow {
+    Usb,
+    Radio,
+    /// The emulated keyboard again; `true` through its dongle.
+    Emulator(nd75_emu::Emulator, bool),
+}
+
 pub enum Cmd {
     Connect {
         fake: bool,
@@ -53,6 +62,9 @@ pub enum Cmd {
     ConnectEmulatorRadio(nd75_emu::Emulator),
     /// The emulated keyboard can't be reached just now; it is still in use.
     EmulatorAway,
+    /// Made by the worker itself: open the keyboard that has turned up, and
+    /// say nothing if it doesn't answer.
+    Follow(Follow),
     /// Link through the 2.4G dongle: writes go over the radio, reads come
     /// from the saved copy the USB sessions keep.
     ConnectRadio,
@@ -115,6 +127,11 @@ pub enum Cmd {
 }
 
 impl Cmd {
+    /// The user puts something on the keyboard.
+    fn changes_the_keyboard(&self) -> bool {
+        self.matters_at_quit() && !matches!(self, Self::Quit)
+    }
+
     /// Whether it still has to happen when the app is quitting.
     fn matters_at_quit(&self) -> bool {
         matches!(
@@ -377,12 +394,18 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
     let mut dongle_seen = false;
     // An emulated keyboard is in use: no real dongle is opened then.
     let mut emulating = false;
-    // Watching a real keyboard: when to look again, and whether it went away.
+    // When to look for the keyboard again.
     let mut watch_due: Option<Instant> = None;
-    let mut lost = false;
-    let mut misses = 0u8;
-    let mut reconnecting = false;
+    let mut watch = link::Watch::default();
+    // The emulated keyboard that is to be connected, until it answers.
+    let mut emu_wanted: Option<(nd75_emu::Emulator, bool)> = None;
+    // Why the last try by itself failed, so it is said only once.
+    let mut said = String::new();
+    let mut slept = SleepWatch::new();
     loop {
+        if slept.woke(Instant::now(), SystemTime::now()) {
+            keep.woke();
+        }
         let guarded_now = dev.as_ref().is_some_and(|d| d.live_guarded());
         // While live frames are going out, housekeeping that can block the
         // thread (dongle poll, USB scan, battery read) waits: a gap of more
@@ -390,7 +413,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
         // own effect, and the dongle poll alone can take 400 ms.
         let streaming = dev.as_ref().is_some_and(|d| d.live_active());
         let wait = [
-            keep.wait().map(|d| {
+            keep.wait().filter(|_| dev.is_some()).map(|d| {
                 if guarded_now {
                     d.max(Duration::from_millis(250))
                 } else {
@@ -434,34 +457,48 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
         let streaming = dev.as_ref().is_some_and(|d| d.live_active());
         if !streaming && cmd.is_none() && watch_due.is_some_and(|t| Instant::now() >= t) {
             watch_due = Some(Instant::now() + WATCH_EVERY);
-            let present = nd75_protocol::hid::is_present();
-            if present {
-                misses = 0;
-            }
-            if lost && present {
-                cmd = Some(Cmd::Connect { fake: false });
-                reconnecting = true;
-            } else if !lost && dev.is_none() {
-                watch_due = None;
-            } else if !lost && !present && {
-                misses += 1;
-                misses >= 2
-            } {
-                dev = None;
-                keep.set(None);
-                battery_due = None;
-                lost = true;
-                emit(Event::Lost);
+            let next = match &emu_wanted {
+                Some((e, radio)) => dev.is_none().then(|| Follow::Emulator(e.clone(), *radio)),
+                None => match watch.look(link::bus()) {
+                    Some(link::Do::Lost) => {
+                        dev = None;
+                        battery_due = None;
+                        said.clear();
+                        emit(Event::Lost);
+                        None
+                    }
+                    // A keyboard still waiting for the rest of a write must
+                    // be left alone.
+                    _ if dev.as_ref().is_some_and(|d| d.recovering()) => None,
+                    Some(link::Do::Usb) => Some(Follow::Usb),
+                    Some(link::Do::Radio) => Some(Follow::Radio),
+                    None => None,
+                },
+            };
+            cmd = next.map(Cmd::Follow);
+        }
+        if let Some(Cmd::ApplyProfile { auto: true, .. }) = &cmd {
+            // Never to the emulated keyboard, and only to one that takes
+            // writes now; the switching tries again.
+            let ready = !emulating
+                && dev
+                    .as_ref()
+                    .is_some_and(|d| !d.live_guarded() && !d.recovering());
+            if !ready {
+                autoswitch::feed(autoswitch::Feed::Later);
+                cmd = None;
             }
         }
         if let Some(cmd) = cmd {
-            let connecting = matches!(
+            let mut connecting = matches!(
                 cmd,
                 Cmd::Connect { .. }
                     | Cmd::ConnectRadio
                     | Cmd::ConnectEmulator(_)
                     | Cmd::ConnectEmulatorRadio(_)
             );
+            let by_hand = cmd.changes_the_keyboard() && !emulating;
+            let was_emulating = emulating;
             match &cmd {
                 Cmd::ConnectEmulator(_) | Cmd::ConnectEmulatorRadio(_) | Cmd::EmulatorAway => {
                     emulating = true;
@@ -469,29 +506,69 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                 Cmd::Connect { .. } | Cmd::ConnectRadio | Cmd::Disconnect => emulating = false,
                 _ => {}
             }
+            // What one kind of keyboard is kept showing never goes to the other.
+            if emulating != was_emulating {
+                keep.set(None);
+            }
+            // What is on the bus before opening, so a replug meanwhile counts.
+            let mut before = link::Bus::default();
             match &cmd {
-                Cmd::Connect { fake } => {
-                    lost = false;
-                    watch_due = (!fake).then(|| Instant::now() + WATCH_EVERY);
+                Cmd::Connect { fake: false } | Cmd::ConnectRadio => {
+                    emu_wanted = None;
+                    said.clear();
+                    before = link::bus();
                 }
                 // The USB presence watch doesn't apply to these.
-                Cmd::ConnectRadio
-                | Cmd::ConnectEmulator(_)
-                | Cmd::ConnectEmulatorRadio(_)
-                | Cmd::EmulatorAway
-                | Cmd::Disconnect => {
-                    lost = false;
-                    watch_due = None;
+                Cmd::Connect { fake: true } | Cmd::EmulatorAway | Cmd::Disconnect => {
+                    emu_wanted = None;
+                    watch.stop();
+                }
+                Cmd::ConnectEmulator(e) => {
+                    emu_wanted = Some((e.clone(), false));
+                    watch.stop();
+                }
+                Cmd::ConnectEmulatorRadio(e) => {
+                    emu_wanted = Some((e.clone(), true));
+                    watch.stop();
                 }
                 _ => {}
             }
-            handle(cmd, &mut dev, &mut keep, &emit);
+            let real = matches!(cmd, Cmd::Connect { fake: false } | Cmd::ConnectRadio);
+            match cmd {
+                Cmd::Follow(to) => {
+                    let over = match to {
+                        Follow::Usb => Some(link::On::Usb),
+                        Follow::Radio => Some(link::On::Radio),
+                        Follow::Emulator(..) => None,
+                    };
+                    before = link::bus();
+                    connecting = follow(to, &mut dev, &mut keep, &emit, &mut said);
+                    if let Some(on) = over.filter(|_| connecting) {
+                        watch.now_on(on, before);
+                    }
+                }
+                cmd => handle(cmd, &mut dev, &mut keep, &emit),
+            }
+            if real {
+                let on = match &dev {
+                    None => link::On::Nothing,
+                    Some(d) if d.is_radio() => link::On::Radio,
+                    Some(_) => link::On::Usb,
+                };
+                watch.now_on(on, before);
+            }
+            watch_due = (watch.active() || emu_wanted.is_some())
+                .then(|| watch_due.unwrap_or_else(|| Instant::now() + WATCH_EVERY));
+            if connecting && dev.is_some() {
+                keep.forget_sent();
+                if !emulating {
+                    autoswitch::feed(autoswitch::Feed::Reconnected);
+                }
+            } else if by_hand {
+                autoswitch::feed(autoswitch::Feed::ByHand);
+            }
             if let Some(d) = dev.as_mut() {
                 d.close_if_open();
-            }
-            if std::mem::take(&mut reconnecting) && dev.is_none() {
-                // Still can't open it: keep trying.
-                lost = true;
             }
             match (&mut dev, connecting) {
                 (None, _) => battery_due = None,
@@ -570,6 +647,22 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
     }
 }
 
+/// A wall clock that ran much further than the steady one: the PC slept.
+struct SleepWatch(Instant, SystemTime);
+
+impl SleepWatch {
+    fn new() -> Self {
+        Self(Instant::now(), SystemTime::now())
+    }
+
+    fn woke(&mut self, now: Instant, wall: SystemTime) -> bool {
+        let steady = now.saturating_duration_since(self.0);
+        let passed = wall.duration_since(self.1).unwrap_or_default();
+        *self = Self(now, wall);
+        passed > steady + Duration::from_secs(30)
+    }
+}
+
 /// The first settings read after connecting (or after a replug) can go
 /// unanswered while the keyboard is still starting up, so try a few times.
 fn read_settings_retry(d: &mut Nd75Device) -> Result<nd75_protocol::Packet, String> {
@@ -591,6 +684,8 @@ fn read_settings_retry(d: &mut Nd75Device) -> Result<nd75_protocol::Packet, Stri
 fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn Fn(Event)) {
     {
         match cmd {
+            // Handled by `follow`.
+            Cmd::Follow(_) => {}
             Cmd::Connect { fake } => {
                 *dev = None;
                 keep.forget_sent();
@@ -807,6 +902,12 @@ fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn 
                     Some(d) => apply_profile(d, &profile, &config_file::auto_backup),
                     None => Err("Not connected".into()),
                 };
+                if auto {
+                    autoswitch::feed(match result {
+                        Ok(_) => autoswitch::Feed::Applied,
+                        Err(_) => autoswitch::Feed::Failed,
+                    });
+                }
                 emit(Event::Applied {
                     result,
                     profile,
@@ -862,9 +963,18 @@ impl Keeper {
     }
 
     /// The keyboard may have been replugged: send the next picture even if
-    /// it equals the last.
+    /// it equals the last, and at once.
     fn forget_sent(&mut self) {
         self.last = None;
+        if self.job.is_some() {
+            self.due = Some(Instant::now());
+        }
+    }
+
+    /// The PC slept: what was fetched is old and the picture is behind.
+    fn woke(&mut self) {
+        self.remote = None;
+        self.forget_sent();
     }
 
     /// How long to wait for a command before running again; None = no job.
@@ -878,6 +988,8 @@ impl Keeper {
 
     fn run(&mut self, dev: Option<&mut Nd75Device>, emit: &dyn Fn(Event), busy: &dyn Fn() -> bool) {
         let Some(job) = self.job.clone() else { return };
+        // Without a keyboard the job waits for one.
+        let Some(d) = dev else { return };
         if let Some(rx) = &self.fetching {
             match rx.try_recv() {
                 Ok(Ok(r)) => {
@@ -925,21 +1037,18 @@ impl Keeper {
             screen::job_frames(&mut self.live, &job, None)
         };
         let Some(frames) = frames else { return };
-        if dev.is_some() && self.last.as_ref() == Some(&frames.rgba) {
+        if self.last.as_ref() == Some(&frames.rgba) {
             self.due = Some(Instant::now() + job.next_wait(true));
             return;
         }
-        let result = match dev {
-            Some(d) => d
-                .upload_image_cancel(
-                    &rgba_to_rgb565(&frames.rgba),
-                    &frames.delays,
-                    &mut |sent, total| emit(Event::UploadProgress(sent, total)),
-                    busy,
-                )
-                .map_err(|e| e.to_string()),
-            None => Err("Not connected".into()),
-        };
+        let result = d
+            .upload_image_cancel(
+                &rgba_to_rgb565(&frames.rgba),
+                &frames.delays,
+                &mut |sent, total| emit(Event::UploadProgress(sent, total)),
+                busy,
+            )
+            .map_err(|e| e.to_string());
         if result.is_err() && busy() {
             // Gave way to a command; try again right after it.
             self.due = Some(Instant::now() + Duration::from_secs(1));
@@ -953,6 +1062,51 @@ impl Keeper {
         });
         self.due = Some(Instant::now() + job.next_wait(ok));
     }
+}
+
+/// The keyboard turned up by itself: open it. What is connected stays unless
+/// this one answers. True when it did.
+fn follow(
+    to: Follow,
+    dev: &mut Option<Nd75Device>,
+    keep: &mut Keeper,
+    emit: &dyn Fn(Event),
+    said: &mut String,
+) -> bool {
+    let mut found = None;
+    let why = Mutex::new(None);
+    let report = |e: Event| match e {
+        Event::ConnectFailed(m) => *why.lock().unwrap_or_else(|p| p.into_inner()) = Some(m),
+        e => emit(e),
+    };
+    let quiet = matches!(to, Follow::Radio);
+    match to {
+        Follow::Usb => match open(false) {
+            Ok(d) => connected(d, false, &mut found, &report),
+            Err(e) => report(Event::ConnectFailed(e)),
+        },
+        Follow::Radio => {
+            if let Ok(d) = open_radio() {
+                connected_radio(d, 1, &mut found, &report);
+            }
+        }
+        Follow::Emulator(e, false) => handle(Cmd::ConnectEmulator(e), &mut found, keep, &report),
+        Follow::Emulator(e, true) => {
+            handle(Cmd::ConnectEmulatorRadio(e), &mut found, keep, &report)
+        }
+    }
+    if found.is_some() {
+        *dev = found;
+        said.clear();
+        return true;
+    }
+    // Something that is there but can't be opened is worth saying, once.
+    let why = why.into_inner().unwrap_or_else(|p| p.into_inner());
+    if let Some(why) = why.filter(|w| !quiet && dev.is_none() && w != said) {
+        said.clone_from(&why);
+        emit(Event::ConnectFailed(why));
+    }
+    false
 }
 
 /// Keeps a device that answers.
@@ -1487,5 +1641,77 @@ mod tests {
         // Settings after the keymap were not touched.
         assert_ne!(debounce_preset(&d.read_settings_page().unwrap()), 5);
         assert!(state.lock().unwrap().violations.is_empty());
+    }
+
+    fn calendar_job() -> Job {
+        let ics = std::env::temp_dir().join(format!("nd75-keep-{}.ics", std::process::id()));
+        std::fs::write(&ics, "BEGIN:VCALENDAR\nEND:VCALENDAR\n").unwrap();
+        let v = serde_json::json!({"mode": "calendar", "theme": "phosphor", "calendar": ics});
+        Job::from_json(&v.to_string()).unwrap()
+    }
+
+    /// The first screen result within `secs`.
+    fn screen_result(w: &Worker, secs: u64) -> Option<Result<(), String>> {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match w.rx.recv_timeout(left) {
+                Ok(Event::Done {
+                    what: "screen",
+                    result,
+                }) => return Some(result),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn keep_updated_waits_for_the_keyboard_and_never_follows_to_another_kind() {
+        let w = Worker::spawn(egui::Context::default());
+        // Handed over before there is a keyboard, as when started hidden.
+        w.send(Cmd::Keep(Some(calendar_job())));
+        assert_eq!(screen_result(&w, 1), None);
+        w.send(Cmd::Connect { fake: true });
+        assert_eq!(screen_result(&w, 10), Some(Ok(())));
+        // The emulated keyboard takes over; going back starts without a job
+        // until the window hands one over.
+        w.send(Cmd::EmulatorAway);
+        w.send(Cmd::Connect { fake: true });
+        assert_eq!(screen_result(&w, 2), None);
+    }
+
+    #[test]
+    fn a_sleeping_pc_is_told_from_a_slow_loop() {
+        let mut s = SleepWatch::new();
+        let (t, wall) = (s.0, s.1);
+        let at = |secs| Duration::from_secs(secs);
+        assert!(!s.woke(t + at(60), wall + at(60)));
+        assert!(!s.woke(t + at(70), wall + at(75)));
+        assert!(s.woke(t + at(71), wall + at(4000)));
+        // The clock set back is no sleep.
+        assert!(!s.woke(t + at(72), wall));
+    }
+
+    #[test]
+    fn switching_by_itself_leaves_the_emulated_keyboard_alone() {
+        let w = Worker::spawn(egui::Context::default());
+        w.send(Cmd::Connect { fake: true });
+        w.send(Cmd::CaptureProfile);
+        let mut p = loop {
+            if let Event::Captured(r) = w.rx.recv().unwrap() {
+                break r.unwrap();
+            }
+        };
+        p.name = "Web".into();
+        w.send(Cmd::EmulatorAway);
+        w.send(Cmd::ApplyProfile {
+            profile: p,
+            auto: true,
+        });
+        w.send(Cmd::Quit);
+        while let Ok(e) = w.rx.recv() {
+            assert!(!matches!(e, Event::Applied { .. }), "it was sent");
+        }
     }
 }

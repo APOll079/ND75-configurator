@@ -26,6 +26,7 @@ mod leave;
 mod light_preview;
 mod lighting;
 mod lighting_tools;
+mod link;
 mod live_fx;
 mod live_music;
 mod live_run;
@@ -108,6 +109,12 @@ struct App {
     emulator_error: Option<String>,
     /// The real keyboard's link when the emulator took over.
     link_before: Option<Link>,
+    /// The link the user asked for last; None after Disconnect.
+    wanted: Option<Link>,
+    /// The last connection was to the emulated keyboard.
+    was_emulated: bool,
+    /// What the background helper's job file holds.
+    saved_job: Option<screen::Job>,
     screen: screen::ScreenTab,
     want_fake: bool,
     link: Link,
@@ -186,7 +193,8 @@ impl App {
         audio_source::set_chosen(get(K_AUDIO_SOURCE));
         let want_fake = want_fake();
         // The background helper holds the keyboard while the window is
-        // closed; stop it and carry on with what it was showing.
+        // closed; stop it and carry on with what it was showing. The pretend
+        // keyboard leaves the real one's alone.
         let mut screen = screen::ScreenTab::new();
         if let Some(c) = get(K_SCREEN_COLOURS) {
             screen.set_custom_colours(&c);
@@ -194,14 +202,20 @@ impl App {
         if let Some(j) = get(K_SCREEN) {
             screen.restore(&cc.egui_ctx, &j);
         }
-        if !want_fake && background::stop_running() {
-            if let Some(job) = background::load_job() {
-                screen.resume(&cc.egui_ctx, &job);
-            }
+        let saved_job = if want_fake {
+            None
+        } else {
+            background::take_over()
+        };
+        if let Some(job) = &saved_job {
+            screen.resume(&cc.egui_ctx, job);
         }
-        background::clear_job();
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.send(Cmd::Connect { fake: want_fake });
+        // The window may not be drawn for a long time (started hidden).
+        if saved_job.is_some() {
+            worker.send(Cmd::Keep(screen.background_job()));
+        }
         autoswitch::spawn(worker.handle());
         if let Some(t) = &tray {
             t.set_app(&cc.egui_ctx, worker.handle());
@@ -227,6 +241,9 @@ impl App {
             machine: None,
             emulator_error: None,
             link_before: None,
+            wanted: Some(Link::Usb),
+            was_emulated: false,
+            saved_job,
             screen,
             want_fake,
             link: Link::Usb,
@@ -270,10 +287,21 @@ impl App {
                         self.dongle = None;
                     }
                     self.keymap = keymap::KeymapTab::new();
+                    let emulated = self.machine.is_some();
+                    let another = std::mem::replace(&mut self.was_emulated, emulated) != emulated;
+                    self.screen.new_keyboard();
+                    self.lighting.new_keyboard();
+                    self.lighting.live.new_keyboard();
+                    self.macros.new_keyboard(another);
+                    self.settings.new_keyboard();
+                    self.profiles.new_keyboard();
+                    self.wireless_err = None;
+                    // The keymap is shown without asking.
+                    let worker = &self.worker;
+                    self.keymap.start_read(&|c| worker.send(c));
                     self.screen.forget_kept();
                     self.screen.wireless = radio;
                     self.macros.wireless = radio;
-                    self.lighting.live.stop();
                     self.lighting.need_read = true;
                     if radio {
                         self.lighting.enter_wireless();
@@ -303,7 +331,6 @@ impl App {
                 Event::Disconnected => {
                     self.battery = None;
                     self.music = None;
-                    self.machine = None;
                     self.conn = Conn::Disconnected;
                     self.screen.forget_kept();
                     self.lighting.live.stop();
@@ -337,6 +364,8 @@ impl App {
                     auto,
                 } => {
                     if let Ok(a) = &result {
+                        // "Applied" beside a value the profile replaced.
+                        self.settings.results.clear();
                         self.settings.on_debounce(false, Ok(p.debounce));
                         self.settings.on_sleep(false, Ok(p.sleep));
                         self.settings.on_flags(false, Ok(p.flags));
@@ -392,6 +421,7 @@ impl App {
         if self.machine.is_none() {
             self.link_before = before;
         }
+        self.screen.use_emulated(true);
         // Saves what the last one stored before the next one reads it.
         self.machine = None;
         self.music = None;
@@ -404,11 +434,24 @@ impl App {
         self.machine = Some(m);
     }
 
-    /// Back to the real keyboard, if there was one.
+    /// Back to the real keyboard, unless the user had disconnected it.
     fn stop_emulator(&mut self) {
-        self.machine = None;
-        let link = self.link_before.take();
+        let link = self.link_before.take().or(self.wanted);
         self.connect(link);
+    }
+
+    /// The header's Disconnect. With the emulator running it is its Stop: the
+    /// real keyboard isn't the one connected.
+    fn disconnect(&mut self) {
+        self.music = None;
+        if self.machine.is_some() {
+            self.stop_emulator();
+            return;
+        }
+        self.wanted = None;
+        // Letting go of the keyboard also ends "Keep updated".
+        self.screen.stop_keeping();
+        self.worker.send(Cmd::Disconnect);
     }
 
     /// Connects to the emulated keyboard the way it can be reached now.
@@ -463,6 +506,7 @@ impl App {
 
     fn connect(&mut self, link: Option<Link>) {
         self.machine = None;
+        self.screen.use_emulated(false);
         self.music = None;
         self.conn = Conn::Connecting;
         self.worker.send(match link {
@@ -563,8 +607,7 @@ impl App {
                 tabs_end = ui.cursor().left();
                 theme::at_right(ui, |ui| {
                     if connected && header_key(ui, "Disconnect").clicked() {
-                        self.music = None;
-                        self.worker.send(Cmd::Disconnect);
+                        self.disconnect();
                     }
                     if self.quitting
                         || self.keymap.writing()
@@ -674,14 +717,15 @@ impl App {
                     );
                 }
                 if let Some(label) = self.screen.keeping_label() {
-                    let stop = ui.add(
-                        egui::Label::new(RichText::new("Stop").underline().size(12.5))
-                            .sense(Sense::click()),
-                    );
-                    if stop.clicked() {
+                    if running(ui, label) {
                         self.screen.stop_keeping();
+                        // Also when the other tabs aren't there to do it.
+                        self.worker.send(Cmd::Keep(None));
                     }
-                    ui.label(RichText::new(label).color(TEXT_2).size(12.5));
+                }
+                // Nothing else can be written while it runs.
+                if self.lighting.live.running() && running(ui, "Live lighting") {
+                    self.lighting.live.stop();
                 }
             });
         });
@@ -822,10 +866,18 @@ impl App {
         ui.add_space(4.0);
         let busy = matches!(self.conn, Conn::Connecting);
         if theme::primary(ui, if busy { "Connecting" } else { "Connect" }, !busy).clicked() {
+            self.wanted = Some(self.link);
             self.connect(Some(self.link));
         }
-        if let Conn::Failed(m) = &self.conn {
-            theme::note(ui, false, m);
+        match &self.conn {
+            Conn::Failed(m) => {
+                theme::note(ui, false, m);
+                if !self.want_fake && self.wanted.is_some() {
+                    theme::small(ui, "It connects by itself once the keyboard is there.");
+                }
+            }
+            Conn::Disconnected => theme::note(ui, true, "Disconnected."),
+            _ => {}
         }
         if cfg!(target_os = "linux") {
             let due = self
@@ -860,7 +912,14 @@ impl App {
     }
 
     fn connect_help(&mut self, ui: &mut egui::Ui) {
-        theme::heading(ui, "Not found");
+        theme::heading(
+            ui,
+            if matches!(self.conn, Conn::Failed(_)) {
+                "Not found"
+            } else {
+                "If it isn't found"
+            },
+        );
         ui.label("Close the official configurator.");
         if cfg!(target_os = "linux") {
             let installed = udev_install::rule_installed();
@@ -908,6 +967,15 @@ impl App {
             ui.label("Windows needs no driver.");
         }
     }
+}
+
+/// Something that goes on by itself, in the status bar (laid out from the
+/// right). True when its Stop was clicked.
+fn running(ui: &mut egui::Ui, label: &str) -> bool {
+    let stop = ui
+        .add(egui::Label::new(RichText::new("Stop").underline().size(12.5)).sense(Sense::click()));
+    ui.label(RichText::new(label).color(TEXT_2).size(12.5));
+    stop.clicked()
 }
 
 /// The rest of the band: rows of keycaps, a tone darker than it, from `left`
@@ -976,10 +1044,26 @@ fn header_key(ui: &mut egui::Ui, text: &str) -> egui::Response {
 impl App {
     /// What the background helper goes on with after the app is closed.
     fn background_job(&self) -> Option<screen::Job> {
-        if self.want_fake || self.machine.is_some() {
+        if self.want_fake {
             return None;
         }
-        self.screen.background_job()
+        self.screen.real_job()
+    }
+
+    /// Keeps the helper's job file as the real keyboard's job is, so that it
+    /// survives a logout or a reboot, where the app is never asked to close.
+    fn keep_job_file(&mut self) {
+        let job = self.background_job();
+        if self.want_fake || job == self.saved_job {
+            return;
+        }
+        match &job {
+            Some(j) => {
+                let _ = background::save_job(j);
+            }
+            None => background::clear_job(),
+        }
+        self.saved_job = job;
     }
 
     /// Something here isn't on the keyboard yet, or is being recorded.
@@ -1041,6 +1125,7 @@ impl eframe::App for App {
         self.handle_events();
         self.follow_emulator();
         leave::frame(self.background_job());
+        self.keep_job_file();
         let focused = ctx.input(|i| i.focused);
         if !focused && std::mem::replace(&mut self.focused, focused) {
             // A hidden window may never be drawn again before the app quits.
@@ -1096,7 +1181,7 @@ impl eframe::App for App {
         if self.tab != Tab::Macros {
             self.macros.stop_recording();
         }
-        autoswitch::hold(self.unwritten());
+        autoswitch::hold(self.unwritten() || self.keymap.writing());
         if self.tab != Tab::Emulator {
             if let Some(m) = &mut self.machine {
                 m.release();

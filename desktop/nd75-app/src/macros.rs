@@ -279,6 +279,21 @@ impl MacrosTab {
         self.reset.on_applied(r);
     }
 
+    /// Forgets what was said about, and read from, the keyboard that was here
+    /// before. `another`: it isn't the same keyboard, so what that one held
+    /// says nothing about this one.
+    pub fn new_keyboard(&mut self, another: bool) {
+        self.status = None;
+        self.read_note = None;
+        self.pending = None;
+        self.sending = false;
+        self.sent = None;
+        self.reading = false;
+        if another {
+            self.written = None;
+        }
+    }
+
     pub fn to_json(&self) -> String {
         list_to_json(&self.list).to_string()
     }
