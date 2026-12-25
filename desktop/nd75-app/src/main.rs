@@ -200,6 +200,10 @@ impl App {
             }
         }
         background::clear_job();
+        // "Run on this PC" keys work from a plain start, nothing to set up.
+        if !want_fake {
+            let _ = actions::run_in_background();
+        }
         let worker = Worker::spawn(cc.egui_ctx.clone());
         worker.send(Cmd::Connect { fake: want_fake });
         autoswitch::spawn(worker.handle());
@@ -1228,6 +1232,7 @@ impl eframe::App for App {
                                 }
                                 self.keymap.macros = self.macros.summary();
                                 self.keymap.waiting = self.macros.waiting();
+                                self.keymap.emulated = self.want_fake || self.machine.is_some();
                                 self.macros.keys =
                                     self.keymap.macro_keys(&self.layout, self.legends);
                                 let radio = self.radio();

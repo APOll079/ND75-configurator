@@ -208,6 +208,8 @@ pub struct KeymapTab {
     watcher: Option<nd75_protocol::input::Watcher>,
     /// The "Run on this PC" editor for the selected key.
     run: Option<RunEdit>,
+    /// The keyboard shown is the emulated or pretend one.
+    pub emulated: bool,
 }
 
 /// Open config: type a path, or pick from the saved configs.
@@ -316,6 +318,7 @@ impl KeymapTab {
             pulses: Default::default(),
             watcher: None,
             run: None,
+            emulated: false,
         }
     }
 
@@ -918,8 +921,8 @@ impl KeymapTab {
             self.down.clear();
             self.seen.clear();
             self.pulses.clear();
-            self.watcher =
-                (self.testing && !fake_mode()).then(nd75_protocol::input::Watcher::start);
+            self.watcher = (self.testing && !fake_mode() && !self.emulated)
+                .then(nd75_protocol::input::Watcher::start);
         }
         let idle = !self.busy();
         theme::at_right(ui, |ui| {
@@ -990,6 +993,11 @@ impl KeymapTab {
             }
         }
         self.pump(send);
+        // The editor belongs to one layer's key.
+        if self.run.as_ref().is_some_and(|r| r.layer != self.layer) {
+            self.run = None;
+            self.selected = None;
+        }
         self.open_dialog_ui(ui.ctx(), layout);
         // Messages go above the board, where they're seen without scrolling.
         if let ReadState::Error(e) = &self.read {
@@ -1453,7 +1461,7 @@ impl KeymapTab {
         });
         if open_run {
             let existing = self.bound_action(k.slot);
-            self.run = Some(RunEdit::new(k.slot, existing.as_ref()));
+            self.run = Some(RunEdit::new(self.layer, k.slot, existing.as_ref()));
         }
         match run_do {
             Do::Save => self.save_run(k.slot, send),
@@ -1490,7 +1498,9 @@ impl KeymapTab {
         if b.page != KeyPage::Keyboard || b.modifiers != 0 {
             return None;
         }
-        actions::load().into_iter().find(|a| a.code == b.usage_low)
+        actions::load(self.emulated)
+            .into_iter()
+            .find(|a| a.code == b.usage_low)
     }
 
     /// F13..F24 codes any key sends on either layer.
@@ -1511,45 +1521,57 @@ impl KeymapTab {
         let Some(edit) = self.run.as_ref() else {
             return;
         };
+        if edit.layer != self.layer || fixed(edit.layer, slot) || self.busy() {
+            return;
+        }
         let (kind, text) = (edit.kind, edit.text.clone());
-        let list = actions::load();
-        let have = self.bound_action(slot).map(|a| a.code);
-        let code = have.or_else(|| {
-            let mut used = self.codes_in_keymap();
-            used.extend(list.iter().map(|a| a.code));
-            actions::free_code(&used)
-        });
-        let note = match code {
-            None => (false, "All of F13 to F24 are in use.".to_string()),
-            Some(code) => {
-                let list = actions::with_action(list, actions::Action::new(code, kind, &text));
-                match actions::save(&list) {
-                    Err(e) => (false, format!("Not saved: {e}")),
-                    Ok(()) => {
-                        let to = KeyBinding::key(code);
-                        if self.binding_at(slot) != Some(to) {
-                            self.change_key(slot, encode_binding(&to), send);
-                            self.run = None;
-                            self.selected = None;
-                            return;
-                        }
-                        (true, format!("Saved. {} runs it.", actions::key_name(code)))
-                    }
-                }
-            }
+        let list = actions::load(self.emulated);
+        let code = self
+            .bound_action(slot)
+            .map(|a| a.code)
+            .or_else(|| actions::free_code(&self.codes_in_keymap(), &list));
+        let Some(code) = code else {
+            self.note_run((false, "All of F13 to F24 are in use.".to_string()));
+            return;
         };
+        let action = actions::Action::new(code, kind, &text);
+        let list = actions::with_action(list, action.clone());
+        if let Err(e) = actions::save(&list, self.emulated) {
+            self.note_run((false, format!("Not saved: {e}")));
+            return;
+        }
+        let to = KeyBinding::key(code);
+        let note = actions::saved_note(&action, self.emulated);
+        if self.binding_at(slot) == Some(to) {
+            self.note_run(note);
+        } else {
+            self.change_key(slot, encode_binding(&to), send);
+            self.run = None;
+            self.selected = None;
+            // Above the board, with the change itself.
+            self.config_note = Some(note);
+        }
+    }
+
+    fn note_run(&mut self, note: (bool, String)) {
         if let Some(r) = self.run.as_mut() {
             r.note = Some(note);
         }
     }
 
     fn export_run(&mut self) {
-        let list = actions::load();
+        let list = actions::load(self.emulated);
         let note = if list.is_empty() {
             (false, "No actions yet.".to_string())
         } else {
             match actions::export_binds(&list) {
-                Ok((_, p)) => (true, format!("Saved to {}", p.display())),
+                Ok((_, p)) => (
+                    true,
+                    format!(
+                        "Saved to {}. ND75 runs the keys by itself: the file is only for adding them to your desktop's config.",
+                        p.display()
+                    ),
+                ),
                 Err(e) => (false, format!("Not saved: {e}")),
             }
         };
@@ -1830,7 +1852,7 @@ impl KeymapTab {
             let slot = k.slot;
             let existing = self.bound_action(slot);
             self.picker = None;
-            self.run = Some(RunEdit::new(slot, existing.as_ref()));
+            self.run = Some(RunEdit::new(self.layer, slot, existing.as_ref()));
         }
     }
 
@@ -2201,6 +2223,15 @@ mod tests {
         // Something else changed the layer: undoing would take that back too.
         t.on_read(Ok(now));
         assert!(t.done.is_none());
+    }
+
+    #[test]
+    fn run_on_this_pc_saves_only_to_the_layer_it_was_opened_on() {
+        let q = slot_of(&layout(Variant::Iso), "Q");
+        let mut t = read_tab();
+        t.run = Some(RunEdit::new(Layer::Base, q, None));
+        t.layer = Layer::Fn;
+        t.save_run(q, &|_| panic!("wrote to the other layer"));
     }
 
     #[test]

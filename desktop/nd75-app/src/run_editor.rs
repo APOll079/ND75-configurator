@@ -3,8 +3,11 @@
 use crate::actions::{self, Action, Kind};
 use crate::theme;
 use eframe::egui::{self, Ui};
+use nd75_protocol::Layer;
 
 pub struct RunEdit {
+    /// The layer it was opened on: that is the key it saves to.
+    pub layer: Layer,
     pub slot: usize,
     pub kind: Kind,
     pub text: String,
@@ -20,8 +23,9 @@ pub enum Do {
 }
 
 impl RunEdit {
-    pub fn new(slot: usize, existing: Option<&Action>) -> Self {
+    pub fn new(layer: Layer, slot: usize, existing: Option<&Action>) -> Self {
         RunEdit {
+            layer,
             slot,
             kind: existing.map_or(Kind::Program, |a| a.kind),
             text: existing.map(|a| a.text.clone()).unwrap_or_default(),
