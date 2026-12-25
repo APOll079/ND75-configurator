@@ -60,6 +60,9 @@ pub enum Error {
     Timeout(&'static str),
     #[error("USB error: {0}")]
     Io(String),
+    /// A write that may have left the keyboard with part of it.
+    #[error("{0}")]
+    Unfinished(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

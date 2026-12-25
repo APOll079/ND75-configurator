@@ -3,7 +3,10 @@
 
 use nd75_emu::{find_firmware, Emu, Emulator, UsbFault};
 use nd75_protocol::commands::op;
-use nd75_protocol::keymap::{patch_slot, Layer9};
+use nd75_protocol::config::{time_sync_payload, ClockTime};
+use nd75_protocol::keymap::{patch_slot, raw_layer_problems, stock_layer, Layer9};
+use nd75_protocol::macros::{encode_macros, MacroStep, StepKind};
+use nd75_protocol::rgb::{RgbState, DEFAULT_RGB_STATE};
 use nd75_protocol::packet::{command_packet, command_packet_param};
 use nd75_protocol::{Error, Layer, Nd75Device, Packet, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -309,6 +312,29 @@ fn pages(d: &mut Nd75Device) -> (Layer9, Layer9) {
     (base, target)
 }
 
+/// `n` short macros, as packets.
+fn macros_of(n: usize) -> Vec<Packet> {
+    let step = |down| MacroStep {
+        kind: StepKind::Key,
+        usage: 4,
+        down,
+        delay: 2,
+    };
+    encode_macros(&vec![vec![step(true), step(false)]; n]).unwrap()
+}
+
+fn clock() -> Packet {
+    time_sync_payload(&ClockTime {
+        year: 2026,
+        month: 5,
+        day: 6,
+        hour: 12,
+        minute: 30,
+        second: 0,
+        weekday: 3,
+    })
+}
+
 /// Arms one fault, writes a keymap page through it and reads the page back.
 fn write_with(fault: UsbFault) -> (Result<(), String>, Layer9, Layer9, Layer9) {
     let l = Live::new();
@@ -318,6 +344,7 @@ fn write_with(fault: UsbFault) -> (Result<(), String>, Layer9, Layer9, Layer9) {
     let began = Instant::now();
     let r = d
         .write_keymap_raw(Layer::Base, &target)
+        .map(|_| ())
         .map_err(|e| e.to_string());
     println!("{fault:?}: {r:?} after {:?}", began.elapsed());
     assert_eq!(l.emu.lock().usb_faults_pending(), 0, "never happened");
@@ -328,83 +355,194 @@ fn write_with(fault: UsbFault) -> (Result<(), String>, Layer9, Layer9, Layer9) {
     (r, before, target, after)
 }
 
+/// The write is reported done, and the page is what was written.
+fn survives(fault: UsbFault) {
+    let (r, _, target, after) = write_with(fault);
+    assert_eq!(r, Ok(()), "{fault:?}");
+    assert_eq!(after, target, "{fault:?}");
+}
+
 #[test]
 #[ignore = "needs ND75_FIRMWARE"]
-fn faults_before_the_write_starts_change_nothing() {
+fn faults_before_the_write_starts_are_tried_again() {
     for f in [
         UsbFault::LoseCommand(op::BEGIN_TX),
         UsbFault::LoseCommand(op::WRITE_KEYMAP_L0),
         UsbFault::LoseReply(op::BEGIN_TX),
     ] {
-        let (r, before, _, after) = write_with(f);
-        assert!(r.is_err(), "{f:?}");
-        assert_eq!(after, before, "{f:?}");
+        survives(f);
     }
 }
 
 #[test]
 #[ignore = "needs ND75_FIRMWARE"]
 fn a_lost_data_packet_is_written_again() {
-    for f in [UsbFault::LoseData(0), UsbFault::LoseData(8)] {
-        let (r, _, target, after) = write_with(f);
-        assert_eq!(r, Ok(()), "{f:?}");
-        assert_eq!(after, target, "{f:?}");
-    }
+    survives(UsbFault::LoseData(0));
+    survives(UsbFault::LoseData(8));
 }
 
 #[test]
 #[ignore = "needs ND75_FIRMWARE"]
 fn a_slow_bus_is_put_up_with() {
     let slow = Duration::from_millis(800);
-    for f in [UsbFault::Slow(slow), UsbFault::SlowData(4, slow)] {
-        let (r, _, target, after) = write_with(f);
-        assert_eq!(r, Ok(()), "{f:?}");
-        assert_eq!(after, target, "{f:?}");
-    }
+    survives(UsbFault::Slow(slow));
+    survives(UsbFault::SlowData(4, slow));
 }
 
-/// The keyboard gives up on the write while the computer is still sending it:
-/// what Nd75Device reports and what is left.
+/// The keyboard gives up on the write while the computer is still sending it
+/// and refuses the END: the page is written again.
 #[test]
 #[ignore = "needs ND75_FIRMWARE"]
 fn a_bus_that_stops_for_longer_than_the_keyboard_waits() {
-    let (r, before, target, after) = write_with(UsbFault::SlowData(4, Duration::from_millis(2500)));
-    println!(
-        "result {r:?}; page is target: {}, unchanged: {}",
-        after == target,
-        after == before
-    );
-    // Nothing tells the computer: see the report on this.
-    assert_eq!(r, Ok(()));
-    assert_ne!(after, target);
+    survives(UsbFault::SlowData(4, Duration::from_millis(2500)));
 }
 
 #[test]
 #[ignore = "needs ND75_FIRMWARE"]
-fn a_corrupted_packet_is_stored_and_not_noticed() {
-    let (r, _, target, after) = write_with(UsbFault::CorruptData(1));
-    assert_eq!(r, Ok(()));
-    assert_ne!(after, target);
-    assert_eq!(after[0], target[0]);
-    assert_eq!(after[1][0], target[1][0] ^ 0xFF);
+fn a_corrupted_packet_is_noticed_and_written_again() {
+    survives(UsbFault::CorruptData(1));
+}
+
+/// The page is erased and the keyboard waits for data, but the app never
+/// heard that it was.
+#[test]
+#[ignore = "needs ND75_FIRMWARE"]
+fn a_lost_reply_to_the_write_command_is_waited_out() {
+    survives(UsbFault::LoseReply(op::WRITE_KEYMAP_L0));
 }
 
 #[test]
 #[ignore = "needs ND75_FIRMWARE"]
-fn a_lost_reply_to_the_write_command_leaves_the_page_erased() {
-    let (r, before, target, after) = write_with(UsbFault::LoseReply(op::WRITE_KEYMAP_L0));
-    assert!(r.is_err());
-    assert_ne!(after, before);
-    assert_ne!(after, target);
-    assert_eq!(after[8], [0xFF; 64]);
+fn a_lost_reply_to_end_is_settled_by_reading_back() {
+    survives(UsbFault::LoseReply(op::END));
+}
+
+/// Every try fails: the app says so, and says the page may be part written.
+#[test]
+#[ignore = "needs ND75_FIRMWARE"]
+fn a_write_that_never_gets_through_is_reported() {
+    let l = Live::new();
+    let mut d = l.device();
+    let (_, target) = pages(&mut d);
+    for _ in 0..3 {
+        l.emu.lock().arm_usb_fault(UsbFault::LoseData(5));
+    }
+    match d.write_keymap_raw(Layer::Base, &target) {
+        Err(Error::Unfinished(m)) => assert!(m.contains("write it again"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let after = d.read_keymap_raw(Layer::Base).unwrap();
+    assert!(!raw_layer_problems(&after).is_empty(), "no sign of damage");
+}
+
+/// A half-written layer is seen as damaged, and stock keys replace it.
+#[test]
+#[ignore = "needs ND75_FIRMWARE"]
+fn a_damaged_layer_is_noticed_and_replaced_by_stock_keys() {
+    let mut l = Live::new();
+    l.begin_keymap_write();
+    let mut first = [0; 64];
+    first[4..8].copy_from_slice(&[2, 0, 0x68, 0]);
+    l.send(&first);
+    l.rest(2500);
+    let mut d = l.device();
+    let damaged = d.read_keymap_raw(Layer::Base).unwrap();
+    assert!(!raw_layer_problems(&damaged).is_empty());
+    d.write_keymap_raw(Layer::Base, &stock_layer()).unwrap();
+    assert_eq!(d.read_keymap_raw(Layer::Base).unwrap(), stock_layer());
+    // And the keys do what a new keyboard does.
+    for (key, usage) in [((1, 3), 0x04), ((1, 2), 0x14)] {
+        l.emu.lock().host.reports.iter_mut().for_each(|r| r.clear());
+        l.emu.lock().key(slot(key.0, key.1), true);
+        l.rest(150);
+        assert_eq!(l.emu.lock().host.reports[1][0][2], usage);
+        l.emu.lock().key(slot(key.0, key.1), false);
+        l.rest(150);
+    }
+}
+
+/// The app is started (or started again) while the keyboard still waits for
+/// the rest of a write.
+#[test]
+#[ignore = "needs ND75_FIRMWARE"]
+fn connecting_during_an_unfinished_write_stores_one_packet_at_most() {
+    let mut l = Live::new();
+    l.begin_keymap_write();
+    l.send(&[0; 64]);
+    let mut d = l.device();
+    let after = d.read_keymap_raw(Layer::Base).unwrap();
+    // The first packet sent was ours, the second the info command; no more.
+    assert_eq!(after[2], [0xFF; 64]);
+    assert!(!raw_layer_problems(&after).is_empty());
 }
 
 #[test]
 #[ignore = "needs ND75_FIRMWARE"]
-fn a_lost_reply_to_end_is_an_error_for_a_page_that_was_written() {
-    let (r, _, target, after) = write_with(UsbFault::LoseReply(op::END));
-    assert!(r.is_err());
-    assert_eq!(after, target);
+fn a_read_after_a_refused_command_is_done_again() {
+    let mut l = Live::new();
+    let mut d = l.device();
+    let base = d.read_keymap_raw(Layer::Base).unwrap();
+    l.send(&command_packet(0x99));
+    assert_eq!(l.get()[3], 0xFF);
+    assert_eq!(d.read_keymap_raw(Layer::Base).unwrap(), base);
+}
+
+/// Macros, settings and lighting are read back too, and the clock needs its
+/// END acknowledged.
+#[test]
+#[ignore = "needs ND75_FIRMWARE"]
+fn every_kind_of_write_survives_a_fault() {
+    let l = Live::new();
+    let mut d = l.device();
+    let macros = macros_of(3);
+    let step = |f: UsbFault| l.emu.lock().arm_usb_fault(f);
+    for f in [
+        UsbFault::LoseData(0),
+        UsbFault::CorruptData(0),
+        UsbFault::LoseReply(op::WRITE_MACROS),
+        UsbFault::LoseReply(op::END),
+    ] {
+        step(f);
+        d.write_macros(&macros).unwrap();
+        assert_eq!(
+            d.read_macros().unwrap()[..macros.len()],
+            macros[..],
+            "{f:?}"
+        );
+    }
+    let mut brightness = 0;
+    for f in [
+        UsbFault::CorruptData(0),
+        UsbFault::LoseReply(op::WRITE_RGB_STATE),
+        UsbFault::SlowData(0, Duration::from_millis(2500)),
+    ] {
+        brightness += 1;
+        let state = RgbState {
+            brightness,
+            ..DEFAULT_RGB_STATE
+        };
+        step(f);
+        d.set_rgb_state(&state).unwrap();
+        assert_eq!(d.read_rgb_state().unwrap(), state, "{f:?}");
+    }
+    for (preset, f) in [
+        (3, UsbFault::CorruptData(0)),
+        (4, UsbFault::LoseReply(op::WRITE_SETTINGS)),
+    ] {
+        step(f);
+        assert_eq!(d.set_debounce(preset).unwrap(), preset);
+        assert_eq!(d.debounce().unwrap(), preset);
+    }
+    for f in [
+        UsbFault::LoseData(0),
+        UsbFault::LoseReply(op::END),
+        UsbFault::LoseReply(op::WRITE_CONFIG),
+    ] {
+        step(f);
+        d.write_config(&clock()).unwrap();
+        assert_eq!(l.emu.lock().time().hour, 12, "{f:?}");
+    }
+    assert_eq!(l.emu.lock().usb_faults_pending(), 0);
 }
 
 #[test]
@@ -417,12 +555,18 @@ fn the_cable_pulled_in_the_middle_of_a_write() {
     let began = Instant::now();
     let r = d.write_keymap_raw(Layer::Base, &target);
     println!("cable out: {r:?} after {:?}", began.elapsed());
-    assert!(r.is_err());
+    assert!(matches!(r, Err(Error::Unfinished(_))), "{r:?}");
     assert!(!l.emu.lock().cable_plugged());
     l.emu.lock().plug_cable();
     l.until("enumeration", |e| e.usb_info().is_some());
-    let mut d = l.device();
-    l.rest(2500);
+    // As the app does it: the new device is told of the cut-off write, so
+    // nothing is sent while the keyboard still waits for the rest.
+    let cut = d.unsettled();
+    assert!(cut.is_some());
+    let (control, screen) = l.emu.open();
+    let mut d = Nd75Device::new(control, Some(screen));
+    d.set_unsettled(cut);
+    assert_eq!(d.firmware_version().unwrap().version, "V13");
     let after = d.read_keymap_raw(Layer::Base).unwrap();
     println!(
         "page is target: {}, factory: {}",
@@ -430,6 +574,9 @@ fn the_cable_pulled_in_the_middle_of_a_write() {
         after == nd75_protocol::fake::default_base_layer()
     );
     assert_ne!(after, target);
+    // Only what was sent before the cable went is there.
+    assert_eq!(after[3], [0xFF; 64]);
+    assert!(!raw_layer_problems(&after).is_empty());
     // What never arrived reads as erased flash, not as the factory keys.
     assert_eq!(after[8], [0xFF; 64]);
     // Without the last packet the keyboard ignores the page: A still types A.
@@ -442,8 +589,8 @@ fn the_cable_pulled_in_the_middle_of_a_write() {
     assert_eq!(d.read_keymap_raw(Layer::Base).unwrap(), target);
 }
 
-// What the firmware does that the pretend keyboard (nd75-protocol's fake.rs)
-// does not: found with the faults above.
+// The firmware's own rules behind all this (nd75-protocol's fake.rs follows
+// them too).
 
 /// The nine packets of a page, with gaps after some of them; the reply to END.
 fn page_with_gaps(gap: u64) -> Packet {

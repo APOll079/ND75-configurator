@@ -20,6 +20,10 @@ pub struct MockTransport {
     pub sent_output: Vec<Vec<u8>>,
     pub responses: std::collections::VecDeque<Packet>,
     pub inputs: std::collections::VecDeque<Vec<u8>>,
+    /// Input reports that come in answer to output reports, one each.
+    pub answers: std::collections::VecDeque<Vec<u8>>,
+    /// The last command sent, echoed when nothing is queued.
+    command: [u8; 2],
 }
 
 impl MockTransport {
@@ -34,29 +38,41 @@ impl MockTransport {
     pub fn queue_input(&mut self, data: Vec<u8>) {
         self.inputs.push_back(data);
     }
+    /// Queue an input report that arrives after the next output report.
+    pub fn queue_answer(&mut self, data: Vec<u8>) {
+        self.answers.push_back(data);
+    }
     /// Forget everything recorded or queued.
     pub fn reset(&mut self) {
         self.sent.clear();
         self.sent_output.clear();
         self.responses.clear();
         self.inputs.clear();
+        self.answers.clear();
     }
 }
 
 impl Transport for MockTransport {
     fn send_feature(&mut self, data: &Packet) -> Result<()> {
         self.sent.push(*data);
+        if data[0] == crate::commands::CATEGORY {
+            self.command = [data[0], data[1]];
+        }
         Ok(())
     }
-    /// Next queued response, or a zeroed packet with `[3] = 1` (the TS mock's default ACK).
+    /// Next queued response, or the keyboard's own ACK: the last command with
+    /// `[3] = 1`.
     fn receive_feature(&mut self) -> Result<Packet> {
-        Ok(self
-            .responses
-            .pop_front()
-            .unwrap_or_else(crate::packet::ack_packet))
+        Ok(self.responses.pop_front().unwrap_or_else(|| {
+            let mut p = crate::packet::ack_packet();
+            p[..2].copy_from_slice(&self.command);
+            p
+        }))
     }
     fn send_output(&mut self, data: &[u8]) -> Result<()> {
         self.sent_output.push(data.to_vec());
+        let answer = self.answers.pop_front();
+        self.inputs.extend(answer);
         Ok(())
     }
     /// Next queued input report, or `None` (timeout) without waiting.

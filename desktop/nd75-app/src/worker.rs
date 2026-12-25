@@ -8,6 +8,7 @@ use crate::config_file;
 use crate::profiles::Profile;
 use crate::screen::{self, Job};
 use eframe::egui;
+use nd75_protocol::commands::{op, read_keymap_op};
 use nd75_protocol::keymap::{changed_slots, patch_slot, raw_layer_problems, Layer9};
 use nd75_protocol::macros::{decode_macros, encode_macros, MacroStep};
 use nd75_protocol::perkey::{decode_perkey, LED_SLOTS};
@@ -382,6 +383,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
     let mut lost = false;
     let mut misses = 0u8;
     let mut reconnecting = false;
+    // A write was cut off (cable pulled): the next device waits it out.
+    let mut unsettled: Option<Instant> = None;
     loop {
         let guarded_now = dev.as_ref().is_some_and(|d| d.live_guarded());
         // While live frames are going out, housekeeping that can block the
@@ -447,6 +450,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                 misses += 1;
                 misses >= 2
             } {
+                unsettled = dev.as_ref().and_then(|d| d.unsettled()).or(unsettled);
                 dev = None;
                 keep.set(None);
                 battery_due = None;
@@ -485,7 +489,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                 }
                 _ => {}
             }
-            handle(cmd, &mut dev, &mut keep, &emit);
+            handle(cmd, &mut dev, &mut keep, &mut unsettled, &emit);
             if let Some(d) = dev.as_mut() {
                 d.close_if_open();
             }
@@ -588,14 +592,26 @@ fn read_settings_retry(d: &mut Nd75Device) -> Result<nd75_protocol::Packet, Stri
     Err(last)
 }
 
-fn handle(cmd: Cmd, dev: &mut Option<Nd75Device>, keep: &mut Keeper, emit: &dyn Fn(Event)) {
+fn handle(
+    cmd: Cmd,
+    dev: &mut Option<Nd75Device>,
+    keep: &mut Keeper,
+    unsettled: &mut Option<Instant>,
+    emit: &dyn Fn(Event),
+) {
     {
+        if let Some(t) = dev.as_ref().and_then(|d| d.unsettled()) {
+            *unsettled = Some(t);
+        }
         match cmd {
             Cmd::Connect { fake } => {
                 *dev = None;
                 keep.forget_sent();
                 match open(fake) {
-                    Ok(d) => connected(d, fake, dev, emit),
+                    Ok(mut d) => {
+                        d.set_unsettled(unsettled.take());
+                        connected(d, fake, dev, emit)
+                    }
                     Err(e) => emit(Event::ConnectFailed(e)),
                 }
             }
@@ -1050,8 +1066,9 @@ fn write(
             "The keyboard changed since your last read. Nothing was written, try again.".into(),
         );
     }
+    // A whole good layer may replace a damaged one; nothing of it is kept.
     let problems = raw_layer_problems(&fresh);
-    if !problems.is_empty() {
+    if !problems.is_empty() && !matches!(change, Change::Restore(_)) {
         return Err(format!(
             "Not writing: the layer read back looks wrong ({}).",
             problems.join("; ")
@@ -1082,9 +1099,8 @@ fn write(
         Change::Restore(before) => *before,
     };
     step("Writing");
-    d.write_keymap_raw(layer, &target).map_err(e)?;
-    step("Reading back to check");
-    let after = d.read_keymap_raw(layer).map_err(e)?;
+    // It reads the layer back itself and writes again until it matches.
+    let after = d.write_keymap_raw(layer, &target).map_err(e)?;
     Ok(Written {
         layer,
         before: Box::new(fresh),
@@ -1139,9 +1155,12 @@ pub(crate) fn apply_profile(
     let mut changes = 0usize;
 
     let steps: Vec<Vec<MacroStep>> = p.macros.iter().map(|m| m.steps.clone()).collect();
-    let macros_before = decode_macros(&d.read_macros().map_err(e).map_err(|m| fail("macros", m))?)
-        .map_err(|x| fail("macros", x.to_string()))?;
-    if macros_before != steps {
+    // A damaged macro area can't be decoded: write over it.
+    let held = d.read_macros().map_err(e).map_err(|m| fail("macros", m))?;
+    let held = decode_macros(&held);
+    let damaged = held.is_err();
+    let macros_before = held.unwrap_or_default();
+    if damaged || macros_before != steps || d.doubtful(op::READ_MACROS) {
         let packets = encode_macros(&steps).map_err(|x| fail("macros", x.to_string()))?;
         d.write_macros(&packets)
             .map_err(e)
@@ -1157,13 +1176,17 @@ pub(crate) fn apply_profile(
         .read_keymap_raw(Layer::Fn)
         .map_err(e)
         .map_err(|m| fail("keymap", m))?;
-    if cur_base != p.base || cur_fn != p.fn_layer {
-        backup(&cur_base, &cur_fn).map_err(|x| fail("keymap backup", x.to_string()))?;
+    let doubt = |d: &Nd75Device| d.doubtful(op::READ_KEYMAP_L0) || d.doubtful(op::READ_KEYMAP_L1);
+    if cur_base != p.base || cur_fn != p.fn_layer || doubt(d) {
+        // A damaged layer is not worth keeping, and would push out good copies.
+        if raw_layer_problems(&cur_base).is_empty() && raw_layer_problems(&cur_fn).is_empty() {
+            backup(&cur_base, &cur_fn).map_err(|x| fail("keymap backup", x.to_string()))?;
+        }
         for (layer, cur, target) in [
             (Layer::Base, &cur_base, &p.base),
             (Layer::Fn, &cur_fn, &p.fn_layer),
         ] {
-            if cur != target {
+            if cur != target || d.doubtful(read_keymap_op(layer)) {
                 let w = write(d, layer, cur, Change::Restore(Box::new(*target)), &|_| {})
                     .map_err(|m| fail("keymap", m))?;
                 let wrong = changed_slots(&w.target, &w.after).len();
@@ -1180,7 +1203,7 @@ pub(crate) fn apply_profile(
         .read_perkey()
         .map_err(e)
         .map_err(|m| fail("lighting", m))?;
-    if perkey_map(&page) != p.perkey {
+    if perkey_map(&page) != p.perkey || d.doubtful(op::READ_PERKEY) {
         let list: Vec<_> = LED_SLOTS
             .iter()
             .map(|s| (*s, p.perkey.get(s).copied()))
@@ -1192,7 +1215,7 @@ pub(crate) fn apply_profile(
             .map_err(e)
             .map_err(|m| fail("lighting", m))?;
         changes += 1;
-    } else if d.read_rgb_state().ok() != Some(p.rgb) {
+    } else if d.read_rgb_state().ok() != Some(p.rgb) || d.doubtful(op::READ_RGB_STATE) {
         d.set_rgb_state(&p.rgb)
             .map_err(e)
             .map_err(|m| fail("lighting", m))?;
@@ -1430,9 +1453,14 @@ mod tests {
         let mut p = capture_profile(&mut d).unwrap();
         p.name = "Web".into();
         p.base = patch_slot(&p.base, 65, [2, 0, 0x68, 0]);
-        state.lock().unwrap().faults.push_back(Fault::Garble(2));
+        // Every try goes wrong.
+        state.lock().unwrap().faults.extend([Fault::Garble(2); 3]);
         let r = apply_profile(&mut d, &p, &|_, _| Ok(std::path::PathBuf::new()));
-        assert_eq!(r.unwrap_err(), "Web: keymap failed. 1 key read back wrong.");
+        let e = r.unwrap_err();
+        assert!(
+            e.starts_with("Web: keymap failed.") && e.contains("reads back differently"),
+            "{e}"
+        );
     }
 
     #[test]

@@ -167,6 +167,14 @@ pub fn complete_blank_layer(l: &mut Layer9) {
     }
 }
 
+/// A layer with every key on the firmware's own default, as on a new board.
+/// What a damaged layer is replaced with.
+pub fn stock_layer() -> Layer9 {
+    let mut l = [[0; PACKET_SIZE]; KEYMAP_PACKET_COUNT];
+    apply_terminator(&mut l[KEYMAP_PACKET_COUNT - 1]);
+    l
+}
+
 /// Empty when the layer looks sane enough to patch and write back.
 pub fn raw_layer_problems(packets: &[Packet]) -> Vec<String> {
     let mut problems = Vec::new();
@@ -181,6 +189,16 @@ pub fn raw_layer_problems(packets: &[Packet]) -> Vec<String> {
     let last = &packets[KEYMAP_PACKET_COUNT - 1];
     if last[PACKET_SIZE - 2] != 0xaa || last[PACKET_SIZE - 1] != 0x55 {
         problems.push("the last packet has no 0xAA 0x55 terminator".to_string());
+    }
+    // Erased flash that was never filled in again (power lost in a write).
+    // No key is stored with a first byte of 0xFF.
+    let erased = packets
+        .iter()
+        .flat_map(|p| p.chunks(KEY_ENTRY_SIZE))
+        .filter(|e| e[0] == 0xff)
+        .count();
+    if erased > 0 {
+        problems.push(format!("{erased} keys are erased"));
     }
     problems
 }
