@@ -19,6 +19,25 @@ impl Keyboard {
         let file = std::fs::read(path).expect("ND75_FIRMWARE cannot be read");
         let mut emu = Emu::new(find_firmware(&file).expect("no V1.03 image"));
         emu.run_ms(3000);
+        Self::running(emu)
+    }
+
+    /// One that shows a picture and was switched on just now.
+    pub(crate) fn just_started() -> Self {
+        let used = Self::new();
+        used.device()
+            .upload_image_cancel(&[0x10; 64_800], &[1], &mut |_, _| {}, &|| false)
+            .expect("upload");
+        std::thread::sleep(Duration::from_secs(1));
+        let memory = used.emu.lock().memory();
+        let path = std::env::var_os("ND75_FIRMWARE").expect("ND75_FIRMWARE is not set");
+        let file = std::fs::read(path).expect("ND75_FIRMWARE cannot be read");
+        let mut emu = Emu::new(find_firmware(&file).expect("no V1.03 image"));
+        assert!(emu.restore(&memory));
+        Self::running(emu)
+    }
+
+    fn running(emu: Emu) -> Self {
         let emu = Emulator::new(emu);
         let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({

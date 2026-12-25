@@ -29,6 +29,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
+/// A keyboard that has just started says 0 until it has measured, so the first
+/// few of those are asked again before one is shown.
+const EMPTY_TRIES: u8 = 4;
 const DONGLE_EVERY: Duration = Duration::from_secs(15);
 /// How often to check that the keyboard is still on the USB bus.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
@@ -400,6 +403,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
     let mut keep = Keeper::default();
     // When the battery is read next (only while connected).
     let mut battery_due: Option<Instant> = None;
+    // Empty readings since connecting.
+    let mut empty = 0;
     // The 2.4G dongle is read every DONGLE_EVERY, whether or not the keyboard is on USB.
     let mut dongle_due = Some(Instant::now());
     let mut dongle_seen = false;
@@ -612,6 +617,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                         dongle_due = Some(Instant::now());
                     } else {
                         battery_due = Some(Instant::now());
+                        empty = 0;
                     }
                 }
                 _ => {}
@@ -659,8 +665,15 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                 battery_due = Some(if d.recovering() {
                     Instant::now() + Duration::from_secs(5)
                 } else {
-                    emit(Event::Battery(d.battery_level().unwrap_or(None)));
-                    Instant::now() + BATTERY_EVERY
+                    let level = d.battery_level().unwrap_or(None);
+                    if level == Some(0) && empty < EMPTY_TRIES {
+                        empty += 1;
+                        Instant::now() + Duration::from_secs(5)
+                    } else {
+                        empty = EMPTY_TRIES;
+                        emit(Event::Battery(level));
+                        Instant::now() + BATTERY_EVERY
+                    }
                 });
             }
         }
@@ -1526,6 +1539,28 @@ mod tests {
         keep.run(Some(&mut d), &emit, &|| true);
         let events = events.into_inner();
         assert!(matches!(events.last(), Some(Event::UploadStopped)));
+    }
+
+    #[test]
+    #[ignore = "needs ND75_FIRMWARE"]
+    fn a_keyboard_that_just_started_never_shows_an_empty_battery() {
+        let k = crate::screen::emu_tests::Keyboard::just_started();
+        let w = Worker::spawn(egui::Context::default());
+        w.send(Cmd::ConnectEmulator(k.emu.clone()));
+        let began = Instant::now();
+        let until = Instant::now() + Duration::from_secs(40);
+        let level = loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match w.rx.recv_timeout(left).expect("a battery level") {
+                Event::Battery(Some(b)) => break b,
+                _ => {}
+            }
+        };
+        assert_eq!(level, 4);
+        assert!(
+            began.elapsed() > Duration::from_secs(4),
+            "it was never empty"
+        );
     }
 
     #[test]
