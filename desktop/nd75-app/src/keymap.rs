@@ -61,6 +61,12 @@ impl Read {
     }
 }
 
+fn is_damaged(r: &Read) -> bool {
+    [Layer::Base, Layer::Fn]
+        .iter()
+        .any(|l| !raw_layer_problems(r.raw(*l)).is_empty())
+}
+
 pub enum ReadState {
     Idle,
     Reading,
@@ -336,10 +342,9 @@ impl KeymapTab {
                 // Undo puts a whole layer back, so only while nothing else
                 // has changed it.
                 self.done = self.done.take().filter(|d| *read.raw(d.layer) == *d.after);
-                let damaged = [Layer::Base, Layer::Fn]
-                    .iter()
-                    .any(|l| !raw_layer_problems(read.raw(*l)).is_empty());
-                self.backup = damaged.then(crate::config_file::last_backup).flatten();
+                self.backup = is_damaged(&read)
+                    .then(crate::config_file::last_backup)
+                    .flatten();
                 self.read = ReadState::Ok(read);
                 if let Some(slot) = self.open_after_read.take() {
                     self.open_picker(slot);
@@ -372,9 +377,7 @@ impl KeymapTab {
         self.pending = None;
         self.config_note = None;
         let problems = raw_layer_problems(r.raw(p.layer()));
-        let damaged = [Layer::Base, Layer::Fn]
-            .iter()
-            .any(|l| !raw_layer_problems(r.raw(*l)).is_empty());
+        let damaged = is_damaged(r);
         if !problems.is_empty() && !p.replaces_layer() {
             self.write = WriteStatus::Error(format!(
                 "Changes are off: the layer read looks wrong ({}).",
@@ -1817,6 +1820,8 @@ impl KeymapTab {
             return;
         };
         let busy = matches!(self.write, WriteStatus::Busy(_));
+        // A damaged layer can't be saved as a config.
+        let can_save = !is_damaged(read);
         // What a Load changes on the layer being written: key, now, new.
         let load_rows: Vec<(String, String, String)> = match &p {
             Pending::Load { layer, target, .. } => {
@@ -1902,7 +1907,9 @@ impl KeymapTab {
                             });
                     }
                     ui.add_space(4.0);
-                    ui.label("This can't be undone. Save the current config first.");
+                    if can_save {
+                        ui.label("This can't be undone. Save the current config first.");
+                    }
                 }
                 Pending::Reset { patches } | Pending::Rebind { patches, .. } => {
                     ui.label(RichText::new(format!("{layer} layer")).color(TEXT_2));
@@ -1937,7 +1944,7 @@ impl KeymapTab {
                 if theme::primary(ui, "Write to keyboard", !busy).clicked() {
                     confirm = true;
                 }
-                if theme::secondary(ui, "Save config first", !busy).clicked() {
+                if can_save && theme::secondary(ui, "Save config first", !busy).clicked() {
                     save = true;
                 }
                 if theme::secondary(ui, "Cancel", !busy).clicked() {
