@@ -1,4 +1,4 @@
-//! The "Run on this PC" editor inside the keymap tab's key details.
+//! The "Run on this PC" editor inside the keymap tab's key panel.
 
 use crate::actions::{self, Action, Kind};
 use crate::theme;
@@ -8,7 +8,6 @@ use nd75_protocol::Layer;
 pub struct RunEdit {
     /// The layer it was opened on: that is the key it saves to.
     pub layer: Layer,
-    pub slot: usize,
     pub kind: Kind,
     pub text: String,
     pub note: Option<(bool, String)>,
@@ -23,10 +22,9 @@ pub enum Do {
 }
 
 impl RunEdit {
-    pub fn new(layer: Layer, slot: usize, existing: Option<&Action>) -> Self {
+    pub fn new(layer: Layer, existing: Option<&Action>) -> Self {
         RunEdit {
             layer,
-            slot,
             kind: existing.map_or(Kind::Program, |a| a.kind),
             text: existing.map(|a| a.text.clone()).unwrap_or_default(),
             note: None,
@@ -84,7 +82,7 @@ impl RunEdit {
             if theme::primary(ui, "Save", ok).clicked() {
                 act = Do::Save;
             }
-            if theme::secondary(ui, "Close", true).clicked() {
+            if theme::secondary(ui, "Back", true).clicked() {
                 act = Do::Close;
             }
             let export = if actions::on_niri() {

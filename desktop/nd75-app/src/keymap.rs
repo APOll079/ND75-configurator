@@ -1452,7 +1452,6 @@ impl KeymapTab {
         let mut change = false;
         let mut open_run = false;
         let mut reset_key = false;
-        let mut run_do = Do::Nothing;
         ui.scope(|ui| {
             ui.set_max_width(ui.available_width().min(660.0));
             theme::panel(ui, |ui| {
@@ -1521,7 +1520,6 @@ impl KeymapTab {
                         )
                     })
                 };
-                let editing = self.run.as_ref().is_some_and(|r| r.slot == k.slot);
                 match disabled {
                     Some(t) => {
                         ui.label(RichText::new(t).color(MUTED));
@@ -1533,7 +1531,6 @@ impl KeymapTab {
                             reset_key = true;
                         }
                     }
-                    None if editing => {}
                     None => {
                         ui.horizontal(|ui| {
                             if theme::secondary(ui, "Change", true).clicked() {
@@ -1550,20 +1547,12 @@ impl KeymapTab {
                         });
                     }
                 }
-                if let Some(r) = self.run.as_mut().filter(|r| r.slot == k.slot) {
-                    run_do = r.ui(ui);
-                }
             });
         });
         if open_run {
             let existing = self.bound_action(k.slot);
-            self.run = Some(RunEdit::new(self.layer, k.slot, existing.as_ref()));
-        }
-        match run_do {
-            Do::Save => self.save_run(k.slot, send),
-            Do::Export => self.export_run(),
-            Do::Close => self.run = None,
-            Do::Nothing => {}
+            self.open_picker(k.slot);
+            self.run = Some(RunEdit::new(self.layer, existing.as_ref()));
         }
         if close {
             self.selected = None;
@@ -1764,6 +1753,7 @@ impl KeymapTab {
         let mut close = false;
         let mut reset_key = false;
         let mut open_run = false;
+        let mut run_do = Do::Nothing;
         let id = egui::Id::new("key-picker");
         let modal = egui::Modal::new(id)
             .area(
@@ -1794,7 +1784,9 @@ impl KeymapTab {
                         if theme::secondary(ui, "Close", true).clicked() {
                             close = true;
                         }
-                        if theme::secondary(ui, "Run on this PC", true).clicked() {
+                        if self.run.is_none()
+                            && theme::secondary(ui, "Run on this PC", true).clicked()
+                        {
                             open_run = true;
                         }
                         if stock && theme::secondary(ui, "Reset to stock", true).clicked() {
@@ -1810,6 +1802,13 @@ impl KeymapTab {
                 theme::row(ui, "Now", |ui| {
                     ui.horizontal(|ui| ui.label(now));
                 });
+                if let Some(edit) = self.run.as_mut() {
+                    ui.add_space(4.0);
+                    theme::rule(ui);
+                    ui.add_space(4.0);
+                    run_do = edit.ui(ui);
+                    return;
+                }
                 theme::row(ui, "Hold with", |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
@@ -1936,19 +1935,29 @@ impl KeymapTab {
             }
             close = true;
         }
+        let slot = k.slot;
+        match run_do {
+            Do::Save => {
+                self.save_run(slot, send);
+                close |= self.run.is_none();
+            }
+            Do::Export => self.export_run(),
+            Do::Close => self.run = None,
+            Do::Nothing => {}
+        }
         if close {
             self.picker = None;
             self.selected = None;
+            self.run = None;
         } else if reset_key {
             let k = k.clone();
             self.start_reset_key(&k, send);
             self.selected = None;
+            self.run = None;
         } else if open_run {
-            // The editor sits under the board, with the key's details.
-            let slot = k.slot;
+            // In the same panel, in place of the keys.
             let existing = self.bound_action(slot);
-            self.picker = None;
-            self.run = Some(RunEdit::new(self.layer, slot, existing.as_ref()));
+            self.run = Some(RunEdit::new(self.layer, existing.as_ref()));
         }
     }
 
@@ -2366,7 +2375,7 @@ mod tests {
     fn run_on_this_pc_saves_only_to_the_layer_it_was_opened_on() {
         let q = slot_of(&layout(Variant::Iso), "Q");
         let mut t = read_tab();
-        t.run = Some(RunEdit::new(Layer::Base, q, None));
+        t.run = Some(RunEdit::new(Layer::Base, None));
         t.layer = Layer::Fn;
         t.save_run(q, &|_| panic!("wrote to the other layer"));
     }

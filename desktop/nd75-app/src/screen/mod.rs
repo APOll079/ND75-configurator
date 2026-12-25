@@ -424,6 +424,8 @@ pub struct ScreenTab {
     /// The job last handed to the USB thread for "Keep it up to date";
     /// None when it has to be handed over again.
     kept: Option<Option<Job>>,
+    /// The emulated keyboard's own screen, shown under the preview.
+    pub emulated_now: Option<egui::TextureId>,
     /// The emulated keyboard is in use, and `parked` is the real one's job.
     emulated: bool,
     parked: Option<Job>,
@@ -492,6 +494,7 @@ impl ScreenTab {
             frame_at: Instant::now(),
             keeping: None,
             kept: None,
+            emulated_now: None,
             emulated: false,
             parked: None,
             sending: None,
@@ -1426,6 +1429,14 @@ impl ScreenTab {
         child.set_width(bezel.x);
         self.show_button(&mut child, ctx, send);
         self.send_section(&mut child);
+        if let Some(t) = self.emulated_now {
+            child.add_space(8.0);
+            theme::small(&mut child, "On the emulated keyboard now");
+            let size = vec2(SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32) / ppp;
+            child.add(egui::Image::new((t, size)));
+            // It changes by itself.
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
         let used = child.min_rect();
         self.send_height = used.height();
         ui.expand_to_include_rect(used);

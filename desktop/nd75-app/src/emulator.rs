@@ -708,7 +708,8 @@ impl Machine {
         self.press(HashSet::new());
     }
 
-    fn texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
+    /// What its screen shows now.
+    pub fn texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
         let e = self.emu.lock();
         let generation = e.screen_generation();
         if let Some((t, g)) = &self.screen {

@@ -603,7 +603,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Event>, ctx: egui::Context, pending: Arc<At
                     if page.is_ok_and(|p| damaged(&p)) {
                         emit(Event::Debounce {
                             wrote: false,
-                            result: Err("The keyboard's settings are damaged: a write was cut off. Press Apply to write them again.".into()),
+                            result: Err("The keyboard's settings are damaged: a write was cut off. Pick a debounce to write them again.".into()),
                         });
                     }
                     if d.is_radio() {

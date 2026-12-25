@@ -58,6 +58,8 @@ pub struct SettingsTab {
     last_flag: Option<usize>,
     /// Debounce preset 1..=5 as last read from the keyboard.
     debounce: u8,
+    /// Sleep and debounce before the last change, put back if it fails.
+    before: (u8, u8),
     /// Result per action ("clock", ...).
     pub results: HashMap<&'static str, Result<(), String>>,
 }
@@ -69,6 +71,7 @@ impl SettingsTab {
             flags: [false; 4],
             last_flag: None,
             debounce: 2,
+            before: (2, 2),
             results: HashMap::new(),
         }
     }
@@ -89,6 +92,9 @@ impl SettingsTab {
                 }
             }
             Err(e) => {
+                if wrote {
+                    self.debounce = self.before.1;
+                }
                 self.results.insert("debounce", Err(e));
             }
         }
@@ -107,6 +113,9 @@ impl SettingsTab {
             // note; the debounce row shows it.
             Err(e) if !wrote && nd75_protocol::wireless_note(&e).is_some() => {}
             Err(e) => {
+                if wrote {
+                    self.sleep = self.before.0;
+                }
                 self.results.insert("sleep", Err(e));
             }
         }
@@ -195,16 +204,18 @@ impl SettingsTab {
             self.result(ui, "clock", "Synced");
         });
         row(ui, "Sleep", SLEEP_NOTE, |ui| {
-            theme::segmented(ui, &mut self.sleep, &SLEEP_OPTIONS);
-            if theme::secondary(ui, "Apply", true).clicked() {
+            let was = self.sleep;
+            if theme::segmented(ui, &mut self.sleep, &SLEEP_OPTIONS) {
+                self.before.0 = was;
                 self.results.remove("sleep");
                 send(Cmd::SetSleep(self.sleep));
             }
             self.result(ui, "sleep", "Applied");
         });
         row(ui, "Debounce", DEBOUNCE_NOTE, |ui| {
-            theme::segmented(ui, &mut self.debounce, &DEBOUNCE_OPTIONS);
-            if theme::secondary(ui, "Apply", true).clicked() {
+            let was = self.debounce;
+            if theme::segmented(ui, &mut self.debounce, &DEBOUNCE_OPTIONS) {
+                self.before.1 = was;
                 self.results.remove("debounce");
                 send(Cmd::SetDebounce(self.debounce));
             }

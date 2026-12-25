@@ -1363,7 +1363,11 @@ impl eframe::App for App {
                                         }
                                     }
                                     Tab::Macros => self.macros.ui(ui, self.legends, &send),
-                                    Tab::Screen => self.screen.ui(ui, &send),
+                                    Tab::Screen => {
+                                        self.screen.emulated_now =
+                                            self.machine.as_mut().map(|m| m.texture(ui.ctx()));
+                                        self.screen.ui(ui, &send)
+                                    }
                                     Tab::Emulator => {}
                                     Tab::Settings => {
                                         let before = self.variant;
