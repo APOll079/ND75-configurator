@@ -681,7 +681,11 @@ impl Editor {
             (Tool::Text, _) => {}
             (_, Some(a)) => {
                 if resp.drag_started() || (resp.clicked() && self.stroke.is_none()) {
-                    self.begin_stroke(a);
+                    // A drag is only seen once the pointer has moved a bit:
+                    // the line begins where the button went down.
+                    let down = ui.input(|i| i.pointer.press_origin());
+                    self.begin_stroke(down.map_or(a, |q| Self::pixel_at(q, rect)));
+                    self.stroke_to(a);
                 } else if resp.dragged() {
                     self.stroke_to(a);
                 }
@@ -972,6 +976,43 @@ mod tests {
     }
 
     const RED: [u8; 3] = [255, 0, 0];
+
+    #[test]
+    fn a_line_begins_where_the_button_went_down() {
+        use egui::{Event, PointerButton, Pos2, RawInput};
+        let ctx = egui::Context::default();
+        let mut e = editor();
+        e.colour = RED;
+        let mut rect = None;
+        let mut frame = |e: &mut Editor, events: Vec<Event>| {
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rect = Some(ui.cursor().min);
+                    e.canvas(ui, ctx);
+                });
+            });
+            rect.unwrap()
+        };
+        let corner = frame(&mut e, vec![]);
+        let screen = |x: f32, y: f32| corner + vec2(x, y) * ZOOM;
+        let button = |pos: Pos2, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let (from, to) = (screen(10.5, 10.5), screen(60.5, 10.5));
+        frame(&mut e, vec![Event::PointerMoved(from), button(from, true)]);
+        frame(&mut e, vec![Event::PointerMoved(to)]);
+        frame(&mut e, vec![button(to, false)]);
+        for x in [10, 30, 60] {
+            assert_eq!(at(e.current(), x, 10), RED, "at {x}");
+        }
+    }
 
     #[test]
     fn brush_sizes_stamp_round_dots() {
